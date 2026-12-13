@@ -58,7 +58,7 @@ sha2 = "0.11"
 # Envelope encryption (AES-256-GCM): ring is already in the tree via rustls, no new crypto crate.
 ring = "0.17"
 # SCRAM verifier (already in the tree via sqlx)
-base64 = "0.22"
+base64 = "0.23"
 # Password hashing (Argon2id, RustCrypto); NFC normalization (already in the tree via sqlx)
 argon2 = "0.5"
 unicode-normalization = "0.1"
