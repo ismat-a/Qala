@@ -84,6 +84,24 @@ pub fn router_with(
             post(mfa::enroll).delete(mfa::disable),
         )
         .route("/p/{project}/v1/auth/mfa/totp/confirm", post(mfa::confirm))
+        .route("/p/{project}/v1/auth/passkeys", get(passkey::list))
+        .route(
+            "/p/{project}/v1/auth/passkeys/{passkey}",
+            axum::routing::delete(passkey::delete),
+        )
+        .route(
+            "/p/{project}/v1/auth/passkeys/register/options",
+            post(passkey::register_options),
+        )
+        .route(
+            "/p/{project}/v1/auth/passkeys/register",
+            post(passkey::register),
+        )
+        .route(
+            "/p/{project}/v1/auth/passkeys/login/options",
+            post(passkey::login_options),
+        )
+        .route("/p/{project}/v1/auth/passkeys/login", post(passkey::login))
         .route(
             "/p/{project}/v1/auth/sessions/{session}",
             axum::routing::delete(revoke_session),
@@ -359,6 +377,7 @@ macro_rules! with_caller {
 mod forms;
 mod mcp;
 mod mfa;
+mod passkey;
 mod privacy;
 mod realtime;
 mod storage;

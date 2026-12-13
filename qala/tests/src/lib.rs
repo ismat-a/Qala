@@ -24,6 +24,8 @@ mod mcp;
 #[cfg(test)]
 mod mfa;
 #[cfg(test)]
+mod passkey;
+#[cfg(test)]
 mod pg_version;
 #[cfg(test)]
 mod privacy;

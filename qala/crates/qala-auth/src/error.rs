@@ -32,6 +32,16 @@ pub enum AuthError {
     MfaNotEnabled,
     #[error("kullanıcı yok")]
     UserNotFound,
+    #[error("passkey bu projede açık değil")]
+    PasskeysDisabled,
+    /// WebAuthn yanıtı bozuk ya da doğrulanmadı.
+    #[error("passkey reddedildi: {0}")]
+    PasskeyRejected(&'static str),
+    /// Kimlik bilgisi zaten kayıtlı ya da kullanıcı sınırı dolu.
+    #[error("passkey eklenemedi")]
+    PasskeyExists,
+    #[error("passkey yok")]
+    PasskeyNotFound,
     /// Argon2 kuyruğu dolu.
     #[error("parola işleyicisi meşgul")]
     Busy,
@@ -63,7 +73,14 @@ impl From<AuthError> for ApiError {
                 ApiError::Unprocessable("onay bekleyen TOTP kaydı yok".into())
             }
             AuthError::MfaNotEnabled => ApiError::Unprocessable("TOTP açık değil".into()),
-            AuthError::UserNotFound => ApiError::NotFound,
+            AuthError::UserNotFound | AuthError::PasskeyNotFound => ApiError::NotFound,
+            AuthError::PasskeysDisabled => {
+                ApiError::Unprocessable("passkey bu projede açık değil".into())
+            }
+            AuthError::PasskeyRejected(m) => {
+                ApiError::Unprocessable(format!("passkey reddedildi: {m}").into())
+            }
+            AuthError::PasskeyExists => ApiError::Conflict,
             AuthError::TooManyAttempts { retry_after_secs } => {
                 ApiError::RateLimited { retry_after_secs }
             }

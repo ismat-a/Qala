@@ -65,6 +65,8 @@ impl MetaDb {
             "DELETE FROM mfa_challenges WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM mfa_recovery_codes WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM mfa_totp WHERE project_id = $1 AND user_id = $2",
+            "DELETE FROM passkeys WHERE project_id = $1 AND user_id = $2",
+            "DELETE FROM webauthn_challenges WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM privacy_requests WHERE project_id = $1 AND user_id = $2",
             "INSERT INTO privacy_requests (project_id, user_id, kind) VALUES ($1, $2, 'forget')",
         ] {

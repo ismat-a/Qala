@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod meta;
 pub mod mfa;
 pub mod ops;
+pub mod passkeys;
 pub mod pool;
 pub mod privacy;
 pub mod realtime;

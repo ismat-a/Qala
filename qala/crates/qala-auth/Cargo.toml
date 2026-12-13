@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 qala-types.workspace = true
 qala-db.workspace = true
+qala-webauthn.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 dashmap.workspace = true

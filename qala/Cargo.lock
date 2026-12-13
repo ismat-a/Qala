@@ -1161,6 +1161,7 @@ dependencies = [
  "dashmap",
  "qala-db",
  "qala-types",
+ "qala-webauthn",
  "ring",
  "serde",
  "serde_json",
@@ -1185,6 +1186,7 @@ dependencies = [
  "qala-server",
  "qala-tenant",
  "qala-types",
+ "qala-webauthn",
  "qala-webhooks",
  "serde_json",
  "sqlx",
@@ -1233,6 +1235,7 @@ dependencies = [
  "qala-server",
  "qala-tenant",
  "qala-types",
+ "qala-webauthn",
  "qala-webhooks",
  "ring",
  "serde_json",
@@ -1302,6 +1305,17 @@ dependencies = [
  "sha2",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "qala-webauthn"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

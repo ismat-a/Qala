@@ -199,6 +199,13 @@ qala/
   sürümleri. Test: `tests/src/mcp.rs`. Tasarımdan sapma: elicitation yerine önizleme + onay kimliği (durumsuz
   sunucu istemciye soru başlatamaz); panel onayı yerine CLI ile proje düzeyinde açma. Kalan: elicitation (durumlu
   istemcilerde), panelden onay, DDL araçları
+- [x] Passkey (2026-12-13, Faz 7): yeni crate `qala-webauthn` (bağımlılıksız küçük CBOR çözücü, `clientDataJSON` /
+  `authenticatorData` / COSE anahtar ayrıştırma, ES256 / EdDSA / RS256 ring ile, UV zorunlu, origin RP kimliğinin alt
+  alanı, sayaç geriye gidemez; test için `soft-authenticator` özelliği). Meta 0015 `projects.webauthn_rp_id /
+  webauthn_origins`, `passkeys`, `webauthn_challenges` (5 dk, tek kullanımlık). Uçlar `auth/passkeys[...]`; giriş
+  keşfedilebilir anahtarla e-postasız, TOTP'yi atlar (UV iki etkendir). `qala project passkeys`. Unutma passkey'leri
+  siler. Test: `tests/src/passkey.rs`. Kalan: attestation / AAGUID, koşullu arayüz ve SDK yardımcısı, `amr` iddiası,
+  passkey ile hesap açma
 - [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
   ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
   `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,
