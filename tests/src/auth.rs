@@ -648,6 +648,37 @@ async fn password_change_ip_limit_and_project_cors() {
         StatusCode::BAD_REQUEST
     );
 
+    // The password limit is per client: wrong guesses from one address do not lock the owner out
+    // on another.
+    let sign_in = |ip: &str, password: &str| {
+        let addr: std::net::SocketAddr = format!("{ip}:1000").parse().unwrap();
+        let body = json!({"email": "alice@example.com", "password": password}).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri(&login)
+            .header("apikey", key)
+            .extension(axum::extract::ConnectInfo(addr))
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    for _ in 0..5 {
+        let r = sign_in("10.0.0.3", "a wrong but long password")
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let r = sign_in("10.0.0.3", new_pw).await.unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    let r = sign_in("10.0.0.4", new_pw).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // The sign-in endpoints take small bodies only.
+    let big = json!({"email": "x@example.com", "password": "p".repeat(20 * 1024)});
+    let (s, body) = call(app, "POST", &url("signup"), key, None, big).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "payload_too_large", "{body}");
+
     // The project CORS list overrides the global setting (here: open to all).
     let own = vec!["https://project.example".to_owned()];
     assert!(

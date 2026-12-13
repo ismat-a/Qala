@@ -1,5 +1,6 @@
-# Quality gates: formatting, clippy (-D warnings), tests against PostgreSQL 19 + pgvector, secret-key scan, cargo-deny,
-# no aws-lc-rs in the dependency tree; TypeScript SDK tests and type check.
+# Quality gates: formatting, clippy (-D warnings), tests against PostgreSQL 19 + pgvector, secret-key scan, cargo-deny
+# (licenses, bans and RustSec advisories), no aws-lc-rs in the dependency tree; TypeScript SDK tests and type check;
+# the production container image builds. Coverage is measured and reported, not enforced.
 name: ci
 
 on:
@@ -47,6 +48,55 @@ jobs:
             echo "aws-lc-rs is in the dependency tree (forbidden by deny.toml)"; exit 1
           fi
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  coverage:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg19
+        env:
+          POSTGRES_PASSWORD: qala
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:qala@localhost:5432/postgres
+      QALA_REQUIRE_VECTOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (rust-toolchain.toml) + llvm-tools
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - name: tests with coverage
+        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      - name: summary
+        run: |
+          echo '### Line coverage' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build the production image
+        run: docker build -f deploy/Dockerfile -t qala:ci .
+      - name: the image runs
+        run: docker run --rm qala:ci --version
 
   sdk-js:
     runs-on: ubuntu-latest

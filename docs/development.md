@@ -20,7 +20,7 @@
 | `migrations/meta`, `migrations/tenant` | Meta and tenant SQL migrations |
 | `sdk/js` | TypeScript client `@qala/client` |
 | `examples/` | Example sites (`notes`: a single HTML file) |
-| `deploy/`, `scripts/` | Docker development environment, `cargo.ps1` |
+| `deploy/`, `scripts/` | Docker development environment, production `Dockerfile` and `Caddyfile`, `cargo.ps1` |
 | `docs/` | Design (`design.md`, the single source of truth), roadmap and feature documents |
 
 Dependency direction: `qala-types` ← `qala-db` ← feature crates ← `qala-server` ← `qala-cli`.

@@ -1,6 +1,6 @@
 # @qala/client
 
-Dependency-free TypeScript client for Qala: auth, Data API and Storage. Runs in the browser and on Node 22.18+ (with type stripping, no build step).
+Dependency-free TypeScript client for Qala: auth (password, TOTP, OAuth, passkeys), Data API, vector search, Storage, Realtime, forms and plugin endpoints. Runs in the browser and on Node 22.18+ (with type stripping, no build step).
 
 ```ts
 import { createClient } from "@qala/client";
@@ -32,6 +32,11 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
   ```
 
   Setup: `enrollTotp()` (`uri` for the QR code), `confirmTotp(code)` (returns the recovery codes once), `mfaStatus()`, `disableTotp(code)`.
+- Paging large tables: keyset is cheaper than `offset`, e.g. `.order("id").gt("id", lastId).limit(50)`.
+- OAuth: send the browser to `auth.oauthUrl("github", "https://app.example.com/callback")`; on the callback page call `auth.exchangeOAuthCode(new URL(location.href).searchParams.get("qala_code")!)`. `auth.oauthProviders()` lists the enabled providers.
+- Passkeys: `auth.signInWithPasskey()` (no email), `auth.registerPasskey(name?)` for the signed-in user, `auth.passkeys()`, `auth.removePasskey(id)`. They use the browser's WebAuthn; elsewhere pass your own `WebAuthn` object.
+- Sessions: `auth.sessions()` lists the user's open sessions, `auth.revokeSession(id)` ends one.
+- Vector search: `from("docs").search("embedding", vector, { k: 5 })`. Plugin endpoints: `qala.fn("name", body)`.
 - Personal data: `exportMyData()` (once a day), `deleteAccount(password, code?)` (permanently deletes the account and its linked rows).
 - Forms: `forms.prepare("contact")` (fetches and solves the challenge when the page opens), `forms.submit("contact", { name, email, message })`.
 - Errors arrive as `QalaError`: `status`, `code`, `message`, `requestId`, `retryAfter`.

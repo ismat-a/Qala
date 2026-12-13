@@ -1,0 +1,10 @@
+# Example Caddy config: automatic HTTPS in front of qala serve.
+# Caddy appends the client to X-Forwarded-For itself. If Caddy is not on the same host or network
+# namespace (e.g. separate containers), list its address in QALA_TRUSTED_PROXIES.
+api.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	# Keep /metrics off the internet; scrape it from inside the network instead.
+	@metrics path /metrics
+	respond @metrics 404
+}

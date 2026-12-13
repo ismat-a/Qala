@@ -35,7 +35,7 @@ Environment variables (if kept in a file, only the service account should be abl
 | Variable | Meaning |
 |---|---|
 | `QALA_META_URL` | CLI commands: `postgres://qala_mgmt:...@localhost:5432/qala_meta`; `qala serve`: the same address with `qala_app` |
-| `QALA_ADMIN_URL` | `qala_mgmt`, the `.../postgres` database; used only by the CLI, `qala serve` does not need it |
+| `QALA_ADMIN_URL` | `qala_mgmt`, the `.../postgres` database. CLI commands need it; `qala serve` serves requests without it, but only a `qala serve` that has it also runs the background job worker (provisioning, deletion) |
 | `QALA_MASTER_KEY_FILE` | Master key file (recommended): each line is `<version> <base64 of 32 bytes>`, `#` starts a comment. The highest version is active; the others stay loaded for rotation. `qala master-key generate 1 > /etc/qala/master.keys`, then `chmod 600`. **Losing it means losing the project secrets**: back it up |
 | `QALA_MASTER_KEY` | A single key instead of a file: base64 of 32 bytes (`openssl rand -base64 32`); its version is `QALA_MASTER_KEY_ID` (default 1). Cannot be combined with `QALA_MASTER_KEY_FILE` |
 | `QALA_ENV` | `production`: the server will not start if `QALA_CORS_ORIGINS` is missing, or if a networked `QALA_META_URL` / `QALA_ADMIN_URL` is not `sslmode=verify-full` (loopback and Unix sockets are exempt) |
@@ -47,6 +47,8 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_STORAGE_MAX_BYTES` | Upper limit for a single file (default 50 MiB); if the bucket's `max_bytes` is smaller, that applies. The request timeout is 30 s, so large files may be cut off on slow connections |
 | `QALA_CLAMAV` | `host:port`: uploads are scanned with ClamAV (`clamd`); malicious `422`, scanner unreachable `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` defaults to 30 |
 | `QALA_SCAN` | `eicar`: a local scanner that recognizes only the test string (development); rejected in production |
+| `QALA_TRUSTED_PROXIES` | Reverse proxies allowed to set `X-Forwarded-For`, besides loopback: comma-separated addresses or CIDR ranges (`172.16.0.0/12`). Needed when the proxy runs on another host or in another container; otherwise every client counts as the proxy's address for the IP and sign-in limits |
+| `QALA_METRICS_TOKEN` | Turns on `GET /metrics` (Prometheus text format: requests by status class, duration histogram, in-flight requests). The scraper sends `Authorization: Bearer <token>`; at least 16 characters. Counters are per process |
 
 ```powershell
 qala doctor                        # checks environment, connections and role privileges; says what to fix
@@ -96,6 +98,20 @@ api.myapp.com {
 }
 ```
 
+## Container image
+
+`deploy/Dockerfile` builds a small image that runs `qala serve` as an unprivileged user on port 8080:
+
+```sh
+docker build -f deploy/Dockerfile -t qala .
+docker run --env-file /etc/qala/env -p 127.0.0.1:8080:8080 qala
+docker run --env-file /etc/qala/env --rm qala migrate     # CLI commands use the same image
+```
+
+Inside a container the proxy is not loopback, so set `QALA_TRUSTED_PROXIES` to the proxy's address or network.
+Keep the master key file outside the image (a read-only mount or a secret). `deploy/Caddyfile` is an example
+proxy config that also keeps `/metrics` off the internet.
+
 ## 4. Running as a service
 
 **Linux (systemd)**, `/etc/systemd/system/qala.service`:
@@ -135,12 +151,13 @@ qala master-key status                                 # "version 1: 0 secrets (
 
 ## Known limits
 
-- The sign-in limit is in-process: run a single replica.
+- Sign-in and second-factor limits are shared by all `qala serve` nodes through meta (see [cluster.md](cluster.md)). The
+  per-IP request limit below is still per process.
 - The IP limit (password / token endpoints, 30 per minute per project and IP) is in-process. The client IP is
-  read from `X-Forwarded-For` only when the proxy is on the same machine (loopback). Caddy adds it itself;
+  read from `X-Forwarded-For` only when the proxy is on the same machine (loopback) or listed in `QALA_TRUSTED_PROXIES`. Caddy adds it itself;
   nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, otherwise everyone counts as one IP.
 - Backups: `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same `QALA_STORAGE_DIR` as the server.
-- The `tv` cache that invalidates access tokens on sign out is in-process and refreshed every 15 s: with several replicas, a sign out on one replica takes effect on the others within 15 s.
+- Sign-out is announced to the other nodes over the cluster channel and takes effect at once; the 15 s refresh of the in-process `tv` cache is only a fallback for when that channel is down.
 - After installing a new binary, run `qala migrate` first (without the new meta columns, browser calls are rejected).
 - A new Qala version may add tenant objects (e.g. `auth.*` functions). After installing the new binary, run
   `qala project upgrade <id>` once for every active project (safe to rerun, does not touch user tables);

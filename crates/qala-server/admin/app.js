@@ -2,7 +2,16 @@
 "use strict";
 
 const base = location.pathname.replace(/\/admin\/?$/, "");
-const KEY = "qala.sk." + base;
+// The secret key lives only in this variable: it is never written to browser storage or a cookie, so it
+// is gone on reload or tab close, and the panel signs itself out after IDLE_MS without activity.
+let secretKey = "";
+const IDLE_MS = 15 * 60 * 1000;
+let idleTimer = 0;
+function touch() {
+  if (!secretKey) return;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => logout("Signed out after 15 minutes without activity."), IDLE_MS);
+}
 const $ = (id) => document.getElementById(id);
 
 function h(tag, attrs, ...kids) {
@@ -34,7 +43,7 @@ function cell(v) {
 async function api(path, opts = {}) {
   const r = await fetch(base + "/v1" + path, {
     ...opts,
-    headers: { apikey: sessionStorage.getItem(KEY) || "", ...(opts.body ? { "content-type": "application/json" } : {}) },
+    headers: { apikey: secretKey, ...(opts.body ? { "content-type": "application/json" } : {}) },
     credentials: "omit",
     cache: "no-store",
   });
@@ -202,7 +211,8 @@ function select(tab) {
 }
 
 function logout(msg) {
-  sessionStorage.removeItem(KEY);
+  secretKey = "";
+  clearTimeout(idleTimer);
   $("nav").hidden = true;
   $("logout").hidden = true;
   $("view").hidden = true;
@@ -225,10 +235,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const k = $("key").value.trim();
     $("key").value = "";
     if (!k.startsWith("qala_sk_")) { $("login-error").textContent = "A secret key starts with qala_sk_."; return; }
-    sessionStorage.setItem(KEY, k);
+    secretKey = k;
+    touch();
     enter();
   });
   $("logout").addEventListener("click", () => logout());
   for (const b of document.querySelectorAll("#nav button")) b.addEventListener("click", () => select(b.dataset.tab));
-  if (sessionStorage.getItem(KEY)) enter();
+  for (const ev of ["click", "keydown"]) document.addEventListener(ev, touch);
 });

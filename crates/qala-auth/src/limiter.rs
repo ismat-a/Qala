@@ -1,8 +1,8 @@
-//! Failed sign-in limit: at most `MAX_FAILURES` attempts per (project, email) within the window,
-//! after which attempts are rejected until the window ends, without even reaching Argon2.
-// shortcut: in-process counter; with multiple replicas the limit applies per replica, so a
-// shared store comes then.
-// Known trade-off: an attacker can lock the target email and keep its owner out for the window.
+//! Failed attempt limit: at most `max` attempts per (project, key) within the window, after which
+//! attempts are rejected until the window ends, without even reaching Argon2. This is the
+//! in-process counter; with several nodes `qala serve` keeps the same counters in meta
+//! (`Auth::with_shared_limits`). For passwords the key is (email, client) with a looser total per
+//! email, so one client cannot lock the owner out elsewhere (`Auth::login`).
 
 use std::time::{Duration, Instant};
 

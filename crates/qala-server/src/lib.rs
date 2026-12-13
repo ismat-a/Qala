@@ -1,17 +1,17 @@
 //! HTTP server: axum router and handlers.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::Request;
-use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 pub use axum::http::HeaderValue;
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use qala_auth::{Auth, Jwks, LoginResult, Metric, Session, SessionView, UserInfo, VerifiedKey};
 use qala_db::rest::{self, Select};
@@ -51,6 +51,17 @@ pub async fn serve_router(
 // shortcut: the response body is empty (no ApiError format) and the duration is fixed; it becomes
 // configurable once the settings module lands.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Body limit for buffered request bodies (Data API, functions, MCP). Storage uploads stream and
+/// have their own limit (`QALA_STORAGE_MAX_BYTES`).
+pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Body limit for the sign-in, sign-up and account endpoints: they only take a few short fields.
+pub const AUTH_BODY_LIMIT: usize = 16 * 1024;
+/// Body limit for public form submissions and form definitions.
+pub const FORM_BODY_LIMIT: usize = 256 * 1024;
+
+fn limited<S: Clone + Send + Sync + 'static>(m: MethodRouter<S>, max: usize) -> MethodRouter<S> {
+    m.layer(DefaultBodyLimit::max(max))
+}
 
 fn timeout(d: Duration) -> TimeoutLayer {
     TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, d)
@@ -75,10 +86,22 @@ pub fn router_with(
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
-        .route("/p/{project}/v1/auth/signup", post(signup))
-        .route("/p/{project}/v1/auth/token", post(token))
-        .route("/p/{project}/v1/auth/logout", post(logout))
-        .route("/p/{project}/v1/auth/user", get(user).put(change_password))
+        .route(
+            "/p/{project}/v1/auth/signup",
+            limited(post(signup), AUTH_BODY_LIMIT),
+        )
+        .route(
+            "/p/{project}/v1/auth/token",
+            limited(post(token), AUTH_BODY_LIMIT),
+        )
+        .route(
+            "/p/{project}/v1/auth/logout",
+            limited(post(logout), AUTH_BODY_LIMIT),
+        )
+        .route(
+            "/p/{project}/v1/auth/user",
+            limited(get(user).put(change_password), AUTH_BODY_LIMIT),
+        )
         .route("/p/{project}/v1/auth/sessions", get(sessions))
         .route("/p/{project}/v1/auth/oauth", get(oauth::list))
         .route("/p/{project}/v1/auth/oauth/{provider}", get(oauth::start))
@@ -146,7 +169,10 @@ pub fn router_with(
         .route("/p/{project}/v1/forms", get(forms::list))
         .route(
             "/p/{project}/v1/forms/{form}",
-            post(forms::submit).put(forms::define).delete(forms::remove),
+            limited(
+                post(forms::submit).put(forms::define).delete(forms::remove),
+                FORM_BODY_LIMIT,
+            ),
         )
         .route(
             "/p/{project}/v1/forms/{form}/challenge",
@@ -169,6 +195,7 @@ pub fn router_with(
                 .delete(storage::remove),
         )
         .with_state(auth.clone())
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(storage.map(Arc::new)))
         .layer(timeout(REQUEST_TIMEOUT))
         .layer(cors(auth, origins))
@@ -192,7 +219,22 @@ fn current_request_id() -> RequestId {
 async fn request_id(req: Request, next: Next) -> Response {
     let id = RequestId::from_uuid(uuid::Uuid::now_v7());
     let span = tracing::info_span!("request", request_id = %id, method = %req.method());
+    let started = std::time::Instant::now();
+    let in_flight = metrics::InFlight::start();
     let mut res = tracing::Instrument::instrument(REQUEST_ID.scope(id, next.run(req)), span).await;
+    // axum's own body-limit rejection is plain text; keep the one error format.
+    if res.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && res.headers().get(header::CONTENT_TYPE)
+            != Some(&HeaderValue::from_static("application/json"))
+    {
+        res = REQUEST_ID
+            .scope(id, async {
+                HttpError(ApiError::PayloadTooLarge).into_response()
+            })
+            .await;
+    }
+    drop(in_flight);
+    metrics::record(res.status(), started.elapsed());
     if let Ok(v) = HeaderValue::from_str(&id.to_string()) {
         res.headers_mut().insert("x-request-id", v);
     }
@@ -409,6 +451,9 @@ macro_rules! with_caller {
 mod admin;
 mod forms;
 mod mcp;
+pub mod metrics;
+pub mod proxy;
+use proxy::client_ip;
 mod mfa;
 mod oauth;
 pub use oauth::{OAuthWeb, with_oauth};
@@ -515,25 +560,6 @@ fn credentials(body: &Bytes) -> ApiResult<Credentials> {
         .map_err(|_| ApiError::InvalidInput("body must be {\"email\", \"password\"}".into()).into())
 }
 
-/// The address of the connecting peer; if it comes from a reverse proxy on the same machine, the
-/// last `X-Forwarded-For` entry added by the proxy. The header is not read for external requests
-/// (it can be spoofed).
-// shortcut: only a loopback proxy is trusted; if the proxy is on another machine all clients count
-// as one IP, which will need a trusted proxy list setting.
-fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-    if !peer.to_canonical().is_loopback() {
-        return peer;
-    }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(peer)
-}
-
 /// The address is only known with a real listener; tests that call the router directly have none.
 type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
@@ -577,11 +603,14 @@ async fn token(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<LoginResult>> {
+    let ip = peer
+        .as_ref()
+        .map(|Extension(ConnectInfo(addr))| client_ip(addr.ip(), &headers));
     let project = limited_project(&auth, id, &headers, peer).await?;
     match grant.grant_type.as_deref() {
         Some("password") => {
             let c = credentials(&body)?;
-            Ok(Json(auth.login(project, &c.email, &c.password).await?))
+            Ok(Json(auth.login(project, &c.email, &c.password, ip).await?))
         }
         Some("refresh_token") => {
             let r = refresh_body(&body)?;
@@ -1061,23 +1090,6 @@ mod tests {
         assert!(ok("https://any.com", None, None));
         assert_eq!(path_project("/p/7/v1/rest/x").map(|p| p.get()), Some(7));
         assert!(path_project("/health").is_none());
-    }
-
-    #[test]
-    fn forwarded_for_is_read_only_from_loopback_proxy() {
-        let mut h = HeaderMap::new();
-        h.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.1.1.1, 2.2.2.2"),
-        );
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(client_ip(ip("127.0.0.1"), &h), ip("2.2.2.2"));
-        assert_eq!(client_ip(ip("::1"), &h), ip("2.2.2.2"));
-        assert_eq!(client_ip(ip("9.9.9.9"), &h), ip("9.9.9.9"));
-        assert_eq!(
-            client_ip(ip("127.0.0.1"), &HeaderMap::new()),
-            ip("127.0.0.1")
-        );
     }
 
     #[tokio::test]
