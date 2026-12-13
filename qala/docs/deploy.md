@@ -43,8 +43,10 @@ qala doctor                        # ortam, bağlantı ve rol yetkilerini denetl
 qala migrate                       # sonra aşağıdaki grant'ler
 qala project create uygulamam      # "proje 1 hazır"
 qala db push 1 schema.sql
-qala keys create 1                 # qala_pk_1_... → istemciye
-qala keys revoke qala_pk_1_...      # sızan anahtarı kapatır (en geç 60 sn)
+qala keys create 1                 # qala_pk_v1_1_... → istemciye
+qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_... → yalnızca kendi sunucunuza (RLS'yi atlar)
+qala keys revoke qala_pk_v1_1_...  # sızan anahtarı kapatır (en geç 60 sn); anahtar elde yoksa --id
+qala secrets scan .                # dağıtımdan önce: dosyalarda sk anahtarı var mı
 qala project upgrade 1          # sonraki sürümlerde, mevcut projeler için
 qala project cors 1 https://uygulamam.com   # yalnızca bu projeye; --clear ile QALA_CORS_ORIGINS'e döner
 qala serve --listen 127.0.0.1:8080   # QALA_META_URL qala_app ile, QALA_ADMIN_URL yok
@@ -58,7 +60,11 @@ GRANT CONNECT ON DATABASE qala_meta TO qala_app;
 GRANT SELECT ON projects, project_secrets, api_keys, signing_keys, refresh_tokens TO qala_app;
 GRANT INSERT ON signing_keys TO qala_app;
 GRANT INSERT, UPDATE, DELETE ON refresh_tokens TO qala_app;
+GRANT UPDATE (last_used_at) ON api_keys TO qala_app;
 ```
+
+`sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya
+yerleştirin. Planlı değişimde örtüşme (en çok 24 saat) eski ve yeni anahtarın birlikte çalışmasını sağlar.
 
 ## 3. HTTPS: Caddy (sertifika otomatik)
 

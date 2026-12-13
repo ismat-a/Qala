@@ -19,11 +19,18 @@ pub struct TenantMigration {
 }
 
 /// Sırayla uygulanır; sürümler 1'den başlayıp birer artar.
-pub static TENANT_MIGRATIONS: &[TenantMigration] = &[TenantMigration {
-    version: 1,
-    name: "exposed_tables",
-    sql: include_str!("../../../migrations/tenant/0001_exposed_tables.sql"),
-}];
+pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
+    TenantMigration {
+        version: 1,
+        name: "exposed_tables",
+        sql: include_str!("../../../migrations/tenant/0001_exposed_tables.sql"),
+    },
+    TenantMigration {
+        version: 2,
+        name: "service_grants",
+        sql: include_str!("../../../migrations/tenant/0002_service_grants.sql"),
+    },
+];
 
 /// Projelerin ulaşması gereken sürüm (meta `projects.schema_version`).
 pub fn latest_version() -> i32 {
