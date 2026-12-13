@@ -177,6 +177,12 @@ qala/
   (parola + TOTP), `auth/admin/users/{id}[/export]` (sk). SDK `exportMyData`, `deleteAccount`. Test:
   `tests/src/privacy.rs`. Kalan: kullanıcı kapsamlı şifreli kolon ile kripto-imha (yedeklerdeki kopyalar için),
   büyük veride asenkron dışa aktarma + imzalı URL, kolon bazlı anonimleştirme politikası
+- [x] Proje kopyası ve anonimleştirme (2026-12-13, Faz 7 / Y32): tenant 0007 `qala.user_sql_log` (`db push` aynı
+  transaction'da kaydeder), `Provisioner::branch_into` = geçmişi yeni projede yeniden oynat + `copy_data` (kaynak
+  `REPEATABLE READ READ ONLY`, hedef tek transaction, ikili `COPY` akışı, yabancı anahtar sırası, sayaçlar ileri,
+  olay / realtime günlüğü temizlenir). `--anonymize`: kolon yorumu `qala:mask=...` ya da ad tahmini; tohumlu md5
+  maske, `auth.users` e-postası kimlikten, parola özeti geçersiz. `qala project branch`. Test: `tests/src/branch.rs`.
+  Kalan: Storage dosyalarının kopyası, kopya için süre sonu, 0007'den önceki şemanın otomatik çıkarılması
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

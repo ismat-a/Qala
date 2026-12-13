@@ -12,6 +12,8 @@ pub enum TenantError {
     },
     #[error("migration süre sınırını aştı; oturumu sonlandırıldı, değişiklikler geri alındı")]
     MigrationTimeout,
+    #[error("hedef proje {0} boş değil (şema geçmişi var); kopya yeni bir projeye yapılır")]
+    BranchTargetNotEmpty(ProjectId),
     #[error("rastgele sayı üretilemedi")]
     Rng,
     #[error(transparent)]

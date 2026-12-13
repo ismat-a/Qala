@@ -8,6 +8,8 @@
 #[cfg(test)]
 mod auth;
 #[cfg(test)]
+mod branch;
+#[cfg(test)]
 mod jobs;
 #[cfg(test)]
 mod keys;

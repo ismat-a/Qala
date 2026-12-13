@@ -234,6 +234,21 @@ enum ProjectCommand {
     },
     /// Geri dönüşüm kutusundaki projeyi geri alır.
     Restore { id: i64 },
+    /// Projenin kopyasını yeni bir projede açar: şema (`qala db push` geçmişi), kullanıcılar,
+    /// bucket'lar ve `public` tabloları. Dosyalar ve oturumlar kopyalanmaz.
+    Branch {
+        /// Kaynak proje.
+        from: i64,
+        /// Yeni projenin slug'ı.
+        slug: String,
+        /// Kişisel veriyi maskeler (e-posta, ad, telefon, adres, IP...; kolon yorumu
+        /// `qala:mask=email|name|phone|text|null|keep` ile ayarlanır). Parolalar geçersiz olur.
+        #[arg(long)]
+        anonymize: bool,
+        /// Maskeleme tohumu: aynı tohum aynı sonucu verir. Verilmezse rastgele.
+        #[arg(long, requires = "anonymize")]
+        seed: Option<String>,
+    },
     /// Yarım kalmış kurulumu tamamlar (tekrar çalıştırılabilir).
     Provision { id: i64 },
     /// Projeyi son tenant şema sürümüne getirir (tekrar çalıştırılabilir). Sunucunun işçisi bunu
@@ -1187,6 +1202,12 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
             id
         }
         ProjectCommand::Cors { .. } => unreachable!("main ayrı işler"),
+        ProjectCommand::Branch {
+            from,
+            slug,
+            anonymize,
+            seed,
+        } => return branch(&meta, from, &slug, anonymize, seed).await,
         ProjectCommand::List => {
             for p in meta.list_projects().await? {
                 let note = p
@@ -1252,6 +1273,53 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
             "proje {id}: çalıştırılacak iş yok (kuyrukta bekliyor olabilir: `qala jobs list`)"
         );
     }
+    Ok(())
+}
+
+async fn branch(
+    meta: &MetaDb,
+    from: i64,
+    slug: &str,
+    anonymize: bool,
+    seed: Option<String>,
+) -> anyhow::Result<()> {
+    let src = ProjectId::new(from).context("proje kimliği pozitif olmalı")?;
+    let prov = provisioner(meta)?;
+    prov.user_sql_history(src)
+        .await
+        .with_context(|| format!("kaynak proje {src} okunamadı"))?;
+    let seed = match seed {
+        Some(s) => s,
+        None => qala_tenant::BranchOptions::random_seed()?,
+    };
+    let opts = qala_tenant::BranchOptions { anonymize, seed };
+    let dst = meta
+        .create_project(slug)
+        .await
+        .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?;
+    let worker = Worker::new(meta.clone(), provisioner(meta)?);
+    for o in worker.drain_project(dst).await? {
+        if let Outcome::Retry { op, error } | Outcome::Dead { op, error } = o {
+            bail!("proje {dst}: {} başarısız: {error}", op.kind);
+        }
+    }
+    let copied = prov.branch_into(src, dst, &opts).await.with_context(|| {
+        format!(
+            "kopya yarıda kaldı; proje {dst} eksik, `qala project delete {dst} --now` ile silip tekrar deneyin"
+        )
+    })?;
+    for t in &copied {
+        let masked = if t.masked.is_empty() {
+            String::new()
+        } else {
+            format!("  maskeli: {}", t.masked.join(", "))
+        };
+        println!("{:<40} {:>10} satır{masked}", t.table, t.rows);
+    }
+    println!(
+        "proje {src} → proje {dst} ({slug}){}",
+        if anonymize { ", anonimleştirildi" } else { "" }
+    );
     Ok(())
 }
 
