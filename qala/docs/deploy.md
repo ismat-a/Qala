@@ -39,6 +39,7 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
 | `QALA_PROJECT_RPS` | Data API'de proje başına saniyede istek, süreç başına (varsayılan 200, patlama payı iki katı; `0`: sınır yok). Aşan istek `429` + `Retry-After` alır |
 | `QALA_STORAGE_DIR` | Storage dosyalarının dizini (`<dizin>/<proje>/<nesne id>`). Verilmezse Storage uçları kapalı (`404`). Tek düğüm içindir: birden çok kopya aynı dizini (paylaşılan disk) görmeli. Yedeğe veritabanıyla birlikte alınmalı |
+| `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhook'lar http'ye ve yerel / özel ağ adreslerine de gider. **Yalnızca geliştirme**: prodüksiyonda (`QALA_ENV=production`) sunucu başlamaz. Webhook işçisi her `qala serve` sürecinde çalışır; giden https trafiğine izin verilmeli |
 | `QALA_STORAGE_MAX_BYTES` | Tek dosyanın üst sınırı (varsayılan 50 MiB); bucket'ın `max_bytes`'ı daha küçükse o geçerli. İstek zaman aşımı 30 sn olduğu için büyük dosyalar yavaş bağlantıda kesilebilir |
 
 ```powershell
@@ -67,6 +68,8 @@ GRANT INSERT, UPDATE, DELETE ON refresh_tokens TO qala_app;
 GRANT UPDATE (last_used_at) ON api_keys TO qala_app;
 GRANT SELECT, INSERT, UPDATE ON usage_daily TO qala_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO qala_app;
+GRANT SELECT, UPDATE ON webhooks TO qala_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON webhook_deliveries TO qala_app;
 ```
 
 `sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya

@@ -35,3 +35,5 @@ mod support;
 mod tenant_pool;
 #[cfg(test)]
 mod usage;
+#[cfg(test)]
+mod webhooks;

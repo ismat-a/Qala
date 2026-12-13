@@ -192,7 +192,17 @@ pub(crate) async fn upload(
     let res = with_caller!(&caller, |ctx| storage::insert(&pool, ctx, &new, place)
         .await);
     match res {
-        Ok(row) => Ok(json_text(StatusCode::CREATED, row)),
+        Ok(row) => {
+            auth.emit_event(
+                key.project,
+                "storage.object.created",
+                serde_json::json!({
+                    "bucket": bucket, "name": name, "size": size, "content_type": ctype,
+                }),
+            )
+            .await;
+            Ok(json_text(StatusCode::CREATED, row))
+        }
         Err(e) => {
             // Taşındıysa ama commit olmadıysa dosya kayıtsız kalmasın.
             let _ = tokio::fs::remove_file(&dest).await;
@@ -280,6 +290,12 @@ pub(crate) async fn remove(
     {
         tracing::warn!(object = %obj, error = %e, "silinen nesnenin dosyası kaldırılamadı");
     }
+    auth.emit_event(
+        key.project,
+        "storage.object.deleted",
+        serde_json::json!({ "bucket": bucket, "name": name }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

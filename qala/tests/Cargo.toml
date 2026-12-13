@@ -17,6 +17,7 @@ qala-tenant.workspace = true
 qala-jobs.workspace = true
 qala-auth.workspace = true
 qala-server.workspace = true
+qala-webhooks.workspace = true
 axum.workspace = true
 tower.workspace = true
 serde_json.workspace = true

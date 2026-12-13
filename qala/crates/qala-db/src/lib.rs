@@ -14,6 +14,7 @@ pub mod rest;
 pub mod schema_cache;
 pub mod scoped_tx;
 pub mod storage;
+pub mod webhooks;
 
 pub use budget::{Budget, BudgetPermit};
 pub use ctx::{Anon, Authed, Ctx, RoleState, Service};
@@ -28,3 +29,4 @@ pub use pool::{TenantConnectOptions, TenantPool};
 pub use registry::{PoolRegistry, RegistryConfig};
 pub use scoped_tx::ScopedTx;
 pub use sqlx::postgres::PgSslMode;
+pub use webhooks::{ClaimedDelivery, DeliveryInfo, DeliveryResult, WebhookInfo};
