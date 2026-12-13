@@ -146,3 +146,58 @@ mod tests {
         assert!(l.attempt(q, "kurban@x.com").is_err());
     }
 }
+
+/// Proje başına istek kovası (token bucket): saniyede `rate` jeton dolar, en çok `burst` birikir.
+// shortcut: süreç içi; çok kopyalı çalışınca sınır kopya başına işler (toplam = kopya × rate).
+#[derive(Debug)]
+pub struct ProjectRate {
+    rate: f64,
+    burst: f64,
+    buckets: DashMap<ProjectId, (f64, Instant)>,
+}
+
+impl ProjectRate {
+    /// `rate` 0 ise sınır yok.
+    pub fn new(rate: u32, burst: u32) -> Self {
+        Self {
+            rate: f64::from(rate),
+            burst: f64::from(burst.max(rate).max(1)),
+            buckets: DashMap::new(),
+        }
+    }
+
+    /// Bir jeton harcar; kova boşsa bir jetonun dolmasına kalan saniye (en az 1).
+    pub fn take(&self, project: ProjectId) -> Result<(), u32> {
+        if self.rate <= 0.0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut e = self.buckets.entry(project).or_insert((self.burst, now));
+        let (tokens, last) = *e;
+        let tokens = (tokens + now.duration_since(last).as_secs_f64() * self.rate).min(self.burst);
+        if tokens < 1.0 {
+            *e = (tokens, now);
+            let wait = ((1.0 - tokens) / self.rate).ceil().max(1.0);
+            return Err(wait as u32);
+        }
+        *e = (tokens - 1.0, now);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_allows_burst_then_limits_per_project() {
+        let r = ProjectRate::new(1, 3);
+        let (a, b) = (ProjectId::new(1).unwrap(), ProjectId::new(2).unwrap());
+        for _ in 0..3 {
+            assert!(r.take(a).is_ok());
+        }
+        assert_eq!(r.take(a), Err(1));
+        assert!(r.take(b).is_ok());
+        assert!(ProjectRate::new(0, 0).take(a).is_ok());
+    }
+}

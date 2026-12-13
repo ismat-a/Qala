@@ -18,7 +18,8 @@ pub use ctx::{Anon, Authed, Ctx, RoleState, Service};
 pub use envelope::{CryptoError, KeyRingError, MasterKey, MasterKeys, SealedSecret, SecretPurpose};
 pub use error::DbError;
 pub use meta::{
-    ApiKeyInfo, ApiKeyRecord, MetaDb, ProjectStatus, RefreshToken, SessionInfo, TenantCredentials,
+    ApiKeyInfo, ApiKeyRecord, Idempotency, MetaDb, ProjectStatus, RefreshToken, SessionInfo,
+    TenantCredentials,
 };
 pub use ops::{LeaderLock, Op, OpInfo, OpKind, ProjectInfo, Reconciled};
 pub use pool::{TenantConnectOptions, TenantPool};

@@ -18,8 +18,10 @@ use crate::apikey::{self, KeyKind};
 use crate::error::AuthError;
 use crate::jwt::{ACCESS_TTL_SECS, SigningKey};
 use crate::limiter::LoginLimiter;
+use crate::limiter::ProjectRate;
 use crate::password::{Hasher, Password};
 use crate::refresh::{self, REFRESH_TTL_SECS};
+use crate::usage::{Metric, Usage};
 
 const UNIQUE_VIOLATION: &str = "23505";
 /// `tv` önbelleğinin kayıt tavanı.
@@ -119,7 +121,12 @@ pub struct Auth {
     token_versions: DashMap<(ProjectId, Uuid), (u32, Instant)>,
     tv_ttl: Duration,
     refresh_grace: Duration,
+    project_rate: ProjectRate,
+    usage: Usage,
 }
+
+/// Data API'de proje başına saniyede istek (süreç başına); patlama payı iki katı.
+pub const DEFAULT_PROJECT_RPS: u32 = 200;
 
 impl Auth {
     /// `max_concurrent_hashes`: aynı anda çalışan Argon2 sayısı (her biri ~19 MiB).
@@ -144,7 +151,48 @@ impl Auth {
             token_versions: DashMap::new(),
             tv_ttl: TV_CACHE_TTL,
             refresh_grace: REFRESH_GRACE,
+            project_rate: ProjectRate::new(DEFAULT_PROJECT_RPS, 2 * DEFAULT_PROJECT_RPS),
+            usage: Usage::default(),
         })
+    }
+
+    /// Data API proje hız sınırı (saniyede istek, patlama payı); `rps` 0: sınır yok.
+    pub fn with_project_rate(mut self, rps: u32, burst: u32) -> Self {
+        self.project_rate = ProjectRate::new(rps, burst);
+        self
+    }
+
+    pub fn meta(&self) -> &MetaDb {
+        &self.meta
+    }
+
+    /// Bir Data API isteği: hız sınırı ve sayaç. Sınıra takılan istek ayrıca sayılır.
+    pub fn admit_rest(&self, project: ProjectId) -> Result<(), AuthError> {
+        if let Err(retry_after_secs) = self.project_rate.take(project) {
+            self.usage.record(project, Metric::RateLimited);
+            return Err(AuthError::TooManyAttempts { retry_after_secs });
+        }
+        self.usage.record(project, Metric::Rest);
+        Ok(())
+    }
+
+    /// Kullanım sayacını artırır (yalnızca bellekte).
+    pub fn record_usage(&self, project: ProjectId, metric: Metric) {
+        self.usage.record(project, metric);
+    }
+
+    /// Bellekteki kullanım sayaçlarını meta'ya ekler; yazılamazsa sayaçlar korunur.
+    pub async fn flush_usage(&self) -> Result<usize, AuthError> {
+        let rows = self.usage.drain();
+        let batch: Vec<_> = rows
+            .iter()
+            .map(|&(p, m, n)| (p, m.as_str(), i64::try_from(n).unwrap_or(i64::MAX)))
+            .collect();
+        if let Err(e) = self.meta.add_usage(&batch).await {
+            self.usage.restore(&rows);
+            return Err(e.into());
+        }
+        Ok(rows.len())
     }
 
     /// Refresh tolerans penceresi; `REFRESH_GRACE_MAX` ile sınırlanır.

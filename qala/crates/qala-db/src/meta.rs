@@ -382,6 +382,151 @@ impl MetaDb {
         Ok(())
     }
 
+    /// Kullanım sayaçlarını bugünün (UTC) satırlarına ekler.
+    pub async fn add_usage(&self, rows: &[(ProjectId, &'static str, i64)]) -> Result<(), DbError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let projects: Vec<i64> = rows.iter().map(|r| r.0.get()).collect();
+        let metrics: Vec<&str> = rows.iter().map(|r| r.1).collect();
+        let counts: Vec<i64> = rows.iter().map(|r| r.2).collect();
+        // Silinmiş projenin sayacı sessizce düşer (JOIN), FK hatası tüm partiyi kaybettirmez.
+        sqlx::query(
+            "INSERT INTO usage_daily (project_id, day, metric, count)
+             SELECT u.p, (now() AT TIME ZONE 'UTC')::date, u.m, u.c
+             FROM unnest($1::int8[], $2::text[], $3::int8[]) AS u(p, m, c)
+             JOIN projects ON projects.id = u.p
+             ON CONFLICT (project_id, day, metric)
+             DO UPDATE SET count = usage_daily.count + EXCLUDED.count",
+        )
+        .bind(projects)
+        .bind(metrics)
+        .bind(counts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Son `days` günün sayaçları, yeniden eskiye: (gün `YYYY-MM-DD`, metrik, sayı).
+    pub async fn usage(
+        &self,
+        project: ProjectId,
+        days: i32,
+    ) -> Result<Vec<(String, String, i64)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT to_char(day, 'YYYY-MM-DD'), metric, count FROM usage_daily
+             WHERE project_id = $1 AND day > (now() AT TIME ZONE 'UTC')::date - $2
+             ORDER BY day DESC, metric",
+        )
+        .bind(project.get())
+        .bind(days)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Idempotency kaydını alır. Yeni kayıt (veya 24 saati geçmiş ya da kirası 60 sn önce
+    /// dolmuş eski kayıt) yazıldıysa `Begun`; yoksa mevcut kaydın durumu.
+    pub async fn idempotency_begin(
+        &self,
+        project: ProjectId,
+        principal: &str,
+        key: &str,
+        fingerprint: &[u8],
+    ) -> Result<Idempotency, DbError> {
+        let took: Option<bool> = sqlx::query_scalar(
+            "INSERT INTO idempotency_keys (project_id, principal, key, fingerprint)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (project_id, principal, key) DO UPDATE
+               SET fingerprint = EXCLUDED.fingerprint, status = NULL, response = NULL,
+                   started_at = now()
+               WHERE idempotency_keys.started_at < now() - interval '24 hours'
+                  OR (idempotency_keys.status IS NULL
+                      AND idempotency_keys.started_at < now() - interval '60 seconds'
+                      AND idempotency_keys.fingerprint = EXCLUDED.fingerprint)
+             RETURNING true",
+        )
+        .bind(project.get())
+        .bind(principal)
+        .bind(key)
+        .bind(fingerprint)
+        .fetch_optional(&self.pool)
+        .await?;
+        if took.is_some() {
+            return Ok(Idempotency::Begun);
+        }
+        let row: Option<(Vec<u8>, Option<i16>, Option<String>)> = sqlx::query_as(
+            "SELECT fingerprint, status, response FROM idempotency_keys
+             WHERE project_id = $1 AND principal = $2 AND key = $3",
+        )
+        .bind(project.get())
+        .bind(principal)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            // arada süpürüldü: bir sonraki deneme yeniden yazar
+            None => Idempotency::InFlight,
+            Some((f, _, _)) if f != fingerprint => Idempotency::Mismatch,
+            Some((_, Some(status), Some(body))) => Idempotency::Done { status, body },
+            Some(_) => Idempotency::InFlight,
+        })
+    }
+
+    /// Başarılı isteğin yanıtını yazar.
+    pub async fn idempotency_finish(
+        &self,
+        project: ProjectId,
+        principal: &str,
+        key: &str,
+        status: i16,
+        body: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE idempotency_keys SET status = $4, response = $5
+             WHERE project_id = $1 AND principal = $2 AND key = $3 AND status IS NULL",
+        )
+        .bind(project.get())
+        .bind(principal)
+        .bind(key)
+        .bind(status)
+        .bind(body)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// İstek hatayla bittiyse kaydı siler: istemci aynı anahtarla yeniden deneyebilir.
+    pub async fn idempotency_abort(
+        &self,
+        project: ProjectId,
+        principal: &str,
+        key: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM idempotency_keys
+             WHERE project_id = $1 AND principal = $2 AND key = $3 AND status IS NULL",
+        )
+        .bind(project.get())
+        .bind(principal)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 24 saati geçen kayıtları siler (en çok `limit`). Silinen sayısı.
+    pub async fn delete_expired_idempotency(&self, limit: i64) -> Result<u64, DbError> {
+        let r = sqlx::query(
+            "DELETE FROM idempotency_keys WHERE ctid = ANY (ARRAY(
+                 SELECT ctid FROM idempotency_keys
+                 WHERE started_at < now() - interval '24 hours' LIMIT $1))",
+        )
+        .bind(limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
     /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler). `family`:
     /// oturum kimliği; döndürmede eski token'ınki, yeni girişte yeni bir kimlik. `started_at`:
     /// oturumun başladığı an (unix sn), yeni oturumda `None`.
@@ -800,6 +945,19 @@ pub struct ApiKeyRecord {
     pub kind: String,
     /// Süreliyse kalan süre.
     pub expires_in: Option<Duration>,
+}
+
+/// `idempotency_begin` sonucu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Idempotency {
+    /// Kayıt bu isteğe ait; işlenip `finish` veya `abort` çağrılmalı.
+    Begun,
+    /// Aynı anahtar başka bir istekle (farklı gövde / yol) kullanılmış.
+    Mismatch,
+    /// Aynı istek hâlâ işleniyor.
+    InFlight,
+    /// Önceki yanıt.
+    Done { status: i16, body: String },
 }
 
 /// Anahtar listesi satırı (zamanlar unix sn).

@@ -37,6 +37,7 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_MASTER_KEY` | Dosya yerine tek anahtar: 32 baytın base64'ü (`openssl rand -base64 32`); sürümü `QALA_MASTER_KEY_ID` (varsayılan 1). `QALA_MASTER_KEY_FILE` ile birlikte verilemez |
 | `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa veya ağ üzerindeki `QALA_META_URL` / `QALA_ADMIN_URL` `sslmode=verify-full` değilse sunucu başlamaz (loopback ve Unix soketi muaf) |
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
+| `QALA_PROJECT_RPS` | Data API'de proje başına saniyede istek, süreç başına (varsayılan 200, patlama payı iki katı; `0`: sınır yok). Aşan istek `429` + `Retry-After` alır |
 
 ```powershell
 qala doctor                        # ortam, bağlantı ve rol yetkilerini denetler; eksikse ne yapılacağını yazar
@@ -47,6 +48,7 @@ qala keys create 1                 # qala_pk_v1_1_... → istemciye
 qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_... → yalnızca kendi sunucunuza (RLS'yi atlar)
 qala keys revoke qala_pk_v1_1_...  # sızan anahtarı kapatır (en geç 60 sn); anahtar elde yoksa --id
 qala secrets scan .                # dağıtımdan önce: dosyalarda sk anahtarı var mı
+qala usage 1 --days 7              # günlük rest / auth / 429 sayıları (UTC)
 qala project upgrade 1          # sonraki sürümlerde, mevcut projeler için
 qala project cors 1 https://uygulamam.com   # yalnızca bu projeye; --clear ile QALA_CORS_ORIGINS'e döner
 qala serve --listen 127.0.0.1:8080   # QALA_META_URL qala_app ile, QALA_ADMIN_URL yok
@@ -61,6 +63,8 @@ GRANT SELECT ON projects, project_secrets, api_keys, signing_keys, refresh_token
 GRANT INSERT ON signing_keys TO qala_app;
 GRANT INSERT, UPDATE, DELETE ON refresh_tokens TO qala_app;
 GRANT UPDATE (last_used_at) ON api_keys TO qala_app;
+GRANT SELECT, INSERT, UPDATE ON usage_daily TO qala_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO qala_app;
 ```
 
 `sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya
