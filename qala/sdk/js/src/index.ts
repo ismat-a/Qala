@@ -359,6 +359,36 @@ export class Table<T> implements PromiseLike<T[]> {
     }) as Promise<T>;
   }
 
+  /**
+   * pgvector benzerlik araması: `from("items").eq("category", "a").search("embedding", v, { k: 5 })`.
+   * Önce eklenen filtreler uygulanır (sıra / sayfalama değil). Satırlarda aranan kolon yoktur,
+   * `_distance` vardır; en yakın önce.
+   */
+  search(
+    column: keyof T & string,
+    vector: number[],
+    opts: { k?: number; metric?: "cosine" | "l2" | "inner_product"; maxDistance?: number } = {},
+  ): Promise<(Omit<T, typeof column> & { _distance: number })[]> {
+    const filter: Record<string, string> = {};
+    for (const [k, v] of this.#query) {
+      if (k === "order" || k === "limit" || k === "offset" || k in filter) {
+        return Promise.reject(new TypeError(`search ile ${k} kullanılamaz (yalnızca tek kolon filtresi)`));
+      }
+      filter[k] = v;
+    }
+    return this.#c.request(`${this.#path()}/search`, {
+      method: "POST",
+      json: {
+        column,
+        vector,
+        ...(opts.k !== undefined && { k: opts.k }),
+        ...(opts.metric && { metric: opts.metric }),
+        ...(opts.maxDistance !== undefined && { max_distance: opts.maxDistance }),
+        ...(Object.keys(filter).length > 0 && { filter }),
+      },
+    }) as Promise<(Omit<T, typeof column> & { _distance: number })[]>;
+  }
+
   /** Filtreye uyan satırları değiştirir; filtreleri ardından ekleyin. */
   update(patch: Partial<T>, opts: WriteOptions = {}): this {
     this.#method = "PATCH";

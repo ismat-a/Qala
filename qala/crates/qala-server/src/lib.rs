@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use qala_auth::{Auth, Jwks, LoginResult, Metric, Session, SessionView, UserInfo, VerifiedKey};
 use qala_db::rest::{self, Select};
+use qala_db::vector;
 use qala_db::{Anon, Authed, Ctx, Idempotency, Service};
 use qala_types::{ApiError, ProjectId, RequestId};
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,10 @@ pub fn router_with(
         .route("/p/{project}/admin/app.css", get(admin::app_css))
         .route("/p/{project}/v1/admin/overview", get(admin::overview))
         .route("/p/{project}/v1/admin/users", get(admin::users))
+        .route(
+            "/p/{project}/v1/rest/{table}/search",
+            post(rest_vector_search),
+        )
         .route(
             "/p/{project}/v1/rest/{table}",
             get(rest_select)
@@ -698,6 +703,55 @@ async fn rest_select(
     let pool = auth.registry().get(key.project).await?;
     let caller = Caller::resolve(&auth, &key, &headers).await?;
     let rows = with_caller!(caller, |ctx| rest::select(&pool, &ctx, &table, &q).await?);
+    Ok(json_text(StatusCode::OK, rows))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorBody {
+    column: String,
+    vector: Vec<f32>,
+    #[serde(default)]
+    k: Option<u32>,
+    #[serde(default)]
+    metric: Option<String>,
+    #[serde(default)]
+    filter: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    max_distance: Option<f64>,
+}
+
+/// `POST /rest/{tablo}/search`: pgvector benzerlik araması (`docs/vector.md`).
+async fn rest_vector_search(
+    State(auth): State<Arc<Auth>>,
+    Path((id, table)): Path<(i64, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let key = rest_key(&auth, id, &headers).await?;
+    let b: VectorBody = serde_json::from_slice(&body).map_err(|e| {
+        ApiError::InvalidInput(
+            format!("gövde {{column, vector, k?, metric?, filter?, max_distance?}}: {e}").into(),
+        )
+    })?;
+    let metric = match b.metric.as_deref() {
+        None => vector::Metric::Cosine,
+        Some(m) => vector::Metric::parse(m).ok_or_else(|| {
+            ApiError::InvalidInput("metric cosine, l2 veya inner_product olmalı".into())
+        })?,
+    };
+    let q = vector::VectorQuery {
+        column: b.column,
+        embedding: b.vector,
+        metric,
+        k: b.k.unwrap_or(vector::DEFAULT_K),
+        filter: vector::filter_from_json(b.filter.as_ref())?,
+        max_distance: b.max_distance,
+    };
+    let pool = auth.registry().get(key.project).await?;
+    let caller = Caller::resolve(&auth, &key, &headers).await?;
+    let rows = with_caller!(caller, |ctx| vector::search(&pool, &ctx, &table, &q)
+        .await?);
     Ok(json_text(StatusCode::OK, rows))
 }
 

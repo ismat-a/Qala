@@ -10,6 +10,9 @@ bir ortam kurmanın yolu budur.
    sırayla yeni projede yeniden çalıştırılır. Tablolar, RLS politikaları, fonksiyonlar, yorumlar aynen kurulur.
    Geçmiş, tenant 0007'den sonra çalışan `db push`'lardan başlar; daha önce kurulmuş bir projede önce şemayı
    bir kez daha `db push` ile uygulayın (ya da `CREATE ... IF NOT EXISTS` ile yazılmış dosyaları).
+   Dosyalarda kaynağın rol adları (`p_<kaynak>_anon`, `_user`, `_service` …) tam tanımlayıcı olarak geçiyorsa
+   kopyanın rolleriyle değiştirilir; böylece `GRANT`'lar kopyada doğru rollere gider. Kaynakta kurulu eklentiler
+   (ör. pgvector) önce hedefe kurulur.
 2. **Veri:** kaynaktan tek bir anlık görüntü (`REPEATABLE READ READ ONLY`) alınır ve hedefe tek transaction'da
    yazılır; arada hata olursa hedefte hiç satır kalmaz.
    - `auth.users` (id, e-posta, parola özeti, token sürümü)

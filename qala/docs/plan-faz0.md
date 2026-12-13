@@ -212,6 +212,12 @@ qala/
   `service`). Tablo / kullanıcı / form işlemleri var olan uçlarla. Test: `tests/src/admin.rs`. Tasarımdan sapma:
   ayrı yönetici hesabı yerine proje gizli anahtarı; ayar değişiklikleri CLI'da. Kalan: yönetici hesabı + roller,
   ayar düzenleme, SQL düzenleyici, depolama gezgini, grafikler
+- [x] Vektör arama (2026-12-13, Faz 7): `qala project vector <id>` pgvector'ı `public`'e kurar (superuser değilse
+  psql satırını verir). `POST /rest/{tablo}/search` `cosine` / `l2` / `inner_product`, k ≤ 100, Data API filtreleri,
+  `max_distance`, kolon türü ve boyutu katalogdan doğrulanır, RLS geçerli. Kopya ve geri yükleme eklentileri önce
+  kurar (manifest `extensions`); bu sırada kopyalanan `GRANT`'lardaki kaynak rol adları hedefe çevrilir (önceki
+  hata). SDK `Table.search`. Test: `tests/src/vector.rs` (CI'da pgvector zorunlu). Kalan: gömme üretimi (bilinçli
+  olarak dışarıda), indeks yönetimi için yardımcı
 - [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
   ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
   `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,

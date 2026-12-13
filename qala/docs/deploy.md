@@ -19,6 +19,9 @@ CREATE ROLE qala_app LOGIN PASSWORD '...';
 ortamına konmaz. Sızan bir servis ortamı proje verilerine yine ulaştırır (ana anahtar login parolalarını
 açar), ama rol / veritabanı oluşturma ve küme yönetimi yetkisi vermez.
 
+Vektör arama (isteğe bağlı) için pgvector paketi kurulur (`apt install postgresql-19-pgvector`); eklenti
+superuser ister, proje başına kurulumu [docs/vector.md](vector.md) anlatır.
+
 PostgreSQL portunu internete açmayın; yalnızca Qala'nın makinesinden erişilebilsin.
 
 ## 2. Derleme ve kurulum

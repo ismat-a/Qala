@@ -63,6 +63,9 @@ pub struct Manifest {
     /// Anlık görüntünün zamanı (sunucu saati, ISO 8601).
     pub snapshot_at: String,
     pub schema: Vec<String>,
+    /// Şemadan önce kurulacak eklentiler (`vector`). Eski yedeklerde yok.
+    #[serde(default)]
+    pub extensions: Vec<String>,
     pub tables: Vec<TableEntry>,
     /// Kayıtlı Storage nesneleri ve dosyası yedeğe alınabilenler.
     pub objects: u64,
@@ -205,6 +208,7 @@ impl Provisioner {
             .await
             .map_err(io)?;
         let schema = self.user_sql_history(src).await?;
+        let extensions = self.extensions(src).await?;
         self.grant_service(&[src]).await?;
         let (sp, sa) = (ProjectRoles::for_project(src), AdminRoles::for_project(src));
         let mut s = self.project_conn(src).await?;
@@ -320,6 +324,7 @@ impl Provisioner {
             project: src.get(),
             snapshot_at,
             schema,
+            extensions,
             tables,
             objects: objects.len() as u64,
             files,
@@ -354,8 +359,11 @@ impl Provisioner {
         if !self.user_sql_history(dst).await?.is_empty() {
             return Err(TenantError::BranchTargetNotEmpty(dst));
         }
+        self.install_extensions(dst, &manifest.extensions).await?;
+        let src = ProjectId::new(manifest.project).ok_or_else(|| bad("manifest: proje kimliği"))?;
         for sql in &manifest.schema {
-            self.run_user_sql(dst, sql).await?;
+            self.run_user_sql(dst, &crate::branch::retarget_roles(sql, src, dst))
+                .await?;
         }
         self.grant_service(&[dst]).await?;
         let (dp, da) = (ProjectRoles::for_project(dst), AdminRoles::for_project(dst));

@@ -103,6 +103,24 @@ test("sorgu kurucusu filtre, sıra ve sayfalamayı Data API biçiminde yazar", a
   await assert.rejects(async () => await c.from<Note>("notes").delete().limit(1), TypeError);
 });
 
+test("vektör araması filtreleri gövdeye taşır", async () => {
+  const f = fake(json(200, [{ id: 1, _distance: 0 }]));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  type Item = { id: number; category: string; embedding: number[] };
+  const rows = await c.from<Item>("items").eq("category", "a").search("embedding", [1, 0, 0], { k: 3, metric: "l2" });
+  assert.equal(rows[0]._distance, 0);
+  assert.equal(new URL(f.calls[0].url).pathname, "/p/7/v1/rest/items/search");
+  assert.equal(f.calls[0].method, "POST");
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), {
+    column: "embedding",
+    vector: [1, 0, 0],
+    k: 3,
+    metric: "l2",
+    filter: { category: "eq.a" },
+  });
+  await assert.rejects(c.from<Item>("items").limit(2).search("embedding", [1]), TypeError);
+});
+
 test("hata gövdesi QalaError olur; Retry-After okunur", async () => {
   const f = fake(json(429, { error: { code: "rate_limited", message: "yavaş", request_id: "r9" } }, { "retry-after": "2" }));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });

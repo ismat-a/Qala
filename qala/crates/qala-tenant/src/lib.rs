@@ -7,6 +7,7 @@ pub mod error;
 pub mod migrations;
 pub mod provision;
 pub mod scram;
+pub mod vector;
 
 pub use branch::{BranchOptions, CopiedTable};
 pub use error::TenantError;
