@@ -29,7 +29,7 @@ qala-auth = { path = "crates/qala-auth" }
 qala-server = { path = "crates/qala-server" }
 
 # çalışma zamanı ve HTTP (axum 0.8 serisi; tower-http eklenince 0.6 serisi, 0.7 değil)
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "fs", "io-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 # trace, request-id, timeout özellikleri kodları yazılınca eklenir
@@ -57,6 +57,8 @@ base64 = "0.22"
 # Parola özeti (Argon2id, RustCrypto); NFC normalizasyonu (sqlx üzerinden zaten ağaçta)
 argon2 = "0.5"
 unicode-normalization = "0.1"
+# akış yardımcıları (axum/hyper üzerinden zaten ağaçta)
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # CLI, log
 clap = { version = "4", features = ["derive"] }

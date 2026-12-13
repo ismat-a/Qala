@@ -1219,6 +1219,7 @@ name = "qala-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "futures-util",
  "qala-auth",
  "qala-db",
  "qala-types",
@@ -1229,6 +1230,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 

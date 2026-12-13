@@ -22,6 +22,9 @@ use tower::ServiceExt;
 
 use crate::support::{TestMeta, admin_or_skip, mgmt_options, next_project_id};
 
+/// Testlerde sunucunun tek dosya sınırı.
+pub(crate) const STORAGE_MAX_BYTES: u64 = 64 * 1024;
+
 pub(crate) const PW: &str = "uzun ve akılda kalan parola";
 
 pub(crate) async fn call(
@@ -62,6 +65,8 @@ pub(crate) struct Stack {
     pub registry: Arc<PoolRegistry>,
     pub app: Router,
     pub projects: Vec<ProjectId>,
+    /// Storage dosyalarının dizini (geçici, teste özel).
+    pub storage_dir: std::path::PathBuf,
 }
 
 impl Stack {
@@ -90,8 +95,11 @@ impl Stack {
             },
         ));
         let auth = Arc::new(Auth::new(meta.db.clone(), master, registry.clone(), 2).unwrap());
+        let storage_dir = std::env::temp_dir().join(format!("qala-it-{}", uuid::Uuid::now_v7()));
+        let storage = qala_server::Storage::new(&storage_dir, STORAGE_MAX_BYTES);
         Self {
-            app: qala_server::router(auth),
+            app: qala_server::router_with(auth, None, Some(storage)),
+            storage_dir,
             admin,
             meta,
             prov,

@@ -134,6 +134,12 @@ qala/
   `list_tables` / `select_rows` (`readOnlyHint`, en çok 100 satır, satırlar "veri" uyarısıyla), `qala://schema/<tablo>`
   kaynakları; yalnızca bu kimliğin yetkisi olan tablolar görünür. `Origin` başlıklı istek 403 (DNS rebinding).
   Test: `tests/src/mcp.rs`. Kalan: yazma araçları (onay + elicitation), RFC 9728 metadata ve OAuth, prompt şablonları
+- [x] Storage, ilk dilim (2026-12-13, Faz 5): tenant 0003 `storage.buckets` / `storage.objects` (proje sahibinin,
+  FORCE RLS; hazır kural yalnızca herkese açık bucket'ı okutur), `PUT / GET / DELETE /p/{id}/v1/storage/{bucket}/{ad}`
+  ve listeleme. Dosya yerel diskte (`QALA_STORAGE_DIR`), ad diske yazılmaz (nesne id'si); yükleme geçici dosyaya akar
+  (sınır + sha256), kayıt çağıranın rolüyle eklenir, dosya taşınır, commit. İndirmede `nosniff`, `sandbox` CSP, betik
+  türleri `attachment`. `qala storage bucket`. Test: `tests/src/storage.rs`. Kalan: S3 uyumlu depo, imzalı URL,
+  yetim dosya temizliği (çökme arası, proje silinince dosyalar), büyük dosya için parçalı yükleme, görsel dönüştürme
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

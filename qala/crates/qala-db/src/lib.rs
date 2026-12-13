@@ -12,6 +12,7 @@ pub mod registry;
 pub mod rest;
 pub mod schema_cache;
 pub mod scoped_tx;
+pub mod storage;
 
 pub use budget::{Budget, BudgetPermit};
 pub use ctx::{Anon, Authed, Ctx, RoleState, Service};

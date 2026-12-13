@@ -11,6 +11,7 @@ Durum: ilk kullanılabilir dilim.
 - **Yazmalarda tekrar güvenliği:** `POST` / `PATCH` / `DELETE` isteğine `Idempotency-Key` başlığı verilirse aynı istek 24 saat içinde bir kez işlenir; tekrarı önceki yanıtı `Idempotent-Replay: true` ile döner, aynı anahtarla farklı istek `422`, ilki sürerken `409`. Hata yanıtları saklanmaz.
 - **Kullanım ve hız sınırı:** proje başına günlük sayaçlar (`qala usage <id>`), Data API'de proje başına saniyede istek sınırı (`QALA_PROJECT_RPS`, varsayılan 200; aşan `429` + `Retry-After`).
 - **MCP sunucusu:** `POST /p/{id}/mcp` (durumsuz Streamable HTTP; 2026-07-28, 2025-11-25, 2025-06-18). AI ajanları `list_tables` ve `select_rows` araçlarıyla, `qala://schema/<tablo>` kaynaklarıyla projeyi okur; yetki Data API ile aynı (anahtar + isteğe bağlı Bearer, RLS). Yazma araçları henüz yok.
+- **Storage:** bucket'larda dosya yükleme / indirme / listeleme / silme (`/p/{id}/v1/storage/...`), yerel diskte (`QALA_STORAGE_DIR`). Erişim `storage.objects` üzerindeki RLS politikalarıyla; `--public` bucket herkesçe okunur. Bucket açmak: `qala storage bucket <id> <ad> [--public] [--max-bytes N]`.
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 
@@ -49,6 +50,10 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
 | `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`; Bearer varsa `user` rolü, yoksa `sk` anahtarı `service` (RLS atlanır), `pk` anahtarı `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
 | `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır. İsteğe bağlı `Idempotency-Key` |
+| `PUT /p/{id}/v1/storage/{bucket}/{ad}` | `apikey`, Bearer isteğe bağlı; gövde dosyanın kendisi, `Content-Type` saklanır → `201` kayıt. Aynı ad `409`, sınırı aşan `413`, RLS reddi `403` |
+| `GET /p/{id}/v1/storage/{bucket}/{ad}` | Dosya; `nosniff`, `sandbox` CSP, HTML / SVG / JS `attachment` olarak. Görünmeyen nesne `404` |
+| `DELETE /p/{id}/v1/storage/{bucket}/{ad}` | `204`; dosya diskten de silinir |
+| `GET /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=` | Görünen nesneler `[{id, name, owner, size, content_type, created_at}]`, ada göre |
 | `POST /p/{id}/mcp` | `apikey`, Bearer isteğe bağlı; JSON-RPC 2.0 (MCP). Tarayıcıdan (`Origin`) gelen istek `403` |
 
 API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
