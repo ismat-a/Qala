@@ -24,7 +24,37 @@ pub const EVENTS: &[&str] = &[
     "webhook.test",
 ];
 
-/// Olay adı geçerli mi (`*` dahil).
+/// Olay adı geçerli mi: `*`, hazır olaylardan biri ya da proje sahibinin `qala.emit` ile
+/// yazdığı `app.` önekli bir olay.
 pub fn known_event(e: &str) -> bool {
-    e == "*" || EVENTS.contains(&e)
+    e == "*"
+        || EVENTS.contains(&e)
+        || e.strip_prefix("app.").is_some_and(|rest| {
+            (1..=60).contains(&rest.len())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_names() {
+        for ok in ["*", "user.created", "app.order.paid", "app.x_1"] {
+            assert!(known_event(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "user.deleted",
+            "app.",
+            "app.Order",
+            "app.a-b",
+            "order.paid",
+        ] {
+            assert!(!known_event(bad), "{bad}");
+        }
+    }
 }

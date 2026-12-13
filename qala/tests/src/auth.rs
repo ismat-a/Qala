@@ -63,6 +63,7 @@ pub(crate) struct Stack {
     pub meta: TestMeta,
     pub prov: Provisioner,
     pub registry: Arc<PoolRegistry>,
+    pub auth: Arc<Auth>,
     pub app: Router,
     pub projects: Vec<ProjectId>,
     /// Storage dosyalarının dizini (geçici, teste özel).
@@ -98,7 +99,8 @@ impl Stack {
         let storage_dir = std::env::temp_dir().join(format!("qala-it-{}", uuid::Uuid::now_v7()));
         let storage = qala_server::Storage::new(&storage_dir, STORAGE_MAX_BYTES);
         Self {
-            app: qala_server::router_with(auth, None, Some(storage)),
+            app: qala_server::router_with(auth.clone(), None, Some(storage)),
+            auth,
             storage_dir,
             admin,
             meta,
