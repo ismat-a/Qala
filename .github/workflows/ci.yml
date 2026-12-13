@@ -84,7 +84,7 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lcov
           path: lcov.info
@@ -121,7 +121,7 @@ jobs:
           strip "$bin"
           mkdir -p dist && cp "$bin" dist/qala-x86_64-linux-musl
           (cd dist && sha256sum qala-x86_64-linux-musl > qala-x86_64-linux-musl.sha256)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: qala-x86_64-linux-musl
           path: dist/
