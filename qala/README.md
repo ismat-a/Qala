@@ -1,106 +1,106 @@
 # Qala
 
-Açık kaynak PostgreSQL backend platformu (Rust). Tasarım: [docs/design.md](docs/design.md).
+Open-source PostgreSQL backend platform (Rust). Design: [docs/design.md](docs/design.md) (the documents under `docs/` are in Turkish).
 
-Durum: ilk kullanılabilir dilim.
-- **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk). İsteğe bağlı TOTP ikinci adımı (kimlik doğrulayıcı uygulaması, 10 tek kullanımlık kurtarma kodu); kaybedilen faktör `qala auth mfa-reset <id> <kullanıcı>` ile kaldırılır. Passkey (WebAuthn) ile e-postasız giriş, proje başına `qala project passkeys` ile açılır; ayrıntı: [docs/passkey.md](docs/passkey.md).
-- **Veri API'si:** RLS altında tek tabloda okuma, ekleme, güncelleme (`PATCH`) ve silme (`DELETE`). Okumada `order=kolon.desc,diğer`, `limit` (en çok 1000) ve `offset`; güncelleme ve silme yalnızca `kolon=eq.değer` filtresi alır ve en az birini ister. `qala db push` ile tablo ve politika.
-- **Proje yaşam döngüsü:** kurulum ve silme outbox'tan (`pending_ops`) çalışır: `qala serve` işçiyi çalıştırır (`QALA_ADMIN_URL` verilmişse), başarısız iş geri çekilmeyle yeniden denenir, hakkı biten dead-letter'a düşer. `qala project delete <id>` geri dönüşüm kutusuna taşır (7 gün, API 410), `qala project restore <id>` geri alır, `--now` hemen siler.
-- **Sürüm yükseltme:** sürümlü tenant migration'ları (`migrations/tenant`) sunucunun işçisi tarafından geride kalan projelere arka planda uygulanır (proje bu sırada kısa süre `warming`, 503); `qala project upgrade <id>` elle çalıştırır.
-- **API anahtarları:** `pk` (yayımlanabilir, istemcide durur; `anon` / `user` rolü) ve `sk` (gizli, yalnızca sunucuda; `service` rolü, RLS'yi atlar). Biçim `qala_<pk|sk>_v1_<proje>_<rastgele>_<crc32>`: sızıntı tarayıcıları tanır, bozuk anahtar veritabanına gitmeden reddedilir. İsteğe bağlı süre sonu, örtüşmeli rotasyon, `last_used_at` (birkaç saniyede bir toplu yazılır), `qala secrets scan` (CI'da da çalışır).
-- **Yazmalarda tekrar güvenliği:** `POST` / `PATCH` / `DELETE` isteğine `Idempotency-Key` başlığı verilirse aynı istek 24 saat içinde bir kez işlenir; tekrarı önceki yanıtı `Idempotent-Replay: true` ile döner, aynı anahtarla farklı istek `422`, ilki sürerken `409`. Hata yanıtları saklanmaz.
-- **Kullanım ve hız sınırı:** proje başına günlük sayaçlar (`qala usage <id>`), Data API'de proje başına saniyede istek sınırı (`QALA_PROJECT_RPS`, varsayılan 200; aşan `429` + `Retry-After`).
-- **Vektör arama:** pgvector ile `vector(n)` kolonlarında en yakın komşu araması (`POST /rest/{tablo}/search`), Data API filtreleri ve RLS ile; `qala project vector <id>` ile açılır. Ayrıntı: [docs/vector.md](docs/vector.md).
-- **Eklentiler (WASM):** proje başına yüklenen WebAssembly modülleri: `POST /v1/fn/{ad}` uç noktaları ve Data API yazımından önce satırı değiştiren / reddeden hook'lar; yakıt, bellek ve süre sınırlı kum havuzunda, WASI'siz. `qala plugin add|list|rm|enable|disable`. Ayrıntı: [docs/plugins.md](docs/plugins.md).
-- **OAuth ile giriş:** GitHub, Google ya da kendi OIDC sağlayıcınız (Keycloak, Authentik …); authorization code + PKCE, tek kullanımlık `qala_code` ile oturum, doğrulanmamış e-posta ve var olan hesaplara otomatik bağlama reddedilir. `qala auth oauth set|list|rm|enable|disable`. Ayrıntı: [docs/oauth.md](docs/oauth.md).
-- **Çok sunuculu çalışma:** aynı meta veritabanına bağlı birden çok `qala serve` yük dengeleyicinin arkasında çalışır; anahtar iptali, çıkış ve proje değişiklikleri `LISTEN` / `NOTIFY` ile tüm düğümlerin önbelleğine ulaşır, giriş deneme sınırı ortaktır, `qala nodes` çalışan düğümleri listeler. Ayrıntı: [docs/cluster.md](docs/cluster.md).
-- **Yönetim paneli:** `https://<sunucu>/p/{id}/admin`, projenin gizli anahtarıyla açılır: genel durum, tablolar ve satırları, kullanıcı arama / dışa aktarma / silme, form kutuları. Ayrıntı: [docs/admin.md](docs/admin.md).
-- **MCP sunucusu:** `POST /p/{id}/mcp` (durumsuz Streamable HTTP; 2026-07-28, 2025-11-25, 2025-06-18). AI ajanları `list_tables` ve `select_rows` araçlarıyla, `qala://schema/<tablo>` kaynaklarıyla projeyi okur; yetki Data API ile aynı (anahtar + isteğe bağlı Bearer, RLS). Yazma araçları (`insert_rows`, `update_rows`, `delete_rows`) proje başına `qala project mcp-writes <id> on` ile açılır; her yazma önce önizleme ve tek kullanımlık onay kimliği döner, onaylanan yazma denetim kaydına girer. Ayrıntı: [docs/mcp.md](docs/mcp.md).
-- **TypeScript SDK:** `sdk/js` (`@qala/client`, bağımlılıksız): auth (token'ı kendiliğinden yeniler), Data API sorgu kurucusu, Storage. Bkz. [sdk/js/README.md](sdk/js/README.md).
-- **Realtime:** `GET /p/{id}/v1/realtime/{tablo}` (Server-Sent Events). Tabloya `qala.capture_change()` tetikleyicisi bağlanır; olaylar dinleyicinin rolüyle, RLS altında okunur. Kopan istemci `Last-Event-ID` ile kaldığı yerden devam eder.
-- **Storage:** bucket'larda dosya yükleme / indirme / listeleme / silme (`/p/{id}/v1/storage/...`), yerel diskte (`QALA_STORAGE_DIR`). Erişim `storage.objects` üzerindeki RLS politikalarıyla; `--public` bucket herkesçe okunur. Bucket açmak: `qala storage bucket <id> <ad> [--public] [--max-bytes N]`. İsteğe bağlı virüs taraması (ClamAV, `QALA_CLAMAV`): [docs/scan.md](docs/scan.md).
-- **Webhook'lar:** `user.created`, `user.deleted`, `storage.object.created`, `storage.object.deleted` ve sahibin SQL'den `SELECT qala.emit('app.siparis.odendi', '{...}')` ile yazdığı `app.*` olayları işle aynı transaction'da proje veritabanına yazılır (iş geri alınırsa olay da yok), sonra projenin uç noktalarına [Standard Webhooks](https://www.standardwebhooks.com/) biçiminde, imzalı (`webhook-id`, `webhook-timestamp`, `webhook-signature`) gider. En az bir kez teslim, 8 denemeye kadar artan beklemeyle; 20 ardışık hatada uç nokta askıya alınır. Yalnızca https ve genel internet adresleri (SSRF koruması). `qala webhooks create <id> <url> [--events ...]`, `list`, `deliveries`, `replay`, `test`, `enable`, `delete`.
-- **Kişisel veri (KVKK / GDPR):** kullanıcı kendi verisini JSON olarak alır (`POST /auth/user/export`, günde bir kez) ve hesabını siler (`POST /auth/user/forget`, parola ve açıksa TOTP ister). Gizli anahtarla sunucu aynısını bir kullanıcı için yapar (`GET /auth/admin/users/{id}/export`, `DELETE /auth/admin/users/{id}`). Kullanıcının verisi: `auth.users (id)`'ye yabancı anahtarla bağlı ya da yorumu `qala:user` olan kolonlardaki satırlar ve sahibi olduğu Storage dosyaları. Silme tek parçadır. Ayrıntı: [docs/privacy.md](docs/privacy.md).
-- **Proje kopyası:** `qala project branch <id> <slug> [--anonymize]` şemayı (`db push` geçmişi), kullanıcıları ve `public` tablolarını yeni bir projeye kopyalar; `--anonymize` e-posta, ad, telefon, adres, IP gibi kolonları tohumlu ve tutarlı biçimde maskeler. Ayrıntı: [docs/branch.md](docs/branch.md).
-- **Herkese açık formlar:** iletişim formu gibi oturumsuz yazma noktaları; tanım gizli anahtarla, gönderim yayımlanabilir anahtarla. Tek kullanımlık görev + SHA-256 iş ispatı (ALTCHA biçimi), bal küpü, hız ve içerik kontrolleri; şüpheli gönderim silinmez, spam kutusuna düşer. Bildirim `form.submitted` web kancasıyla. SDK `qala.forms.submit(...)`. Ayrıntı: [docs/forms.md](docs/forms.md).
-- **Yedek ve geri yükleme:** `qala backup create|restore|drill` projeyi tek anlık görüntüden (şema, kullanıcılar, Storage dosyaları, formlar, `public` tabloları) yedekler, yeni projeye tek işlemde ve özet doğrulamasıyla geri yükler; `drill` geri yükleme süresini ölçer. Ayrıntı: [docs/backup.md](docs/backup.md).
-- **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
-- **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
+Status: first usable slice.
+- **Auth:** email + password sign-up / sign-in (EdDSA access token), rotating refresh token (30 days), sign-out (`/auth/logout`; access tokens issued before sign-out are invalidated immediately too), per-email login limit (5 failures / 15 min). Optional TOTP second factor (authenticator app, 10 one-time recovery codes); a lost factor is removed with `qala auth mfa-reset <id> <user>`. Email-less sign-in with passkeys (WebAuthn), enabled per project with `qala project passkeys`; details: [docs/passkey.md](docs/passkey.md).
+- **Data API:** read, insert, update (`PATCH`) and delete (`DELETE`) on a single table under RLS. Reads take `order=column.desc,other`, `limit` (at most 1000) and `offset`; update and delete accept only `column=eq.value` filters and require at least one. Tables and policies via `qala db push`.
+- **Project lifecycle:** provisioning and deletion run from an outbox (`pending_ops`): `qala serve` runs the worker (when `QALA_ADMIN_URL` is set), failed jobs are retried with backoff, and jobs that run out of attempts go to a dead-letter queue. `qala project delete <id>` moves a project to the recycle bin (7 days, API returns 410), `qala project restore <id>` brings it back, `--now` deletes immediately.
+- **Upgrades:** versioned tenant migrations (`migrations/tenant`) are applied in the background by the server's worker to projects that are behind (meanwhile the project is briefly `warming`, 503); `qala project upgrade <id>` runs them by hand.
+- **API keys:** `pk` (publishable, lives in the client; `anon` / `user` role) and `sk` (secret, server only; `service` role, bypasses RLS). Format `qala_<pk|sk>_v1_<project>_<random>_<crc32>`: leak scanners recognise it, and a malformed key is rejected before it reaches the database. Optional expiry, overlapping rotation, `last_used_at` (written in batches every few seconds), `qala secrets scan` (also runs in CI).
+- **Safe retries for writes:** if a `POST` / `PATCH` / `DELETE` request carries an `Idempotency-Key` header, the same request is processed only once within 24 hours; a repeat returns the earlier response with `Idempotent-Replay: true`, a different request with the same key gets `422`, and `409` while the first one is still running. Error responses are not stored.
+- **Usage and rate limits:** daily counters per project (`qala usage <id>`), and a per-project requests-per-second limit on the Data API (`QALA_PROJECT_RPS`, default 200; excess requests get `429` + `Retry-After`).
+- **Vector search:** nearest-neighbour search on `vector(n)` columns with pgvector (`POST /rest/{table}/search`), with Data API filters and RLS; enabled with `qala project vector <id>`. Details: [docs/vector.md](docs/vector.md).
+- **Plugins (WASM):** WebAssembly modules uploaded per project: `POST /v1/fn/{name}` endpoints, and hooks that change or reject a row before a Data API write; run in a sandbox limited by fuel, memory and time, without WASI. `qala plugin add|list|rm|enable|disable`. Details: [docs/plugins.md](docs/plugins.md).
+- **OAuth sign-in:** GitHub, Google or your own OIDC provider (Keycloak, Authentik …); authorization code + PKCE, session via a one-time `qala_code`; unverified emails and automatic linking to existing accounts are rejected. `qala auth oauth set|list|rm|enable|disable`. Details: [docs/oauth.md](docs/oauth.md).
+- **Multi-node:** several `qala serve` processes connected to the same meta database run behind a load balancer; key revocation, sign-out and project changes reach every node's cache through `LISTEN` / `NOTIFY`, the login attempt limit is shared, and `qala nodes` lists the running nodes. Details: [docs/cluster.md](docs/cluster.md).
+- **Admin panel:** `https://<server>/p/{id}/admin`, opened with the project's secret key: overview, tables and their rows, user search / export / deletion, form inboxes. Details: [docs/admin.md](docs/admin.md).
+- **MCP server:** `POST /p/{id}/mcp` (stateless Streamable HTTP; 2026-07-28, 2025-11-25, 2025-06-18). AI agents read the project with the `list_tables` and `select_rows` tools and the `qala://schema/<table>` resources; authorisation is the same as the Data API (key + optional Bearer, RLS). Write tools (`insert_rows`, `update_rows`, `delete_rows`) are enabled per project with `qala project mcp-writes <id> on`; every write first returns a preview and a one-time confirmation id, and confirmed writes go into the audit log. Details: [docs/mcp.md](docs/mcp.md).
+- **TypeScript SDK:** `sdk/js` (`@qala/client`, no dependencies): auth (refreshes tokens on its own), Data API query builder, Storage. See [sdk/js/README.md](sdk/js/README.md).
+- **Realtime:** `GET /p/{id}/v1/realtime/{table}` (Server-Sent Events). A `qala.capture_change()` trigger is attached to the table; events are read with the listener's role, under RLS. A disconnected client resumes where it left off with `Last-Event-ID`.
+- **Storage:** upload / download / list / delete files in buckets (`/p/{id}/v1/storage/...`), on local disk (`QALA_STORAGE_DIR`). Access is controlled by RLS policies on `storage.objects`; a `--public` bucket is readable by everyone. Create a bucket: `qala storage bucket <id> <name> [--public] [--max-bytes N]`. Optional virus scanning (ClamAV, `QALA_CLAMAV`): [docs/scan.md](docs/scan.md).
+- **Webhooks:** `user.created`, `user.deleted`, `storage.object.created`, `storage.object.deleted`, and `app.*` events that the owner writes from SQL with `SELECT qala.emit('app.order.paid', '{...}')`, are written to the project database in the same transaction as the work (if the work is rolled back, so is the event), then sent, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`), to the project's endpoints in [Standard Webhooks](https://www.standardwebhooks.com/) format. At-least-once delivery, up to 8 attempts with increasing backoff; an endpoint is suspended after 20 consecutive failures. https and public internet addresses only (SSRF protection). `qala webhooks create <id> <url> [--events ...]`, `list`, `deliveries`, `replay`, `test`, `enable`, `delete`.
+- **Personal data (KVKK / GDPR):** users can download their own data as JSON (`POST /auth/user/export`, once a day) and delete their account (`POST /auth/user/forget`, requires the password and TOTP if enabled). With the secret key, the server can do the same for a given user (`GET /auth/admin/users/{id}/export`, `DELETE /auth/admin/users/{id}`). A user's data is the rows in columns that have a foreign key to `auth.users (id)` or the comment `qala:user`, plus the Storage files they own. Deletion is all-or-nothing. Details: [docs/privacy.md](docs/privacy.md).
+- **Project copies:** `qala project branch <id> <slug> [--anonymize]` copies the schema (`db push` history), the users and the `public` tables into a new project; `--anonymize` masks columns such as email, name, phone, address and IP in a seeded, consistent way. Details: [docs/branch.md](docs/branch.md).
+- **Public forms:** write endpoints that need no session, such as a contact form; defined with the secret key, submitted with the publishable key. One-time challenge + SHA-256 proof of work (ALTCHA format), honeypot, rate and content checks; suspicious submissions are not deleted but go to a spam box. Notification via the `form.submitted` webhook. SDK `qala.forms.submit(...)`. Details: [docs/forms.md](docs/forms.md).
+- **Backup and restore:** `qala backup create|restore|drill` backs up a project from a single snapshot (schema, users, Storage files, forms, `public` tables) and restores it into a new project in one transaction with checksum verification; `drill` measures how long a restore takes. Details: [docs/backup.md](docs/backup.md).
+- **Limits and settings:** 30 requests per minute per IP per project on the password / token endpoints; a per-project CORS list with `qala project cors <id> <origins>`.
+- **Not yet:** keyset pagination (`offset` for now), TLS (use a reverse proxy: [docs/deploy.md](docs/deploy.md)).
 
-Docker olmadan çalıştırma: [docs/deploy.md](docs/deploy.md). Örnek site: [examples/notes](examples/notes/README.md). Plan: [docs/plan-faz0.md](docs/plan-faz0.md).
+Running without Docker: [docs/deploy.md](docs/deploy.md). Example site: [examples/notes](examples/notes/README.md). Plan: [docs/plan-faz0.md](docs/plan-faz0.md).
 
 ```powershell
-$env:QALA_META_URL   = "postgres://...@localhost:5432/qala_meta"   # meta veritabanı (önceden oluşturulmuş)
-$env:QALA_ADMIN_URL  = "postgres://qala_mgmt:...@localhost:5432/postgres"  # yönetim rolü: superuser değil; CREATEROLE CREATEDB BYPASSRLS + pg_signal_backend
-$env:QALA_MASTER_KEY = "<32 baytın base64'ü>"                         # kaybı = proje sırlarının kaybı; prodüksiyonda QALA_MASTER_KEY_FILE
-qala doctor                         # eksik ortam değişkeni, rol yetkisi, migration varsa söyler
+$env:QALA_META_URL   = "postgres://...@localhost:5432/qala_meta"   # meta database (created beforehand)
+$env:QALA_ADMIN_URL  = "postgres://qala_mgmt:...@localhost:5432/postgres"  # management role: not superuser; CREATEROLE CREATEDB BYPASSRLS + pg_signal_backend
+$env:QALA_MASTER_KEY = "<base64 of 32 bytes>"                         # losing it = losing project secrets; in production use QALA_MASTER_KEY_FILE
+qala doctor                         # reports a missing environment variable, role privilege or migration
 qala migrate
-qala project create demo-app        # "proje 1: provision tamam"
-qala project list                   # durum, geri dönüşüm kutusundakilerin kalan süresi
-qala jobs list                      # kurulum / silme kuyruğu, dead-letter (`qala jobs retry <id>`)
-qala db push 1 schema.sql          # tablo + RLS politikaları, p_1_owner olarak
-qala keys create 1                 # qala_pk_v1_1_... (bir kez gösterilir)
-qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_...: yalnızca sunucuda
-qala keys list 1                   # tür, durum, son kullanım, bitiş (değerler gösterilmez)
-qala keys rotate qala_sk_v1_1_... --overlap-hours 2   # yeni anahtar; eskisi 2 saat daha geçerli
-qala keys revoke qala_pk_v1_1_...  # veya --id <kimlik>; çalışan sunucu en geç 60 sn içinde reddeder
-qala secrets scan .                # dosyalarda anahtar arar; sk bulursa çıkış kodu 1
-qala usage 1                       # son 30 günün istek sayıları
+qala project create demo-app        # "project 1: provisioned"
+qala project list                   # status, time left for projects in the recycle bin
+qala jobs list                      # provisioning / deletion queue, dead-letter (`qala jobs retry <id>`)
+qala db push 1 schema.sql          # tables + RLS policies, as p_1_owner
+qala keys create 1                 # qala_pk_v1_1_... (shown once)
+qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_...: server only
+qala keys list 1                   # kind, status, last use, expiry (values are not shown)
+qala keys rotate qala_sk_v1_1_... --overlap-hours 2   # new key; the old one stays valid for 2 more hours
+qala keys revoke qala_pk_v1_1_...  # or --id <id>; a running server rejects it within 60 s
+qala secrets scan .                # searches files for keys; exit code 1 if an sk is found
+qala usage 1                       # request counts for the last 30 days
 qala serve                         # 127.0.0.1:8080
-qala master-key status             # hangi ana anahtar sürümü kaç sırrı sarıyor (rotasyon: docs/deploy.md)
+qala master-key status             # how many secrets each master key version wraps (rotation: docs/deploy.md)
 ```
 
-| Uç | Gövde / başlık |
+| Endpoint | Body / headers |
 | --- | --- |
-| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (en az 15 karakter, yaygın / tahmin edilebilir parola ve e-postanın kendisi reddedilir) → `201 {access_token, refresh_token, session_id, expires_in, user}` |
+| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (at least 15 characters; common / guessable passwords and the email itself are rejected) → `201 {access_token, refresh_token, session_id, expires_in, user}` |
 | `POST /p/{id}/v1/auth/token?grant_type=password` | `apikey`; `{"email", "password"}` → `200 {access_token, ...}` |
-| `POST /p/{id}/v1/auth/token?grant_type=refresh_token` | `apikey`; `{"refresh_token"}` → yeni çift. Kullanılmış token 30 sn içinde tekrar gelirse (yanıt kaybolmuş) yeni çift; sonra gelirse tüm oturumlar kapanır |
-| `GET /p/{id}/v1/auth/sessions` | `apikey`, Bearer → açık oturumlar `[{id, started_at, last_refreshed_at, expires_at}]` |
-| `DELETE /p/{id}/v1/auth/sessions/{oturum}` | `apikey`, Bearer → `204`; o oturum artık yenilenemez (access token'ı en çok 15 dk yaşar) |
-| `GET /p/{id}/.well-known/jwks.json` | Kimliksiz; access token'ı harici servislerde doğrulamak için Ed25519 açık anahtar |
+| `POST /p/{id}/v1/auth/token?grant_type=refresh_token` | `apikey`; `{"refresh_token"}` → a new pair. If a used token comes back within 30 s (the response was lost), a new pair; if it comes later, all sessions are closed |
+| `GET /p/{id}/v1/auth/sessions` | `apikey`, Bearer → open sessions `[{id, started_at, last_refreshed_at, expires_at}]` |
+| `DELETE /p/{id}/v1/auth/sessions/{session}` | `apikey`, Bearer → `204`; that session can no longer be refreshed (its access token lives at most 15 min) |
+| `GET /p/{id}/.well-known/jwks.json` | No auth; Ed25519 public key for verifying access tokens in external services |
 | `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
-| `POST /p/{id}/v1/auth/mfa/totp` | Bearer → 201 `{secret, uri}` (`otpauth://`, QR kod); onaya kadar girişi etkilemez |
-| `POST /p/{id}/v1/auth/mfa/totp/confirm` | Bearer, `{code}` → `{recovery_codes}` (yalnızca bu yanıtta) |
-| `GET /p/{id}/v1/auth/mfa` · `DELETE /p/{id}/v1/auth/mfa/totp` | Durum `{totp, recovery_codes_left}` · kapatma `{code}` (TOTP ya da kurtarma kodu) → 204 |
-| `POST /p/{id}/v1/auth/passkeys/login/options` · `.../passkeys/login` | Passkey girişi: seçenekler → `navigator.credentials.get()` → oturum. Kayıt `.../passkeys/register/options` · `.../passkeys/register` (Bearer); [docs/passkey.md](docs/passkey.md) |
-| `POST /p/{id}/v1/auth/token?grant_type=mfa` | TOTP açıkken parola girişi `{mfa_required, mfa_token, expires_in}` döner; `{mfa_token, code}` → oturum. Token 5 dk, 5 deneme, tek kullanımlık |
-| `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
-| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`; Bearer varsa `user` rolü, yoksa `sk` anahtarı `service` (RLS atlanır), `pk` anahtarı `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
-| `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır. İsteğe bağlı `Idempotency-Key` |
-| `POST /p/{id}/v1/rest/{tablo}/search` | `apikey`; `{column, vector, k?, metric?, filter?, max_distance?}` → en yakın satırlar, `_distance` ile ([docs/vector.md](docs/vector.md)) |
-| `POST /p/{id}/v1/fn/{ad}` | `apikey`, isteğe bağlı Bearer; JSON gövde → eklentinin yanıtı ([docs/plugins.md](docs/plugins.md)) |
-| `GET /p/{id}/v1/realtime/{tablo}?after=n` | `apikey`, Bearer isteğe bağlı → `text/event-stream`; olay `id`, `event: insert/update/delete`, `data: {"pk", "record"}`. `record` satırın şimdiki hâli (görünmüyorsa olay gelmez); silme olayı yalnızca `sk` anahtarına. Tek kolonlu birincil anahtar ister; akış 5 dk sonra kapanır, istemci yeniden bağlanır |
-| `PUT /p/{id}/v1/storage/{bucket}/{ad}` | `apikey`, Bearer isteğe bağlı; gövde dosyanın kendisi, `Content-Type` saklanır → `201` kayıt. Aynı ad `409`, sınırı aşan `413`, RLS reddi `403` |
-| `GET /p/{id}/v1/storage/{bucket}/{ad}` | Dosya; `nosniff`, `sandbox` CSP, HTML / SVG / JS `attachment` olarak. Görünmeyen nesne `404` |
-| `DELETE /p/{id}/v1/storage/{bucket}/{ad}` | `204`; dosya diskten de silinir |
-| `GET /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=` | Görünen nesneler `[{id, name, owner, size, content_type, created_at}]`, ada göre |
-| `POST /p/{id}/mcp` | `apikey`, Bearer isteğe bağlı; JSON-RPC 2.0 (MCP). Tarayıcıdan (`Origin`) gelen istek `403` |
+| `POST /p/{id}/v1/auth/mfa/totp` | Bearer → 201 `{secret, uri}` (`otpauth://`, QR code); does not affect sign-in until confirmed |
+| `POST /p/{id}/v1/auth/mfa/totp/confirm` | Bearer, `{code}` → `{recovery_codes}` (only in this response) |
+| `GET /p/{id}/v1/auth/mfa` · `DELETE /p/{id}/v1/auth/mfa/totp` | Status `{totp, recovery_codes_left}` · disable with `{code}` (TOTP or recovery code) → 204 |
+| `POST /p/{id}/v1/auth/passkeys/login/options` · `.../passkeys/login` | Passkey sign-in: options → `navigator.credentials.get()` → session. Registration `.../passkeys/register/options` · `.../passkeys/register` (Bearer); [docs/passkey.md](docs/passkey.md) |
+| `POST /p/{id}/v1/auth/token?grant_type=mfa` | With TOTP enabled, password sign-in returns `{mfa_required, mfa_token, expires_in}`; `{mfa_token, code}` → session. Token valid 5 min, 5 attempts, single use |
+| `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → new session; other sessions are closed |
+| `GET /p/{id}/v1/rest/{table}?column=eq.value&order=column.desc&limit=n` | `apikey`; with Bearer the `user` role, otherwise an `sk` key gets `service` (RLS bypassed) and a `pk` key gets `anon` → JSON array. Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Pagination: keyset (`order=id&id=gt.<last id>`) or `offset` |
+| `POST /p/{id}/v1/rest/{table}` | `apikey`, Bearer; JSON object → `201` inserted row. Optional `Idempotency-Key` |
+| `POST /p/{id}/v1/rest/{table}/search` | `apikey`; `{column, vector, k?, metric?, filter?, max_distance?}` → nearest rows, with `_distance` ([docs/vector.md](docs/vector.md)) |
+| `POST /p/{id}/v1/fn/{name}` | `apikey`, optional Bearer; JSON body → the plugin's response ([docs/plugins.md](docs/plugins.md)) |
+| `GET /p/{id}/v1/realtime/{table}?after=n` | `apikey`, optional Bearer → `text/event-stream`; event `id`, `event: insert/update/delete`, `data: {"pk", "record"}`. `record` is the row's current state (no event if it is not visible); delete events go only to `sk` keys. Requires a single-column primary key; the stream closes after 5 min and the client reconnects |
+| `PUT /p/{id}/v1/storage/{bucket}/{name}` | `apikey`, optional Bearer; the body is the file itself, `Content-Type` is stored → `201` record. Same name `409`, over the limit `413`, RLS rejection `403` |
+| `GET /p/{id}/v1/storage/{bucket}/{name}` | The file; `nosniff`, `sandbox` CSP, HTML / SVG / JS served as `attachment`. An object that is not visible returns `404` |
+| `DELETE /p/{id}/v1/storage/{bucket}/{name}` | `204`; the file is deleted from disk too |
+| `GET /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=` | Visible objects `[{id, name, owner, size, content_type, created_at}]`, by name |
+| `POST /p/{id}/mcp` | `apikey`, optional Bearer; JSON-RPC 2.0 (MCP). Requests from a browser (`Origin`) get `403` |
 
-API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
+The API exposes only tables in the `public` schema with `ENABLE` + `FORCE ROW LEVEL SECURITY`; grants and policies decide access. If at least one table is written to `qala.exposed_tables`, only the listed tables are exposed. Every response carries an `x-request-id` header; the `request_id` in error bodies and the log line have the same value.
 
-## Yapı
+## Layout
 
-| Yol | Görev |
+| Path | Purpose |
 | --- | --- |
-| `crates/qala-types` | Newtype'lar, `Ident`, `RoleName`, `VerifiedClaims`, `ApiError`; IO yok |
-| `crates/qala-db` | Meta DB, zarf şifreleme, `TenantPool`, bütçe, `ScopedTx`, `PoolRegistry`, açık tablolar, REST sorguları |
-| `crates/qala-tenant` | Rol ve veritabanı provisioning / silme; proje içi `auth` şeması |
-| `crates/qala-jobs` | Outbox işçisi (`SKIP LOCKED`, kira, dead-letter) ve tek liderli uzlaştırıcı |
-| `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` / `sk` API anahtarları ve tarayıcı, kayıt / giriş |
-| `crates/qala-webhooks` | Webhook imzası, SSRF korumalı https istemcisi, teslim işçisi |
-| `crates/qala-server` | axum router: `/health`, `/ready`, auth uçları |
-| `crates/qala-cli` | `qala` binary'si |
-| `tests/` (`qala-it`) | PostgreSQL 19 entegrasyon testleri |
-| `migrations/meta`, `migrations/tenant` | Meta ve tenant SQL migration'ları |
-| `deploy/`, `scripts/` | Docker geliştirme ortamı, `cargo.ps1` |
-| `docs/` | Tasarım (`design.md`, tek kaynak) ve faz planı |
-| `examples/` | Örnek siteler (`notes`: tek HTML dosyası) |
+| `crates/qala-types` | Newtypes, `Ident`, `RoleName`, `VerifiedClaims`, `ApiError`; no IO |
+| `crates/qala-db` | Meta DB, envelope encryption, `TenantPool`, budget, `ScopedTx`, `PoolRegistry`, exposed tables, REST queries |
+| `crates/qala-tenant` | Role and database provisioning / deletion; the in-project `auth` schema |
+| `crates/qala-jobs` | Outbox worker (`SKIP LOCKED`, leases, dead-letter) and single-leader reconciler |
+| `crates/qala-auth` | Argon2id passwords, EdDSA JWT (ring), `pk` / `sk` API keys and scanner, sign-up / sign-in |
+| `crates/qala-webhooks` | Webhook signatures, SSRF-protected https client, delivery worker |
+| `crates/qala-server` | axum router: `/health`, `/ready`, auth endpoints |
+| `crates/qala-cli` | The `qala` binary |
+| `tests/` (`qala-it`) | PostgreSQL 19 integration tests |
+| `migrations/meta`, `migrations/tenant` | Meta and tenant SQL migrations |
+| `deploy/`, `scripts/` | Docker development environment, `cargo.ps1` |
+| `docs/` | Design (`design.md`, the single source of truth) and phase plan |
+| `examples/` | Example sites (`notes`: a single HTML file) |
 
-Bağımlılık yönü: `qala-types` ← `qala-db` ← modüller ← `qala-server` ← `qala-cli`.
-Tasarımdaki diğer crate'ler (`qala-query`, `qala-settings`, `qala-doctor` …)
-ilk kodlarıyla birlikte eklenir; boş iskelet tutulmaz.
+Dependency direction: `qala-types` ← `qala-db` ← modules ← `qala-server` ← `qala-cli`.
+The other crates in the design (`qala-query`, `qala-settings`, `qala-doctor` …)
+are added together with their first code; no empty skeletons are kept.
 
-## Docker ile derleme (Windows'a Rust kurmadan)
+## Building with Docker (without installing Rust on Windows)
 
 ```powershell
 docker build -t qala-dev -f deploy/dev.Dockerfile deploy
@@ -109,7 +109,7 @@ docker build -t qala-dev -f deploy/dev.Dockerfile deploy
 ./scripts/cargo.ps1 deny check
 ```
 
-Veritabanı testleri:
+Database tests:
 
 ```powershell
 docker compose -f deploy/compose.yaml up -d --wait db
@@ -118,4 +118,4 @@ $env:DATABASE_URL = "postgres://postgres:qala@host.docker.internal:55432/postgre
 docker compose -f deploy/compose.yaml down -v
 ```
 
-Önbellek volume'ları: `qala-cargo-registry`, `qala-cargo-git`, `qala-target`.
+Cache volumes: `qala-cargo-registry`, `qala-cargo-git`, `qala-target`.
