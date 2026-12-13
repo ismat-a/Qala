@@ -183,6 +183,14 @@ qala/
   olay / realtime günlüğü temizlenir). `--anonymize`: kolon yorumu `qala:mask=...` ya da ad tahmini; tohumlu md5
   maske, `auth.users` e-postası kimlikten, parola özeti geçersiz. `qala project branch`. Test: `tests/src/branch.rs`.
   Kalan: Storage dosyalarının kopyası, kopya için süre sonu, 0007'den önceki şemanın otomatik çıkarılması
+- [x] Herkese açık formlar (2026-12-13, Faz 7 / Y19'un çekirdeği): tenant 0008 `qala.forms`, `form_challenges`,
+  `form_submissions`; `form_get`, `form_challenge`, `form_submit` (görevi harcar, `sha256(salt||n)` doğrular, 3 sn /
+  tekrar kontrolü, spam değilse aynı transaction'da `form.submitted` olayı, 90 gün saklama). Yeni crate `qala-forms`:
+  tanım, doğrulama (CRLF / kontrol karakteri, e-posta, uzunluk), bal küpü, bağlantı sayısı, tek kullanımlık e-posta
+  listesi, iş ispatı. Uçlar `forms/{form}/challenge`, `forms/{form}` (pk); tanım, gelen / spam kutusu (sk). SDK
+  `forms.prepare/submit`, `solveChallenge`. Test: `tests/src/forms.rs`. Tasarımdan sapma: imzalı HMAC token yerine
+  tenant'ta tek kullanımlık görev satırı (tek kullanımlık nonce zaten durum ister, anahtar yönetimi gerekmez).
+  Kalan: e-posta bildirimi, dosya alanı, CAPTCHA adaptörleri, risk skoruna göre zorluk, JS'siz gönderim
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

@@ -10,6 +10,8 @@ mod auth;
 #[cfg(test)]
 mod branch;
 #[cfg(test)]
+mod forms;
+#[cfg(test)]
 mod jobs;
 #[cfg(test)]
 mod keys;

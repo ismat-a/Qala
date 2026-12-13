@@ -99,6 +99,7 @@ export class QalaClient {
   readonly auth: AuthApi;
   readonly storage: StorageApi;
   readonly realtime: RealtimeApi;
+  readonly forms: FormsApi;
   readonly #url: string;
   readonly #key: string;
   readonly #fetch: Fetch;
@@ -118,6 +119,7 @@ export class QalaClient {
     this.auth = new AuthApi(this);
     this.storage = new StorageApi(this);
     this.realtime = new RealtimeApi(this);
+    this.forms = new FormsApi(this);
   }
 
   /** Data API sorgusu: `client.from("notes").select().eq("id", 1)`. */
@@ -602,5 +604,70 @@ async function* parseSse(res: Response): AsyncGenerator<{ id: string; event: str
       }
       if (id && data.length) yield { id, event, data: data.join("\n") };
     }
+  }
+}
+
+/** Sunucunun verdiği tek kullanımlık form görevi. */
+export interface FormChallenge {
+  token: string;
+  algorithm: "SHA-256";
+  salt: string;
+  challenge: string;
+  maxnumber: number;
+  min_wait_ms: number;
+}
+
+/** `sha256(salt || n) = challenge` olan `n`; bulunamazsa `null`. Tarayıcıda ve Node'da Web Crypto. */
+export async function solveChallenge(c: Pick<FormChallenge, "salt" | "challenge" | "maxnumber">): Promise<number | null> {
+  const enc = new TextEncoder();
+  for (let n = 0; n <= c.maxnumber; n++) {
+    const d = await crypto.subtle.digest("SHA-256", enc.encode(c.salt + n));
+    let hex = "";
+    for (const b of new Uint8Array(d)) hex += b.toString(16).padStart(2, "0");
+    if (hex === c.challenge) return n;
+  }
+  return null;
+}
+
+/**
+ * Herkese açık formlar. Görevi sayfa açılırken almak (`prepare`) gönderimi hızlandırır:
+ * sunucu görevden 3 saniye önce gelen gönderimi spam sayar, `submit` gerekirse bekler.
+ */
+export class FormsApi {
+  readonly #c: QalaClient;
+  readonly #ready = new Map<string, Promise<{ c: FormChallenge; n: number | null; at: number }>>();
+
+  constructor(c: QalaClient) {
+    this.#c = c;
+  }
+
+  /** Görevi alır ve arka planda çözer. */
+  prepare(form: string): void {
+    if (this.#ready.has(form)) return;
+    const p = (async () => {
+      const at = Date.now();
+      const c = (await this.#c.request(`/v1/forms/${encodeURIComponent(form)}/challenge`, {
+        anonymous: true,
+      })) as FormChallenge;
+      return { c, n: await solveChallenge(c), at };
+    })();
+    p.catch(() => this.#ready.delete(form));
+    this.#ready.set(form, p);
+  }
+
+  /** Gönderir; kimliği döner. Hatalı alan `QalaError` (400) ile gelir. */
+  async submit(form: string, data: Record<string, unknown>): Promise<{ id: string }> {
+    this.prepare(form);
+    const ready = this.#ready.get(form)!;
+    this.#ready.delete(form);
+    const { c, n, at } = await ready;
+    if (n === null) throw new QalaError(400, "invalid_input", "form görevi çözülemedi");
+    const wait = at + c.min_wait_ms - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    return (await this.#c.request(`/v1/forms/${encodeURIComponent(form)}`, {
+      method: "POST",
+      anonymous: true,
+      json: { token: c.token, number: n, data },
+    })) as { id: string };
   }
 }
