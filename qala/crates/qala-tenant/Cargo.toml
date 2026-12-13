@@ -22,3 +22,6 @@ thiserror.workspace = true
 # Migration süre sınırı
 tokio.workspace = true
 tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

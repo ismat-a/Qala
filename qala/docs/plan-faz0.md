@@ -191,6 +191,13 @@ qala/
   `forms.prepare/submit`, `solveChallenge`. Test: `tests/src/forms.rs`. Tasarımdan sapma: imzalı HMAC token yerine
   tenant'ta tek kullanımlık görev satırı (tek kullanımlık nonce zaten durum ister, anahtar yönetimi gerekmez).
   Kalan: e-posta bildirimi, dosya alanı, CAPTCHA adaptörleri, risk skoruna göre zorluk, JS'siz gönderim
+- [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
+  ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
+  `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,
+  satır sayısı + özet + tablo / kolon / dosya adı doğrulaması, sayaçlar ilerletilir. CLI `qala backup create|restore|drill`
+  (tatbikat RTO ölçer, geçici projeyi siler). Test: `tests/src/backup.rs`. Tasarımdan sapma: `pg_dump` yerine yerel
+  mantıksal yedek (PG 16 istemcisi PG 19'u dökemez). Kalan: şifreleme (age), sıkıştırma, S3 hedefi, zamanlayıcı ve
+  saklama politikası (şimdilik systemd / cron), artımlı yedek ve PITR (küme düzeyi), çeyreklik otomatik tatbikat
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

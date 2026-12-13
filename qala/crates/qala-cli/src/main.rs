@@ -69,6 +69,10 @@ enum Command {
     /// Proje işlemleri.
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// Mantıksal proje yedeği: oluşturma, yeni projeye geri yükleme, geri yükleme tatbikatı.
+    /// Storage dosyaları `QALA_STORAGE_DIR` verilmişse dahil edilir.
+    #[command(subcommand)]
+    Backup(BackupCommand),
     /// Ana anahtar halkası: durum, yeni anahtar, rotasyon.
     #[command(subcommand)]
     MasterKey(MasterKeyCommand),
@@ -213,6 +217,37 @@ enum SecretsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Projeyi tek anlık görüntüden boş bir dizine yedekler (şema, kullanıcılar, Storage,
+    /// formlar, `public` tabloları).
+    Create {
+        id: i64,
+        /// Hedef dizin (boş ya da olmayan).
+        #[arg(long)]
+        out: PathBuf,
+        /// Tablo özetlerini de yazar; geri yükleme bunları doğrular (büyük tablolarda yavaş).
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Yedeği yeni bir projeye yükler. Anahtarlar, imza anahtarları ve webhook'lar yeni
+    /// projede yeniden kurulur; eski oturumlar geçersizdir.
+    Restore {
+        dir: PathBuf,
+        /// Yeni projenin slug'ı.
+        #[arg(long = "as-project")]
+        as_project: String,
+    },
+    /// Geri yükleme tatbikatı: doğrulamalı yedek alır, geçici projeye yükler, tablo özetlerini
+    /// karşılaştırır, süreleri raporlar ve geçici projeyi siler.
+    Drill {
+        id: i64,
+        /// Geçici projeyi silmez (incelemek için).
+        #[arg(long)]
+        keep: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ProjectCommand {
     /// Proje kaydı açar ve veritabanını, rollerini kurar. Kurulum işi kuyruğa yazılır ve bu
     /// süreçte çalıştırılır; başarısız olursa sunucunun işçisi yeniden dener.
@@ -282,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Project(ProjectCommand::Cors { id, origins, .. }) => cors(id, origins).await,
         Command::Project(cmd) => project(cmd).await,
+        Command::Backup(cmd) => backup(cmd).await,
         Command::Db(DbCommand::Push { project, file }) => {
             let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
             let sql = std::fs::read_to_string(&file)
@@ -1293,16 +1329,7 @@ async fn branch(
         None => qala_tenant::BranchOptions::random_seed()?,
     };
     let opts = qala_tenant::BranchOptions { anonymize, seed };
-    let dst = meta
-        .create_project(slug)
-        .await
-        .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?;
-    let worker = Worker::new(meta.clone(), provisioner(meta)?);
-    for o in worker.drain_project(dst).await? {
-        if let Outcome::Retry { op, error } | Outcome::Dead { op, error } = o {
-            bail!("proje {dst}: {} başarısız: {error}", op.kind);
-        }
-    }
+    let dst = new_project(meta, slug).await?;
     let copied = prov.branch_into(src, dst, &opts).await.with_context(|| {
         format!(
             "kopya yarıda kaldı; proje {dst} eksik, `qala project delete {dst} --now` ile silip tekrar deneyin"
@@ -1321,6 +1348,135 @@ async fn branch(
         if anonymize { ", anonimleştirildi" } else { "" }
     );
     Ok(())
+}
+
+/// Proje kaydı açar ve kurulumunu bu süreçte tamamlar.
+async fn new_project(meta: &MetaDb, slug: &str) -> anyhow::Result<ProjectId> {
+    let id = meta
+        .create_project(slug)
+        .await
+        .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?;
+    let worker = Worker::new(meta.clone(), provisioner(meta)?);
+    for o in worker.drain_project(id).await? {
+        if let Outcome::Retry { op, error } | Outcome::Dead { op, error } = o {
+            bail!("proje {id}: {} başarısız: {error}", op.kind);
+        }
+    }
+    Ok(id)
+}
+
+fn storage_dir() -> Option<PathBuf> {
+    std::env::var_os("QALA_STORAGE_DIR").map(PathBuf::from)
+}
+
+fn print_tables(m: &qala_tenant::backup::Manifest) {
+    for t in &m.tables {
+        println!("{:<40} {:>10} satır", t.table, t.rows);
+    }
+}
+
+async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
+    let meta = meta()?;
+    let prov = provisioner(&meta)?;
+    let storage = storage_dir();
+    match cmd {
+        BackupCommand::Create { id, out, verify } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let r = prov
+                .backup(id, &out, storage.as_deref(), verify)
+                .await
+                .with_context(|| format!("proje {id} yedeklenemedi"))?;
+            print_tables(&r.manifest);
+            for m in &r.missing_files {
+                eprintln!("uyarı: nesne {m} kayıtlı ama dosyası depoda yok");
+            }
+            println!(
+                "proje {id} → {} ({} bayt, {} dosya, {:.1} sn; anlık görüntü {})",
+                out.display(),
+                r.bytes,
+                r.manifest.files,
+                r.elapsed.as_secs_f64(),
+                r.manifest.snapshot_at
+            );
+        }
+        BackupCommand::Restore { dir, as_project } => {
+            qala_tenant::backup::read_manifest(&dir).await?;
+            let dst = new_project(&meta, &as_project).await?;
+            let r = prov
+                .restore(&dir, dst, storage.as_deref())
+                .await
+                .with_context(|| {
+                    format!(
+                        "geri yükleme yarıda kaldı; proje {dst} eksik, \
+                         `qala project delete {dst} --now` ile silip tekrar deneyin"
+                    )
+                })?;
+            print_tables(&r.manifest);
+            println!(
+                "{} → proje {dst} ({as_project}): {} bayt, {} dosya, {:.1} sn. Yeni anahtar: \
+                 `qala keys create {dst}`",
+                dir.display(),
+                r.bytes,
+                r.files,
+                r.elapsed.as_secs_f64()
+            );
+        }
+        BackupCommand::Drill { id, keep } => {
+            let src = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("qala-drill-{src}-{stamp}"));
+            let res = drill(&meta, &prov, src, &dir, stamp, keep, storage.as_deref()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let report = res?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+    Ok(())
+}
+
+async fn drill(
+    meta: &MetaDb,
+    prov: &Provisioner,
+    src: ProjectId,
+    dir: &std::path::Path,
+    stamp: u64,
+    keep: bool,
+    storage: Option<&std::path::Path>,
+) -> anyhow::Result<serde_json::Value> {
+    let b = prov
+        .backup(src, dir, storage, true)
+        .await
+        .with_context(|| format!("proje {src} yedeklenemedi"))?;
+    let slug = format!("drill-{}-{stamp}", src.get());
+    let dst = new_project(meta, &slug).await?;
+    let r = prov.restore(dir, dst, storage).await;
+    if !keep {
+        meta.delete_project_now(dst).await?;
+        Worker::new(meta.clone(), provisioner(meta)?)
+            .drain_project(dst)
+            .await?;
+    }
+    let r = r.with_context(|| format!("tatbikat başarısız: yedek proje {dst}'e yüklenemedi"))?;
+    let rows: u64 = r.manifest.tables.iter().map(|t| t.rows).sum();
+    Ok(serde_json::json!({
+        "project": src.get(),
+        "ok": true,
+        "snapshot_at": b.manifest.snapshot_at,
+        "tables": r.manifest.tables.len(),
+        "rows": rows,
+        "verified_tables": r.manifest.tables.iter().filter(|t| t.md5.is_some()).count(),
+        "backup_bytes": b.bytes,
+        "files": b.manifest.files,
+        "missing_files": b.missing_files.len(),
+        // RPO: bu tatbikatta yedeğin yaşı; zamanlanmış yedekte aralık kadardır.
+        "backup_secs": b.elapsed.as_secs_f64(),
+        // RTO: boş projeye geri yükleme süresi (proje kurulumu hariç).
+        "restore_secs": r.elapsed.as_secs_f64(),
+        "kept_project": keep.then_some(dst.get()),
+    }))
 }
 
 async fn jobs(cmd: JobsCommand) -> anyhow::Result<()> {

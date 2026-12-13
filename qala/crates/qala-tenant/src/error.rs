@@ -14,6 +14,8 @@ pub enum TenantError {
     MigrationTimeout,
     #[error("hedef proje {0} boş değil (şema geçmişi var); kopya yeni bir projeye yapılır")]
     BranchTargetNotEmpty(ProjectId),
+    #[error("yedek: {0}")]
+    Backup(String),
     #[error("rastgele sayı üretilemedi")]
     Rng,
     #[error(transparent)]

@@ -331,7 +331,10 @@ impl MetaDb {
     pub async fn list_projects(&self) -> Result<Vec<ProjectInfo>, DbError> {
         let rows: Vec<(i64, String, String, Option<i64>)> = sqlx::query_as(
             "SELECT id, slug, status,
-                    greatest(0, ceil(extract(epoch FROM delete_after - now())))::bigint
+                    -- greatest() NULL'ı yok sayar; silinmesi planlanmamış projede NULL kalmalı.
+                    CASE WHEN delete_after IS NOT NULL
+                         THEN greatest(0, ceil(extract(epoch FROM delete_after - now())))::bigint
+                    END
              FROM projects WHERE status <> 'deleted' ORDER BY id",
         )
         .fetch_all(self.pool())

@@ -115,24 +115,24 @@ pub struct CopiedTable {
 }
 
 #[derive(Debug)]
-struct Column {
-    name: String,
+pub(crate) struct Column {
+    pub(crate) name: String,
     ty: String,
     textual: bool,
     nullable: bool,
     comment: Option<String>,
 }
 
-fn ident(s: &str) -> String {
+pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 impl Provisioner {
-    async fn project_conn(&self, id: ProjectId) -> Result<PgConnection, TenantError> {
+    pub(crate) async fn project_conn(&self, id: ProjectId) -> Result<PgConnection, TenantError> {
         Ok(PgConnection::connect_with(&self.admin.clone().database(&db_name(id))).await?)
     }
 
-    async fn require_active(&self, id: ProjectId) -> Result<(), TenantError> {
+    pub(crate) async fn require_active(&self, id: ProjectId) -> Result<(), TenantError> {
         let status = self.status(id).await?;
         if status != ProjectStatus::Active {
             return Err(TenantError::WrongState {
@@ -238,6 +238,7 @@ impl Provisioner {
         opts: &BranchOptions,
     ) -> Result<Vec<CopiedTable>, TenantError> {
         let mut out = Vec::new();
+        let triggers = begin_public_load(d, da).await?;
         let seed = quote_literal(&opts.seed);
         // Sistem tabloları (sahibi system).
         let set = |r: &str| format!("SET LOCAL ROLE {r}");
@@ -328,26 +329,7 @@ impl Provisioner {
                 &format!("{t} ({names})"),
             )
             .await?;
-            // Sayaçlar kaldığı yerden devam eder.
-            let seqs: Vec<(String, String)> = sqlx::query_as(
-                "SELECT a.attname::text, pg_get_serial_sequence($1, a.attname)
-                 FROM pg_attribute a
-                 WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
-                   AND pg_get_serial_sequence($1, a.attname) IS NOT NULL",
-            )
-            .bind(&t)
-            .fetch_all(&mut *d)
-            .await?;
-            for (col, seq) in seqs {
-                sqlx::query(AssertSqlSafe(format!(
-                    "SELECT setval($1, max({})) FROM {t} HAVING max({}) IS NOT NULL",
-                    ident(&col),
-                    ident(&col)
-                )))
-                .bind(seq)
-                .execute(&mut *d)
-                .await?;
-            }
+            advance_sequences(d, &t).await?;
             out.push(CopiedTable {
                 table: format!("public.{table}"),
                 rows,
@@ -355,22 +337,117 @@ impl Provisioner {
             });
         }
 
-        // Kopyalama sırasında tetikleyicilerin yazdığı olaylar gerçek değil.
-        sqlx::raw_sql(AssertSqlSafe(set(da.system().as_str())))
-            .execute(&mut *d)
-            .await?;
-        sqlx::raw_sql(
-            "DELETE FROM qala.events WHERE to_regclass('qala.events') IS NOT NULL;
-             DELETE FROM qala.changes WHERE to_regclass('qala.changes') IS NOT NULL;",
-        )
-        .execute(&mut *d)
-        .await?;
+        end_public_load(d, da, &triggers).await?;
+        clear_logs(d, da).await?;
         Ok(out)
     }
 }
 
+/// Şema geçmişi yeniden oynatılırken `db push` içindeki `INSERT`'ler de çalışır. Kaynak verinin
+/// üstüne eklenmesinler diye yüklemeden önce hedefteki `public` satırları silinir (sayaçlar
+/// sıfırlanır) ve açık kullanıcı tetikleyicileri kapatılır: kopyalanan satırlar zaten
+/// tetikleyicilerin sonucunu içerir. Aynı transaction'da [`end_public_load`] geri açar.
+pub(crate) async fn begin_public_load(
+    d: &mut PgConnection,
+    da: &AdminRoles,
+) -> Result<Vec<(String, String)>, TenantError> {
+    sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {}", da.owner())))
+        .execute(&mut *d)
+        .await?;
+    let tables = public_tables_in_order(d).await?;
+    if !tables.is_empty() {
+        let list = tables
+            .iter()
+            .map(|t| format!("public.{}", ident(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sqlx::raw_sql(AssertSqlSafe(format!("TRUNCATE {list} RESTART IDENTITY")))
+            .execute(&mut *d)
+            .await?;
+    }
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, t.tgname::text FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal
+           AND t.tgenabled <> 'D'
+         ORDER BY 1, 2",
+    )
+    .fetch_all(&mut *d)
+    .await?;
+    for (t, g) in &triggers {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE public.{} DISABLE TRIGGER {}",
+            ident(t),
+            ident(g)
+        )))
+        .execute(&mut *d)
+        .await?;
+    }
+    Ok(triggers)
+}
+
+/// [`begin_public_load`]'un kapattığı tetikleyicileri açar.
+pub(crate) async fn end_public_load(
+    d: &mut PgConnection,
+    da: &AdminRoles,
+    triggers: &[(String, String)],
+) -> Result<(), TenantError> {
+    sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {}", da.owner())))
+        .execute(&mut *d)
+        .await?;
+    for (t, g) in triggers {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE public.{} ENABLE TRIGGER {}",
+            ident(t),
+            ident(g)
+        )))
+        .execute(&mut *d)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Sayaçlar (`serial`, `identity`) tablodaki en büyük değerden devam eder. `t`: alıntılı ad.
+pub(crate) async fn advance_sequences(d: &mut PgConnection, t: &str) -> Result<(), TenantError> {
+    let seqs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, pg_get_serial_sequence($1, a.attname)
+         FROM pg_attribute a
+         WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
+           AND pg_get_serial_sequence($1, a.attname) IS NOT NULL",
+    )
+    .bind(t)
+    .fetch_all(&mut *d)
+    .await?;
+    for (col, seq) in seqs {
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT setval($1, max({c})) FROM {t} HAVING max({c}) IS NOT NULL",
+            c = ident(&col)
+        )))
+        .bind(seq)
+        .execute(&mut *d)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Yazım sırasında tetikleyicilerin yazdığı olay ve realtime kayıtları gerçek değil: silinir.
+pub(crate) async fn clear_logs(d: &mut PgConnection, da: &AdminRoles) -> Result<(), TenantError> {
+    sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {}", da.system())))
+        .execute(&mut *d)
+        .await?;
+    sqlx::raw_sql(
+        "DELETE FROM qala.events WHERE to_regclass('qala.events') IS NOT NULL;
+         DELETE FROM qala.changes WHERE to_regclass('qala.changes') IS NOT NULL;",
+    )
+    .execute(&mut *d)
+    .await?;
+    Ok(())
+}
+
 /// `public`'teki tablolar; yabancı anahtarla gösterilen tablo önce (döngüde ad sırası).
-async fn public_tables_in_order(c: &mut PgConnection) -> Result<Vec<String>, TenantError> {
+pub(crate) async fn public_tables_in_order(
+    c: &mut PgConnection,
+) -> Result<Vec<String>, TenantError> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT relname::text FROM pg_class
          WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
@@ -412,7 +489,7 @@ async fn public_tables_in_order(c: &mut PgConnection) -> Result<Vec<String>, Ten
     Ok(order)
 }
 
-async fn columns(c: &mut PgConnection, table: &str) -> Result<Vec<Column>, TenantError> {
+pub(crate) async fn columns(c: &mut PgConnection, table: &str) -> Result<Vec<Column>, TenantError> {
     let rows: Vec<(String, String, bool, bool, Option<String>)> = sqlx::query_as(
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod),
                 t.typcategory = 'S', NOT a.attnotnull, col_description(a.attrelid, a.attnum)
@@ -437,7 +514,7 @@ async fn columns(c: &mut PgConnection, table: &str) -> Result<Vec<Column>, Tenan
 }
 
 /// `COPY (select) TO STDOUT` → `COPY target FROM STDIN`, ikili biçimde; aktarılan satır sayısı.
-async fn copy_table(
+pub(crate) async fn copy_table(
     s: &mut PgConnection,
     d: &mut PgConnection,
     select: &str,
