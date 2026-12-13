@@ -239,6 +239,11 @@ fn read_tools() -> Vec<Value> {
                         "description": "column → 'eq.value', 'gt.5', 'is.null' … (Data API syntax)",
                         "additionalProperties": {"type": "string"}
                     },
+                    "select": {
+                        "type": "string",
+                        "description": "columns and related tables, Data API syntax: \
+                            'id,title,author:users(name)' or, where enabled, 'status,count()'"
+                    },
                     "order": {"type": "string", "description": "e.g. 'created_at.desc'"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS},
                     "offset": {"type": "integer", "minimum": 0}
@@ -462,9 +467,18 @@ fn select_args(args: &Value) -> Result<Select, String> {
     if let Some(f) = args.get("filters") {
         let f = f.as_object().ok_or("filters must be an object")?;
         for (col, v) in f {
+            if matches!(col.as_str(), "order" | "limit" | "offset" | "select") {
+                return Err(format!("{col} is not a filter"));
+            }
             let v = v.as_str().ok_or("filter value must be a string ('eq.5')")?;
             params.push((col.clone(), v.to_owned()));
         }
+    }
+    if let Some(s) = args.get("select") {
+        params.push((
+            "select".into(),
+            s.as_str().ok_or("select must be a string")?.to_owned(),
+        ));
     }
     if let Some(o) = args.get("order") {
         params.push((

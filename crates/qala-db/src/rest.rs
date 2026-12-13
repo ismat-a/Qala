@@ -14,7 +14,9 @@ use crate::pool::TenantPool;
 use crate::schema_cache::{Table, exposed_table};
 use crate::scoped_tx::ScopedTx;
 
-pub use qala_query::{DEFAULT_LIMIT, Filter, MAX_FILTERS, MAX_LIMIT, Op, QueryError, Select};
+pub use qala_query::{
+    AggFunc, DEFAULT_LIMIT, Filter, Item, MAX_FILTERS, MAX_LIMIT, Op, QueryError, Select,
+};
 
 impl From<QueryError> for DbError {
     fn from(e: QueryError) -> Self {
@@ -104,22 +106,293 @@ pub async fn select<S: RoleState>(
 ) -> Result<String, DbError> {
     let mut tx = pool.begin(ctx).await?;
     let t = exposed_table(&mut tx, table).await?;
-    let order = order_sql(q, &t)?;
     let (filter, conds) = filters_sql(&t, &q.filters, 1)?;
     let name = t.name();
-    let sql = format!(
-        "SELECT coalesce(json_agg(_q), '[]')::text FROM (
-           SELECT _t.* FROM public.{name} _t
-           WHERE true{conds}{order} LIMIT $2 OFFSET $3) _q"
-    );
-    let rows: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(filter.to_string())
-        .bind(i64::from(q.limit.unwrap_or(DEFAULT_LIMIT)))
-        .bind(i64::from(q.offset.unwrap_or(0)))
-        .fetch_one(tx.conn())
-        .await?;
+    let limit = i64::from(q.limit.unwrap_or(DEFAULT_LIMIT));
+    let offset = i64::from(q.offset.unwrap_or(0));
+    let rows: String = match &q.columns {
+        None => {
+            let order = order_sql(q, &t)?;
+            let sql = format!(
+                "SELECT coalesce(json_agg(_q), '[]')::text FROM (
+                   SELECT _t.* FROM public.{name} _t
+                   WHERE true{conds}{order} LIMIT $2 OFFSET $3) _q"
+            );
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(filter.to_string())
+                .bind(limit)
+                .bind(offset)
+                .fetch_one(tx.conn())
+                .await?
+        }
+        Some(items) => {
+            let mut b = Shape::default();
+            let (value, tail) = if items.iter().any(|i| matches!(i, Item::Aggregate { .. })) {
+                aggregate_sql(&mut b, &t, items, q)?
+            } else {
+                let order = order_sql(q, &t)?;
+                (
+                    object_sql(&mut tx, &mut b, &t, "_t", items, 0).await?,
+                    order,
+                )
+            };
+            let sql = format!(
+                "SELECT coalesce(json_agg(_q.v), '[]')::text FROM (
+                   SELECT {value} AS v FROM public.{name} _t
+                   WHERE true{conds}{tail} LIMIT $2 OFFSET $3) _q"
+            );
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(filter.to_string())
+                .bind(limit)
+                .bind(offset)
+                .bind(b.keys)
+                .fetch_one(tx.conn())
+                .await?
+        }
+    };
     tx.commit().await?;
     Ok(rows)
+}
+
+/// Rows of an embedded one-to-many relation in one response object.
+const MAX_EMBEDDED_ROWS: u32 = MAX_LIMIT;
+/// `json_build_object` takes at most 100 arguments.
+const PAIRS_PER_CALL: usize = 50;
+
+/// State while building a `select=` shape: response keys (bound as the `$4` text array, so an
+/// alias never becomes SQL text) and a counter for table aliases.
+#[derive(Default)]
+struct Shape {
+    keys: Vec<String>,
+    tables: usize,
+}
+
+impl Shape {
+    /// `$4[n]`: the parameter that holds `key`.
+    fn key(&mut self, key: &str) -> String {
+        self.keys.push(key.to_owned());
+        format!("$4[{}]", self.keys.len())
+    }
+
+    /// A fresh alias for a joined table.
+    fn alias(&mut self) -> String {
+        self.tables += 1;
+        format!("_t{}", self.tables)
+    }
+}
+
+/// A JSON object from `(key, value)` pairs: `json_build_object` (keeps the order), or for
+/// more pairs than one call takes, `jsonb_build_object` chunks merged with `||`.
+fn build_object(pairs: Vec<(String, String)>) -> String {
+    let args = |chunk: &[(String, String)]| {
+        chunk
+            .iter()
+            .map(|(k, v)| format!("{k}, {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if pairs.len() <= PAIRS_PER_CALL {
+        return format!("json_build_object({})", args(&pairs));
+    }
+    let parts: Vec<String> = pairs
+        .chunks(PAIRS_PER_CALL)
+        .map(|c| format!("jsonb_build_object({})", args(c)))
+        .collect();
+    format!("({})", parts.join(" || "))
+}
+
+/// How an embedded table is joined to the table that names it.
+struct Join {
+    /// `true`: this row points at one row there (many-to-one); `false`: rows there point at this
+    /// row (one-to-many).
+    to_one: bool,
+    /// `(column here, column there)` pairs.
+    columns: Vec<(Ident, Ident)>,
+}
+
+/// Picks the foreign key between `from` and `to`, by constraint name when `hint` is given.
+async fn find_join(
+    tx: &mut ScopedTx,
+    from: &Table,
+    to: &Table,
+    hint: Option<&str>,
+) -> Result<Join, DbError> {
+    let (here, there) = (from.name().name(), to.name().name());
+    let mut found = Vec::new();
+    for fk in crate::schema_cache::foreign_keys(tx, here).await? {
+        if hint.is_some_and(|h| h != fk.name) {
+            continue;
+        }
+        // A self-reference (`parent_id -> id`) embeds the row it points at.
+        let to_one = if fk.from == here && fk.to == there {
+            true
+        } else if fk.from == there && fk.to == here {
+            false
+        } else {
+            continue;
+        };
+        let (mine, theirs) = if to_one {
+            (&fk.from_columns, &fk.to_columns)
+        } else {
+            (&fk.to_columns, &fk.from_columns)
+        };
+        let columns = mine
+            .iter()
+            .zip(theirs)
+            .map(|(a, b)| Ok((column(from, a)?.clone(), column(to, b)?.clone())))
+            .collect::<Result<Vec<_>, DbError>>()?;
+        found.push(Join { to_one, columns });
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(invalid(format!(
+            "select: no foreign key joins {here} and {there}"
+        ))),
+        _ => Err(invalid(format!(
+            "select: {here} and {there} are joined by more than one foreign key; name one with \
+             {there}!constraint(...)"
+        ))),
+    }
+}
+
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The JSON object for one row of `t` (aliased `alias`) shaped by `items`.
+fn object_sql<'a>(
+    tx: &'a mut ScopedTx,
+    b: &'a mut Shape,
+    t: &'a Table,
+    alias: &'a str,
+    items: &'a [Item],
+    depth: usize,
+) -> BoxFut<'a, Result<String, DbError>> {
+    Box::pin(async move {
+        let mut pairs = Vec::new();
+        for item in items {
+            match item {
+                Item::Star => {
+                    for c in t.columns() {
+                        pairs.push((b.key(c.name()), format!("{alias}.{c}")));
+                    }
+                }
+                Item::Column { name, alias: key } => {
+                    let c = column(t, name)?;
+                    pairs.push((
+                        b.key(key.as_deref().unwrap_or(name)),
+                        format!("{alias}.{c}"),
+                    ));
+                }
+                Item::Embed {
+                    relation,
+                    hint,
+                    alias: key,
+                    items,
+                } => {
+                    let other = exposed_table(tx, relation).await.map_err(|e| match e {
+                        DbError::TableNotFound => {
+                            invalid(format!("select: unknown relation {relation}"))
+                        }
+                        e => e,
+                    })?;
+                    let join = find_join(tx, t, &other, hint.as_deref()).await?;
+                    let inner_alias = b.alias();
+                    let on = join
+                        .columns
+                        .iter()
+                        .map(|(here, there)| format!("{inner_alias}.{there} = {alias}.{here}"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let k = b.key(key.as_deref().unwrap_or(relation));
+                    let value = object_sql(tx, b, &other, &inner_alias, items, depth + 1).await?;
+                    let other_name = other.name();
+                    let sql = if join.to_one {
+                        format!(
+                            "(SELECT {value} FROM public.{other_name} {inner_alias} \
+                             WHERE {on} LIMIT 1)"
+                        )
+                    } else {
+                        format!(
+                            "(SELECT coalesce(json_agg(_e{d}.v), '[]') FROM (SELECT {value} AS v \
+                             FROM public.{other_name} {inner_alias} WHERE {on} \
+                             LIMIT {MAX_EMBEDDED_ROWS}) _e{d})",
+                            d = depth
+                        )
+                    };
+                    pairs.push((k, sql));
+                }
+                Item::Aggregate { .. } => {
+                    return Err(invalid(
+                        "select: aggregates are only allowed at the top level",
+                    ));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return Err(invalid("select: nothing to select"));
+        }
+        Ok(build_object(pairs))
+    })
+}
+
+/// Aggregate mode: plain columns become the groups (`GROUP BY`), so `select=status,count()`
+/// counts rows per status. Off unless the table's comment contains `qala:aggregates`, because a
+/// sum over rows the caller can read is still more than a page of them.
+fn aggregate_sql(
+    b: &mut Shape,
+    t: &Table,
+    items: &[Item],
+    q: &Select,
+) -> Result<(String, String), DbError> {
+    if !t.aggregates() {
+        return Err(invalid(
+            "select: aggregates are not enabled for this table (COMMENT ON TABLE ... IS \
+             'qala:aggregates')",
+        ));
+    }
+    let mut pairs = Vec::new();
+    let mut groups: Vec<&Ident> = Vec::new();
+    for item in items {
+        match item {
+            Item::Column { name, alias } => {
+                let c = column(t, name)?;
+                pairs.push((b.key(alias.as_deref().unwrap_or(name)), format!("_t.{c}")));
+                if !groups.contains(&c) {
+                    groups.push(c);
+                }
+            }
+            Item::Aggregate {
+                func,
+                column: col,
+                alias,
+            } => {
+                let arg = match col {
+                    None => "*".to_owned(),
+                    Some(name) => format!("_t.{}", column(t, name)?),
+                };
+                let f = func.name();
+                pairs.push((b.key(alias.as_deref().unwrap_or(f)), format!("{f}({arg})")));
+            }
+            Item::Star | Item::Embed { .. } => {
+                return Err(invalid(
+                    "select: aggregates can be combined with plain columns only",
+                ));
+            }
+        }
+    }
+    for (name, _) in &q.order {
+        if !groups.iter().any(|g| g.name() == name) {
+            return Err(invalid(format!(
+                "select: with aggregates, order only by a grouped column ({name} is not one)"
+            )));
+        }
+    }
+    let mut tail = String::new();
+    if !groups.is_empty() {
+        let g: Vec<String> = groups.iter().map(|c| format!("_t.{c}")).collect();
+        tail.push_str(&format!(" GROUP BY {}", g.join(", ")));
+    }
+    tail.push_str(&order_sql(q, t)?);
+    Ok((build_object(pairs), tail))
 }
 
 /// Inserts one row; returns the inserted row (as visible under RLS) as JSON object text.

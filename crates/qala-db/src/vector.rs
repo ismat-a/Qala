@@ -153,7 +153,7 @@ pub async fn search<S: RoleState>(
 pub fn filter_from_json(v: Option<&Map<String, Value>>) -> Result<Select, DbError> {
     let mut params = Vec::new();
     for (k, v) in v.into_iter().flatten() {
-        if matches!(k.as_str(), "order" | "limit" | "offset") {
+        if matches!(k.as_str(), "order" | "limit" | "offset" | "select") {
             return Err(invalid("filter only accepts column conditions"));
         }
         let s = v

@@ -165,6 +165,14 @@ qala/
   (`Provisioner::branch_objects`, not for anonymized copies); backups and restores read and write through `Blobs`;
   `project delete --now` and drills remove the project's files. CI job `s3` runs the client against a real S3-compatible server (RustFS). Tests:
   `qala-storage` unit tests, `tests/src/storage.rs` (links), `tests/src/branch.rs` (files)
+- [x] Data API `select=` (2026-12-13): columns and aliases (`id,t:title`), `*`, related tables through foreign keys
+  (`author:authors(name)` embeds an object when this row points at it, `comments(body)` an array of at most 1000 rows
+  when rows there point at this row; a self-reference embeds the parent; `relation!constraint(...)` picks one of several
+  keys), nested up to 3 levels and 8 embeddings, each table under its own RLS and only when it is exposed.
+  Aggregates `count()`, `column.sum()` / `avg()` / `min()` / `max()`: plain columns become the groups; off unless the
+  table's comment contains `qala:aggregates`. Response keys are bound as one text-array parameter, never SQL text.
+  Also in MCP `select_rows`. Test: `tests/src/select.rs`. Remaining: filters and ordering inside an embedding,
+  `HAVING`, embedding in write responses
 - [x] Webhooks, first slice (2026-12-13, Phase 6 / Y29): meta 0011 `webhooks` (secret envelope encrypted, covered by
   master key rotation) and the `webhook_deliveries` queue (`SKIP LOCKED` + lease, 8 attempts with 5 s → 3 h backoff, a
   circuit breaker after 20 consecutive failures, replay with the same id, kept for 14 days). `qala-webhooks`: Standard
@@ -278,7 +286,7 @@ qala/
 - [~] Known gap: unknown project ids are not cached; a key with a broken format / CRC no longer reaches the database, but a well-formed fake key still costs one meta query
 - [x] New crates with their first code (2026-12-13; `qala-jobs` came earlier):
   - `qala-query`: the Data API query string parser (`Select`, `Filter`, `Op`) moved out of `qala-db`; pure, no `sqlx`.
-    Remaining: `select=` / embedding, aggregates, fuzz targets.
+    `select=` grammar added later (see the Data API `select=` entry). Remaining: fuzz targets.
   - `qala-settings`: typed settings with defaults and bounds; `QALA_DB_BUDGET` and `QALA_POOL_CONNECTIONS` replace the
     fixed budget and pool size. Remaining: per-project settings with a versioned store, JSON Schema.
   - `qala-doctor`: admin role privileges, server version, TLS on network connections and the settings check, used by

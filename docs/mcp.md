@@ -9,7 +9,7 @@ rate limits are the same too. Requests from a browser (with an `Origin` header) 
 | Tool | What it does |
 | --- | --- |
 | `list_tables` | tables, columns and privileges this identity can see |
-| `select_rows` | filtered read, at most 100 rows |
+| `select_rows` | filtered read, at most 100 rows; `select` shapes rows as in the Data API |
 
 The schema can also be read as the `qala://schema/<table>` resource.
 
