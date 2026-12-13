@@ -9,7 +9,8 @@
 //! `storage.objects` üzerindeki RLS politikaları. Dosya `QALA_STORAGE_DIR/<proje>/<nesne id>`
 //! yolunda; ad diske hiç yazılmaz (yol enjeksiyonu yok). Yükleme önce geçici dosyaya akar
 //! (boyut sınırı ve sha256 burada), kayıt çağıranın rolüyle eklenir, dosya yerine taşınır,
-//! sonra commit. Tek düğüm içindir; S3 ve çok düğümlü depo sonraki dilimde.
+//! sonra commit. Tarayıcı takılıysa (`Storage::with_scanner`) dosya kayıttan önce taranır
+//! (`crate::scan`). Tek düğüm içindir; S3 ve çok düğümlü depo sonraki dilimde.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use crate::scan::{Verdict, VirusScanner};
 use crate::{ApiResult, Caller, json_text, rest_key};
 
 /// Bucket'ta sınır yoksa tek dosyanın üst sınırı.
@@ -40,6 +42,7 @@ const READ_CHUNK: usize = 64 * 1024;
 pub struct Storage {
     dir: PathBuf,
     max_bytes: u64,
+    scanner: Option<Arc<dyn VirusScanner>>,
 }
 
 impl Storage {
@@ -48,6 +51,41 @@ impl Storage {
         Self {
             dir: dir.into(),
             max_bytes,
+            scanner: None,
+        }
+    }
+
+    /// Her yüklemeyi kayıttan önce tarar; zararlıysa `422`, tarayıcıya ulaşılamazsa `503`.
+    pub fn with_scanner(mut self, scanner: Arc<dyn VirusScanner>) -> Self {
+        self.scanner = Some(scanner);
+        self
+    }
+
+    async fn scan(&self, project: ProjectId, bucket: &str, file: &FsPath) -> ApiResult<()> {
+        let Some(s) = &self.scanner else {
+            return Ok(());
+        };
+        match s.scan(file).await {
+            Ok(Verdict::Clean) => Ok(()),
+            Ok(Verdict::Infected(sig)) => {
+                // Denetim: proje, bucket ve imza; nesne adı istemciden geldiği için yazılmaz.
+                tracing::warn!(
+                    target: "qala::audit",
+                    project = project.get(),
+                    bucket,
+                    scanner = s.name(),
+                    signature = %sig,
+                    "zararlı dosya yüklemesi reddedildi"
+                );
+                Err(ApiError::Unprocessable("dosya zararlı içerik taşıyor".into()).into())
+            }
+            Err(e) => {
+                tracing::error!(project = project.get(), scanner = s.name(), error = %e, "dosya taranamadı");
+                Err(ApiError::Unavailable {
+                    retry_after_secs: 30,
+                }
+                .into())
+            }
         }
     }
 
@@ -179,6 +217,7 @@ pub(crate) async fn upload(
     let object = Uuid::now_v7();
     let tmp = TempFile(dir.join(".tmp").join(object.to_string()));
     let (size, sha256) = spool(body, &tmp.0, limit).await?;
+    st.scan(key.project, &bucket, &tmp.0).await?;
     let dest = st.object_path(key.project, object);
     let new = NewObject {
         id: object,

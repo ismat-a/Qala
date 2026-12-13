@@ -44,6 +44,8 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_STORAGE_DIR` | Storage dosyalarının dizini (`<dizin>/<proje>/<nesne id>`). Verilmezse Storage uçları kapalı (`404`). Tek düğüm içindir: birden çok kopya aynı dizini (paylaşılan disk) görmeli. Yedeğe veritabanıyla birlikte alınmalı |
 | `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhook'lar http'ye ve yerel / özel ağ adreslerine de gider. **Yalnızca geliştirme**: prodüksiyonda (`QALA_ENV=production`) sunucu başlamaz. Webhook işçisi her `qala serve` sürecinde çalışır; giden https trafiğine izin verilmeli |
 | `QALA_STORAGE_MAX_BYTES` | Tek dosyanın üst sınırı (varsayılan 50 MiB); bucket'ın `max_bytes`'ı daha küçükse o geçerli. İstek zaman aşımı 30 sn olduğu için büyük dosyalar yavaş bağlantıda kesilebilir |
+| `QALA_CLAMAV` | `host:port`: yüklemeler ClamAV (`clamd`) ile taranır; zararlı `422`, tarayıcıya ulaşılamazsa `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` varsayılan 30 |
+| `QALA_SCAN` | `eicar`: yalnızca test dizesini tanıyan yerel tarayıcı (geliştirme); üretimde reddedilir |
 
 ```powershell
 qala doctor                        # ortam, bağlantı ve rol yetkilerini denetler; eksikse ne yapılacağını yazar

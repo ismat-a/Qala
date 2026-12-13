@@ -393,6 +393,7 @@ mod passkey;
 mod plugins;
 mod privacy;
 mod realtime;
+pub mod scan;
 mod storage;
 pub use storage::{DEFAULT_MAX_BYTES as DEFAULT_STORAGE_MAX_BYTES, Storage};
 
