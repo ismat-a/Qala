@@ -297,7 +297,7 @@ impl Provisioner {
 
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
-            // Session default: PostgreSQL cancels a statement that takes over 4 minutes or waits
+            // Session default: PostgreSQL cancels the migration if it takes over 4 minutes or waits
             // 30 s for a lock. While the CLI runs, the real limit is `migration_timeout` (user SQL
             // can change these settings). If the CLI dies, the reconciler ends the session.
             "ALTER ROLE {role} RESET ALL;
