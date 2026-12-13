@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "qala-archive"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "base64",
  "flate2",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "qala-auth"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "argon2",
  "base64",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "qala-cli"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "base64",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "qala-db"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "dashmap",
  "qala-query",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "qala-doctor"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "qala-settings",
  "sqlx",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "qala-forms"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "ring",
  "serde",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "qala-it"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "axum",
  "base64",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "qala-jobs"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "qala-db",
  "qala-tenant",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "qala-oauth"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "qala-plugins"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "serde",
  "serde_json",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "qala-query"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "qala-types",
  "thiserror",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "qala-server"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "axum",
  "base64",
@@ -1776,14 +1776,14 @@ dependencies = [
 
 [[package]]
 name = "qala-settings"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "qala-storage"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "qala-tenant"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "base64",
  "futures-util",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "qala-types"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "secrecy",
  "serde",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "qala-webauthn"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "base64",
  "ring",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "qala-webhooks"
-version = "0.0.0"
+version = "0.1.0-alpha"
 dependencies = [
  "base64",
  "bytes",

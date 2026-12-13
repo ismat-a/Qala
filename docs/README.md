@@ -5,7 +5,7 @@ Start here:
 - [features.md](features.md): what Qala does today, feature by feature
 - [api.md](api.md): CLI quick reference and HTTP endpoints
 - [deploy.md](deploy.md): running Qala in production (roles, grants, environment variables, master key rotation)
-- [development.md](development.md): repository layout, building, testing, CI
+- [development.md](development.md): repository layout, building, testing, CI, releases
 
 Feature guides: [admin.md](admin.md) · [backup.md](backup.md) · [branch.md](branch.md) · [cluster.md](cluster.md) ·
 [forms.md](forms.md) · [mcp.md](mcp.md) · [migrations.md](migrations.md) · [oauth.md](oauth.md) · [passkey.md](passkey.md) · [plugins.md](plugins.md) ·
