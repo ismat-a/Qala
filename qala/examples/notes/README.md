@@ -1,18 +1,18 @@
-# Örnek: kişisel notlar
+# Example: personal notes
 
-Tek HTML dosyası; kayıt / giriş ve RLS altında kişisel notlar. Derleme veya paket yok.
+A single HTML file; sign-up / sign-in and personal notes under RLS. No build step or packages.
 
 ```powershell
 qala migrate
-qala project create notes-demo            # "proje 1 hazır"
+qala project create notes-demo            # "project 1 ready"
 qala db push 1 examples/notes/schema.sql
-qala keys create 1                        # çıktıyı index.html'deki KEY'e yazın
+qala keys create 1                        # put the output into KEY in index.html
 qala serve
 ```
 
-`index.html`'i tarayıcıda açın (`python -m http.server` veya doğrudan dosya). İki farklı e-postayla
-kayıt olun: her biri yalnızca kendi notlarını görür, ekleyebilir, düzenleyebilir ve silebilir.
-Access token 15 dakikada biter; sayfa refresh token ile sessizce yeniler. "Çıkış" refresh token'ları siler.
+Open `index.html` in a browser (`python -m http.server` or the file directly). Sign up with two different
+emails: each one sees, adds, edits and deletes only their own notes.
+The access token expires after 15 minutes; the page refreshes it silently with the refresh token. "Sign out" deletes the refresh tokens.
 
-Not: `schema.sql` UPDATE ve DELETE politikalarını da içerir; önceki sürümü yüklediyseniz tabloyu
-yeniden oluşturun veya bu politikaları ayrıca çalıştırın.
+Note: `schema.sql` also contains the UPDATE and DELETE policies; if you loaded an earlier version, recreate
+the table or run these policies separately.
