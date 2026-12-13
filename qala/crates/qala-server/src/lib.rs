@@ -97,6 +97,23 @@ pub fn router_with(
                 .patch(rest_update)
                 .delete(rest_delete),
         )
+        .route("/p/{project}/v1/forms", get(forms::list))
+        .route(
+            "/p/{project}/v1/forms/{form}",
+            post(forms::submit).put(forms::define).delete(forms::remove),
+        )
+        .route(
+            "/p/{project}/v1/forms/{form}/challenge",
+            get(forms::challenge),
+        )
+        .route(
+            "/p/{project}/v1/forms/{form}/submissions",
+            get(forms::submissions),
+        )
+        .route(
+            "/p/{project}/v1/forms/{form}/submissions/{submission}",
+            axum::routing::patch(forms::mark).delete(forms::delete_submission),
+        )
         .route("/p/{project}/v1/realtime/{table}", get(realtime::subscribe))
         .route("/p/{project}/v1/storage/{bucket}", get(storage::list))
         .route(
@@ -339,6 +356,7 @@ macro_rules! with_caller {
     };
 }
 
+mod forms;
 mod mcp;
 mod mfa;
 mod privacy;

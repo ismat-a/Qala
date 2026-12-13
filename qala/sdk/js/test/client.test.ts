@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createClient, isMfaChallenge, QalaError, type Session } from "../src/index.ts";
+import { createClient, isMfaChallenge, QalaError, solveChallenge, type Session } from "../src/index.ts";
 
 interface Call {
   url: string;
@@ -210,4 +210,20 @@ test("veri dışa aktarma ve hesap silme oturumla gider; silmeden sonra oturum y
   assert.equal(f.calls[2].url, "https://api.test/p/7/v1/auth/user/forget");
   assert.deepEqual(JSON.parse(f.calls[2].body as string), { password: "parola", code: "123456" });
   assert.equal(c.session, null);
+});
+
+test("form görevi çözülür ve gönderim tokenla gider", async () => {
+  const salt = "abc";
+  const challenge = "6ca13d52ca70c883e0f0bb101e425a89e8624de51db2d2392593af6a84118090";
+  assert.equal(await solveChallenge({ salt, challenge, maxnumber: 200 }), 123);
+  const f = fake(
+    json(200, { token: "t1", algorithm: "SHA-256", salt, challenge, maxnumber: 200, min_wait_ms: 0 }),
+    json(201, { id: "s1" }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
+  const r = await c.forms.submit("iletisim", { ad: "Ayşe" });
+  assert.equal(r.id, "s1");
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/forms/iletisim/challenge");
+  assert.equal(f.calls[1].headers.authorization, undefined);
+  assert.deepEqual(JSON.parse(f.calls[1].body as string), { token: "t1", number: 123, data: { ad: "Ayşe" } });
 });

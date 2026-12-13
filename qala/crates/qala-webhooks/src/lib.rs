@@ -23,6 +23,7 @@ pub const EVENTS: &[&str] = &[
     "storage.object.created",
     "storage.object.deleted",
     "webhook.test",
+    "form.submitted",
 ];
 
 /// Olay adı geçerli mi: `*`, hazır olaylardan biri ya da proje sahibinin `qala.emit` ile
@@ -48,6 +49,7 @@ mod tests {
             "*",
             "user.created",
             "user.deleted",
+            "form.submitted",
             "app.order.paid",
             "app.x_1",
         ] {

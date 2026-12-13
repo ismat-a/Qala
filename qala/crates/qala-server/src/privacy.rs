@@ -58,7 +58,7 @@ pub(crate) async fn forget_me(
 }
 
 /// Gizli anahtar ister; Bearer token'la (kullanıcı adına) çağrılamaz.
-async fn service_ctx(
+pub(crate) async fn service_ctx(
     auth: &Auth,
     id: i64,
     headers: &axum::http::HeaderMap,

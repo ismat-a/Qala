@@ -140,7 +140,7 @@ enum WebhooksCommand {
         /// `https://...`; yerel / özel ağ adresleri reddedilir.
         url: String,
         /// Virgülle: user.created, user.deleted, storage.object.created, storage.object.deleted,
-        /// webhook.test ya da `*`.
+        /// form.submitted, webhook.test, `app.<ad>` ya da `*`.
         #[arg(long, default_value = "*")]
         events: String,
     },
