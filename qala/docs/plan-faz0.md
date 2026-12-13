@@ -220,6 +220,14 @@ qala/
   başarısızlık). CLI `qala plugin`. Test: `tests/src/plugins.rs`. Tasarımdan sapma: `hooks` Cargo feature'ı yok
   (wasmtime her zaman derlenir); panel yerine CLI. Kalan: `qala.query()`, `qala.fetch()`, signup / dosya / abuse
   hook'ları, MCP ve form yazımlarında hook, kopya / yedekte eklentiler, Rust hook SDK crate'i, süreç izolasyonu
+- [~] Çok sunuculu çalışma (2026-12-13, Faz 7): meta 0017 `nodes`, `rate_counters` (`UNLOGGED`) ve `qala_cluster`
+  kanalına `NOTIFY` atan tetikleyiciler (`api_keys` iptal / süre / silme, `signing_keys`, `projects` durum / CORS);
+  `tv` olayı çıkış, parola değişimi ve silmede elle. Her düğüm dinler, ilgili önbelleği siler, kopunca tümünü
+  boşaltır. Giriş / ikinci adım sayaçları meta'da ortak (`with_shared_limits`, `serve`'de açık); proje hız sınırı
+  canlı düğüm sayısına bölünür (kalp atışı 10 sn). CLI `qala nodes`. Test: `tests/src/cluster.rs`. Tasarımdan
+  sapma: kota kiralayan `RateStore` yerine her denemede tek satır güncelleme (yalnızca giriş / ikinci adım);
+  Data API hız sınırı düğüm sayısına bölünerek. Kalan: IP sınırı düğüm başına, Storage için paylaşılan disk ya da
+  S3 arka ucu, realtime presence
 - [x] Vektör arama (2026-12-13, Faz 7): `qala project vector <id>` pgvector'ı `public`'e kurar (superuser değilse
   psql satırını verir). `POST /rest/{tablo}/search` `cosine` / `l2` / `inner_product`, k ≤ 100, Data API filtreleri,
   `max_distance`, kolon türü ve boyutu katalogdan doğrulanır, RLS geçerli. Kopya ve geri yükleme eklentileri önce

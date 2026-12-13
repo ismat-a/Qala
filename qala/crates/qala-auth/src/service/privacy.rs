@@ -166,6 +166,7 @@ impl Auth {
         // Kayıt silindi: önbellekteki sürüm de gider, eski access token'lar bir sonraki
         // doğrulamada reddedilir.
         self.token_versions.remove(&(project, user));
+        self.announce_token_version(project, user).await;
         self.meta.forget_user(project, user).await?;
         self.relay_events_now(project).await;
         let objects = data["storage"]
@@ -190,9 +191,7 @@ impl Auth {
         password: &str,
     ) -> Result<(), AuthError> {
         let password = Password::for_login(password).map_err(|_| AuthError::InvalidCredentials)?;
-        if let Err(retry_after_secs) = self.limiter.attempt(project, email) {
-            return Err(AuthError::TooManyAttempts { retry_after_secs });
-        }
+        self.limit_attempt(Limit::Login, project, email).await?;
         let r = async {
             let pool = self.registry.get(project).await?;
             let mut tx = pool.begin(&Ctx::anon(project)).await?;
@@ -209,11 +208,13 @@ impl Auth {
             }
         }
         .await;
-        match &r {
-            Ok(()) => self.limiter.succeed(project, email),
-            Err(AuthError::InvalidCredentials) => {}
-            Err(_) => self.limiter.refund(project, email),
-        }
+        let settle = match &r {
+            Ok(_) => Settle::Success,
+            Err(AuthError::InvalidCredentials) => Settle::Counted,
+            Err(_) => Settle::Refund,
+        };
+        self.limit_settle(Limit::Login, project, email, settle)
+            .await;
         r
     }
 }
