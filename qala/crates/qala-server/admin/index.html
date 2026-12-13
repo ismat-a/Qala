@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Qala yönetim</title>
+<link rel="stylesheet" href="admin/app.css">
+<script src="admin/app.js" defer></script>
+</head>
+<body>
+<header>
+  <strong>Qala</strong> <span id="project"></span>
+  <nav id="nav" hidden>
+    <button data-tab="overview">Genel</button>
+    <button data-tab="tables">Tablolar</button>
+    <button data-tab="users">Kullanıcılar</button>
+    <button data-tab="forms">Formlar</button>
+  </nav>
+  <button id="logout" hidden>Çıkış</button>
+</header>
+<main id="main">
+  <section id="login">
+    <h1>Yönetim paneli</h1>
+    <p>Projenin gizli anahtarını (<code>qala_sk_…</code>) girin. Anahtar yalnızca bu sekmede tutulur, sekme kapanınca silinir.</p>
+    <form id="login-form">
+      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="qala_sk_..." required>
+      <button type="submit">Gir</button>
+    </form>
+    <p id="login-error" class="error"></p>
+  </section>
+  <section id="view" hidden></section>
+</main>
+</body>
+</html>

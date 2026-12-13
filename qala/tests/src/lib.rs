@@ -6,6 +6,8 @@
 //!   ./scripts/cargo.ps1 test --workspace
 
 #[cfg(test)]
+mod admin;
+#[cfg(test)]
 mod auth;
 #[cfg(test)]
 mod backup;

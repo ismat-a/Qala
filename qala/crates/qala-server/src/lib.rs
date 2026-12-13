@@ -108,6 +108,11 @@ pub fn router_with(
         )
         .route("/p/{project}/.well-known/jwks.json", get(jwks))
         .route("/p/{project}/mcp", post(mcp::handle))
+        .route("/p/{project}/admin", get(admin::index))
+        .route("/p/{project}/admin/app.js", get(admin::app_js))
+        .route("/p/{project}/admin/app.css", get(admin::app_css))
+        .route("/p/{project}/v1/admin/overview", get(admin::overview))
+        .route("/p/{project}/v1/admin/users", get(admin::users))
         .route(
             "/p/{project}/v1/rest/{table}",
             get(rest_select)
@@ -374,6 +379,7 @@ macro_rules! with_caller {
     };
 }
 
+mod admin;
 mod forms;
 mod mcp;
 mod mfa;

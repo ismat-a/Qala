@@ -206,6 +206,12 @@ qala/
   keşfedilebilir anahtarla e-postasız, TOTP'yi atlar (UV iki etkendir). `qala project passkeys`. Unutma passkey'leri
   siler. Test: `tests/src/passkey.rs`. Kalan: attestation / AAGUID, koşullu arayüz ve SDK yardımcısı, `amr` iddiası,
   passkey ile hesap açma
+- [~] Yönetim paneli (2026-12-13, Faz 7): `GET /p/{id}/admin` gömülü tek sayfa (bağımlılıksız JS, sıkı CSP,
+  çerçeve yasağı, veri yalnızca metin olarak), gizli anahtar sekme oturumunda. Uçlar `admin/overview`,
+  `admin/users`; tenant 0010 `qala.admin_users`, `admin_user_count`, `admin_tables` (`SECURITY DEFINER`, yalnızca
+  `service`). Tablo / kullanıcı / form işlemleri var olan uçlarla. Test: `tests/src/admin.rs`. Tasarımdan sapma:
+  ayrı yönetici hesabı yerine proje gizli anahtarı; ayar değişiklikleri CLI'da. Kalan: yönetici hesabı + roller,
+  ayar düzenleme, SQL düzenleyici, depolama gezgini, grafikler
 - [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
   ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
   `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,
