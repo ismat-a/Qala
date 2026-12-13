@@ -152,6 +152,26 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
+    /// MCP yazma araçları açık mı (varsayılan kapalı). Proje yoksa `false`.
+    pub async fn project_mcp_writes(&self, id: ProjectId) -> Result<bool, DbError> {
+        let row: Option<bool> = sqlx::query_scalar("SELECT mcp_writes FROM projects WHERE id = $1")
+            .bind(id.get())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.unwrap_or(false))
+    }
+
+    /// MCP yazma araçlarını açar / kapatır. Proje yoksa `false`.
+    pub async fn set_project_mcp_writes(&self, id: ProjectId, on: bool) -> Result<bool, DbError> {
+        let r =
+            sqlx::query("UPDATE projects SET mcp_writes = $2, updated_at = now() WHERE id = $1")
+                .bind(id.get())
+                .bind(on)
+                .execute(&self.pool)
+                .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     /// Projeye özel CORS listesi; liste atanmamışsa veya proje yoksa `None`.
     pub async fn project_cors_origins(
         &self,

@@ -12,6 +12,7 @@ use crate::ctx::{Ctx, RoleState};
 use crate::error::DbError;
 use crate::pool::TenantPool;
 use crate::schema_cache::{Table, exposed_table};
+use crate::scoped_tx::ScopedTx;
 
 pub const DEFAULT_LIMIT: u32 = 100;
 pub const MAX_LIMIT: u32 = 1000;
@@ -237,11 +238,22 @@ pub async fn insert<S: RoleState>(
     table: &str,
     row: &Map<String, Value>,
 ) -> Result<String, DbError> {
+    let mut tx = pool.begin(ctx).await?;
+    let out = insert_in(&mut tx, table, row).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// [`insert`], açık transaction içinde (commit çağırana kalır).
+pub async fn insert_in(
+    tx: &mut ScopedTx,
+    table: &str,
+    row: &Map<String, Value>,
+) -> Result<String, DbError> {
     if row.is_empty() {
         return Err(invalid("gövde en az bir kolon içeren JSON nesnesi olmalı"));
     }
-    let mut tx = pool.begin(ctx).await?;
-    let t = exposed_table(&mut tx, table).await?;
+    let t = exposed_table(tx, table).await?;
     let cols = row
         .keys()
         .map(|k| column(&t, k).map(ToString::to_string))
@@ -255,12 +267,10 @@ pub async fn insert<S: RoleState>(
            RETURNING *)
          SELECT row_to_json(_r)::text FROM _r"
     );
-    let out: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(Value::Object(row.clone()).to_string())
         .fetch_one(tx.conn())
-        .await?;
-    tx.commit().await?;
-    Ok(out)
+        .await?)
 }
 
 /// Filtreyi sağlayan satırları günceller; güncellenen satırlar JSON dizi metni olarak döner.
@@ -272,6 +282,19 @@ pub async fn update<S: RoleState>(
     q: &Select,
     row: &Map<String, Value>,
 ) -> Result<String, DbError> {
+    let mut tx = pool.begin(ctx).await?;
+    let out = update_in(&mut tx, table, q, row).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// [`update`], açık transaction içinde (commit çağırana kalır).
+pub async fn update_in(
+    tx: &mut ScopedTx,
+    table: &str,
+    q: &Select,
+    row: &Map<String, Value>,
+) -> Result<String, DbError> {
     if row.is_empty() {
         return Err(invalid("gövde en az bir kolon içeren JSON nesnesi olmalı"));
     }
@@ -279,8 +302,7 @@ pub async fn update<S: RoleState>(
     if q.filters.is_empty() {
         return Err(invalid("güncelleme için en az bir filtre gerekli"));
     }
-    let mut tx = pool.begin(ctx).await?;
-    let t = exposed_table(&mut tx, table).await?;
+    let t = exposed_table(tx, table).await?;
     let sets = row
         .keys()
         .map(|k| column(&t, k).map(|c| format!("{c} = _b.{c}")))
@@ -296,13 +318,11 @@ pub async fn update<S: RoleState>(
            RETURNING _t.*)
          SELECT coalesce(json_agg(_r), '[]')::text FROM _r"
     );
-    let out: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(Value::Object(row.clone()).to_string())
         .bind(filter.to_string())
         .fetch_one(tx.conn())
-        .await?;
-    tx.commit().await?;
-    Ok(out)
+        .await?)
 }
 
 /// Filtreyi sağlayan satırları siler; silinen satırlar JSON dizi metni olarak döner.
@@ -312,12 +332,19 @@ pub async fn delete<S: RoleState>(
     table: &str,
     q: &Select,
 ) -> Result<String, DbError> {
+    let mut tx = pool.begin(ctx).await?;
+    let out = delete_in(&mut tx, table, q).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// [`delete`], açık transaction içinde (commit çağırana kalır).
+pub async fn delete_in(tx: &mut ScopedTx, table: &str, q: &Select) -> Result<String, DbError> {
     q.only_filters()?;
     if q.filters.is_empty() {
         return Err(invalid("silme için en az bir filtre gerekli"));
     }
-    let mut tx = pool.begin(ctx).await?;
-    let t = exposed_table(&mut tx, table).await?;
+    let t = exposed_table(tx, table).await?;
     let (filter, conds) = filters_sql(&t, &q.filters, 1)?;
     let name = t.name();
     let sql = format!(
@@ -327,12 +354,10 @@ pub async fn delete<S: RoleState>(
            RETURNING _t.*)
          SELECT coalesce(json_agg(_r), '[]')::text FROM _r"
     );
-    let out: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(filter.to_string())
         .fetch_one(tx.conn())
-        .await?;
-    tx.commit().await?;
-    Ok(out)
+        .await?)
 }
 
 #[cfg(test)]

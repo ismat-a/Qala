@@ -245,3 +245,229 @@ async fn mcp_tools_and_resources_follow_rls() {
     }
     st.cleanup().await;
 }
+
+fn tool(name: &str, args: Value) -> Value {
+    rpc("tools/call", json!({"name": name, "arguments": args}))
+}
+
+fn text(v: &Value) -> (Value, bool) {
+    let r = &v["result"];
+    let t = r["content"][0]["text"].as_str().unwrap_or_default();
+    (
+        serde_json::from_str(t).unwrap_or(Value::String(t.into())),
+        r["isError"] == true,
+    )
+}
+
+#[tokio::test]
+async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
+    let st = Stack::new(admin_or_skip!(), 1).await;
+    let p = st.projects[0];
+    let n = p.get();
+    let pk = st.key(p).await;
+    let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
+    let app = &st.app;
+    st.prov
+        .run_user_sql(
+            p,
+            &format!(
+                "CREATE TABLE notes (
+                     id bigserial PRIMARY KEY,
+                     owner uuid DEFAULT auth.uid(),
+                     body text NOT NULL
+                 );
+                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE notes FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON notes TO p_{n}_user
+                     USING (owner = (SELECT auth.uid())) WITH CHECK (owner = (SELECT auth.uid()));
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO p_{n}_user, p_{n}_service;
+                 GRANT USAGE ON SEQUENCE notes_id_seq TO p_{n}_user, p_{n}_service;"
+            ),
+        )
+        .await
+        .unwrap();
+    let mcp = format!("/p/{n}/mcp");
+
+    // Kapalıyken yazma araçları listede yok ve çağrılamaz.
+    let (_, v) = call(app, "POST", &mcp, &sk, None, rpc("tools/list", json!({}))).await;
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 2);
+    let ins = json!({"table": "notes", "rows": [{"body": "a"}, {"body": "b"}]});
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("insert_rows", ins.clone()),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32602);
+
+    assert!(st.meta.db.set_project_mcp_writes(p, true).await.unwrap());
+    let (_, v) = call(app, "POST", &mcp, &sk, None, rpc("tools/list", json!({}))).await;
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 5);
+
+    // Anonim çağıran yazamaz.
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        None,
+        tool("insert_rows", ins.clone()),
+    )
+    .await;
+    assert!(text(&v).1);
+
+    // Önizleme hiçbir şey yazmaz.
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("insert_rows", ins.clone()),
+    )
+    .await;
+    let (out, err) = text(&v);
+    assert!(!err, "{out}");
+    assert_eq!(out["status"], "preview");
+    assert_eq!(out["would_affect"], 2);
+    let token = out["confirm"].as_str().unwrap().to_owned();
+    let mut db = st.db(p).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notes")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    // Başka argümanla onay geçmez (ve kimlik harcanır).
+    let mut other = ins.clone();
+    other["rows"] = json!([{"body": "değişti"}]);
+    other["confirm"] = json!(token);
+    let (_, v) = call(app, "POST", &mcp, &sk, None, tool("insert_rows", other)).await;
+    assert!(text(&v).1);
+    let mut ok = ins.clone();
+    ok["confirm"] = json!(token);
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("insert_rows", ok.clone()),
+    )
+    .await;
+    let (out, err) = text(&v);
+    assert!(
+        err && out.as_str().unwrap().starts_with("onay kimliği"),
+        "{out}"
+    );
+
+    // Yeni önizleme + doğru onay uygular; aynı onay tekrar çalışmaz.
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("insert_rows", ins.clone()),
+    )
+    .await;
+    let token = text(&v).0["confirm"].as_str().unwrap().to_owned();
+    ok["confirm"] = json!(token);
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("insert_rows", ok.clone()),
+    )
+    .await;
+    let (out, err) = text(&v);
+    assert!(!err, "{out}");
+    assert_eq!(out["status"], "applied");
+    assert_eq!(out["affected"], 2);
+    let (_, v) = call(app, "POST", &mcp, &sk, None, tool("insert_rows", ok)).await;
+    assert!(text(&v).1);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notes")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+
+    // Filtresiz silme reddedilir; filtreli silme önizleme + onayla.
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("delete_rows", json!({"table": "notes", "filters": {}})),
+    )
+    .await;
+    assert!(text(&v).1);
+    let del = json!({"table": "notes", "filters": {"body": "eq.a"}});
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("delete_rows", del.clone()),
+    )
+    .await;
+    let (out, _) = text(&v);
+    assert_eq!(out["would_affect"], 1);
+    let mut d = del.clone();
+    d["confirm"] = out["confirm"].clone();
+    let (_, v) = call(app, "POST", &mcp, &sk, None, tool("delete_rows", d)).await;
+    assert_eq!(text(&v).0["affected"], 1);
+
+    // Kullanıcı yalnızca RLS'in gösterdiği satırları değiştirir.
+    let (_, ali) = call(
+        app,
+        "POST",
+        &format!("/p/{n}/v1/auth/signup"),
+        &pk,
+        None,
+        json!({"email": "ali@ornek.com", "password": PW}),
+    )
+    .await;
+    let t = ali["access_token"].as_str().unwrap();
+    let upd = json!({"table": "notes", "filters": {"body": "eq.b"}, "set": {"body": "x"}});
+    let (_, v) = call(app, "POST", &mcp, &pk, Some(t), tool("update_rows", upd)).await;
+    assert_eq!(text(&v).0["would_affect"], 0, "başkasının satırı görünmez");
+    // Kullanıcının onayı servisinkiyle karışmaz: özet çağırana bağlı.
+    let upd = json!({"table": "notes", "filters": {"body": "eq.b"}, "set": {"body": "y"}});
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &sk,
+        None,
+        tool("update_rows", upd.clone()),
+    )
+    .await;
+    let mut u = upd.clone();
+    u["confirm"] = text(&v).0["confirm"].clone();
+    let (_, v) = call(app, "POST", &mcp, &pk, Some(t), tool("update_rows", u)).await;
+    assert!(text(&v).1);
+
+    // Uygulanan yazmalar kayıtta, önizlemeler değil.
+    let audit: Vec<(String, String, i32)> =
+        sqlx::query_as("SELECT tool, target, rows FROM qala.mcp_audit ORDER BY id")
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit,
+        [
+            ("insert_rows".into(), "notes".into(), 2),
+            ("delete_rows".into(), "notes".into(), 1)
+        ]
+    );
+    drop(db);
+    st.cleanup().await;
+}

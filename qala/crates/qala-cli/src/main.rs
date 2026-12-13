@@ -299,6 +299,13 @@ enum ProjectCommand {
         #[arg(long, conflicts_with = "origins")]
         clear: bool,
     },
+    /// MCP yazma araçlarını (`insert_rows`, `update_rows`, `delete_rows`) açar ya da kapatır.
+    /// Varsayılan kapalı. Açıkken bile her yazma önizleme + tek kullanımlık onay ister.
+    McpWrites {
+        id: i64,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[tokio::main]
@@ -1279,6 +1286,18 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
                 bail!("proje {id} geri dönüşüm kutusunda değil");
             }
             println!("proje {id} geri alındı");
+            return Ok(());
+        }
+        ProjectCommand::McpWrites { id, state } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let on = state == "on";
+            if !meta.set_project_mcp_writes(id, on).await? {
+                bail!("proje {id} yok");
+            }
+            println!(
+                "proje {id}: MCP yazma araçları {}",
+                if on { "açık" } else { "kapalı" }
+            );
             return Ok(());
         }
         ProjectCommand::Upgrade { id } => {
