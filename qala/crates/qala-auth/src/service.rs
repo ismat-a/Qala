@@ -8,13 +8,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use qala_db::envelope::{self, SecretPurpose};
-use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken};
+use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken, Service};
 use qala_types::secret::{ExposeSecret, SecretString, TokenHash};
-use qala_types::{KeyId, ProjectId, UnixTime, UserId};
+use qala_types::{ApiKeyId, KeyId, ProjectId, UnixTime, UserId};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::apikey;
+use crate::apikey::{self, KeyKind};
 use crate::error::AuthError;
 use crate::jwt::{ACCESS_TTL_SECS, SigningKey};
 use crate::limiter::LoginLimiter;
@@ -65,6 +65,21 @@ pub struct SessionView {
     pub expires_at: i64,
 }
 
+/// Doğrulanmış API anahtarı.
+#[derive(Debug, Clone)]
+pub struct VerifiedKey {
+    pub id: ApiKeyId,
+    pub project: ProjectId,
+    pub kind: KeyKind,
+}
+
+impl VerifiedKey {
+    /// `sk` anahtarıysa servis bağlamı (`service` rolü, BYPASSRLS).
+    pub fn service(&self) -> Option<Service> {
+        (self.kind == KeyKind::Secret).then(|| Service::from_verified_key(self.project, self.id))
+    }
+}
+
 /// JSON Web Key Set (RFC 7517): projenin imza doğrulama anahtarları.
 #[derive(Debug, Serialize)]
 pub struct Jwks {
@@ -94,8 +109,10 @@ pub struct Auth {
     cors: DashMap<ProjectId, (CorsList, Instant)>,
     // shortcut: hiç boşalmaz; imza anahtarı rotasyonu gelince TTL veya sürüm sayacı.
     signing_keys: DashMap<ProjectId, Arc<SigningKey>>,
-    /// Geçerli anahtar → (proje, doğrulandığı an).
-    api_keys: DashMap<TokenHash, (ProjectId, Instant)>,
+    /// Geçerli anahtar → (anahtar, doğrulandığı an, süreliyse geçersizleştiği an).
+    api_keys: DashMap<TokenHash, (VerifiedKey, Instant, Option<Instant>)>,
+    /// Son yazımdan beri kullanılan anahtarlar; `flush_key_usage` topluca `last_used_at` yazar.
+    used_keys: DashMap<ApiKeyId, ()>,
     api_key_ttl: Duration,
     /// Güncel `tv` → (sürüm, okunduğu an). Bu kopyadaki çıkış anında etkilidir; başka kopyadaki
     /// çıkış en geç `tv_ttl` sonra.
@@ -122,6 +139,7 @@ impl Auth {
             cors: DashMap::new(),
             signing_keys: DashMap::new(),
             api_keys: DashMap::new(),
+            used_keys: DashMap::new(),
             api_key_ttl: API_KEY_TTL,
             token_versions: DashMap::new(),
             tv_ttl: TV_CACHE_TTL,
@@ -151,32 +169,64 @@ impl Auth {
         &self.registry
     }
 
-    /// `apikey` başlığı bu projenin iptal edilmemiş anahtarı mı.
-    pub async fn check_api_key(&self, project: ProjectId, key: &str) -> Result<(), AuthError> {
+    /// `apikey` başlığı bu projenin geçerli (iptal edilmemiş, süresi dolmamış) anahtarı mı.
+    pub async fn check_api_key(
+        &self,
+        project: ProjectId,
+        key: &str,
+    ) -> Result<VerifiedKey, AuthError> {
+        // Biçim ve sağlama toplamı veritabanına gitmeden: uydurma anahtar sorgu üretmez.
         if apikey::project_of(key) != Some(project) {
             return Err(AuthError::InvalidApiKey);
         }
         let hash = TokenHash::of(&SecretString::from(key));
-        if self
-            .api_keys
-            .get(&hash)
-            .is_some_and(|e| e.0 == project && e.1.elapsed() < self.api_key_ttl)
+        if let Some(e) = self.api_keys.get(&hash)
+            && e.0.project == project
+            && e.1.elapsed() < self.api_key_ttl
+            && e.2.is_none_or(|at| Instant::now() < at)
         {
-            return Ok(());
+            self.used_keys.insert(e.0.id, ());
+            return Ok(e.0.clone());
         }
         // Süre sorgudan önce başlar: gecikmiş olumlu yanıt iptalden sonra tam TTL kazanamaz.
         let checked_at = Instant::now();
-        // shortcut: bilinmeyen anahtarlar önbelleğe alınmaz, her biri bir meta sorgusu; rate limit (Faz 3) ile kapanır.
-        match self.meta.api_key_project(&hash).await? {
-            Some(p) if p == project => {
-                self.api_keys.insert(hash, (p, checked_at));
-                Ok(())
+        // shortcut: bilinmeyen (ama biçimi ve CRC'si doğru) anahtarlar önbelleğe alınmaz, her biri bir meta sorgusu.
+        match self.meta.api_key(&hash).await? {
+            Some(k) if k.project == project => {
+                let kind = KeyKind::parse(&k.kind).ok_or(DbError::Inconsistent("api_keys.kind"))?;
+                let verified = VerifiedKey {
+                    id: k.id,
+                    project,
+                    kind,
+                };
+                let until = k.expires_in.map(|d| checked_at + d);
+                self.api_keys
+                    .insert(hash, (verified.clone(), checked_at, until));
+                self.used_keys.insert(k.id, ());
+                Ok(verified)
             }
             _ => {
                 self.api_keys.remove(&hash);
                 Err(AuthError::InvalidApiKey)
             }
         }
+    }
+
+    /// Son çağrıdan beri kullanılan anahtarların `last_used_at`'ını tek sorguyla yazar
+    /// (`qala serve` birkaç saniyede bir çağırır). Yazılan anahtar sayısı.
+    pub async fn flush_key_usage(&self) -> Result<usize, AuthError> {
+        let ids: Vec<ApiKeyId> = self.used_keys.iter().map(|e| *e.key()).collect();
+        for id in &ids {
+            self.used_keys.remove(id);
+        }
+        if let Err(e) = self.meta.touch_api_keys(&ids).await {
+            // yazılamadıysa bir sonraki turda yeniden denenir
+            for id in ids {
+                self.used_keys.insert(id, ());
+            }
+            return Err(e.into());
+        }
+        Ok(ids.len())
     }
 
     /// Parola ve token uçları için IP sınırı: her istek sayılır. IPv6 /64 tek istemcidir.

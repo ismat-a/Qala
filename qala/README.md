@@ -3,10 +3,11 @@
 Açık kaynak PostgreSQL backend platformu (Rust). Tasarım: [docs/design.md](docs/design.md).
 
 Durum: ilk kullanılabilir dilim.
-- **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token, `pk` API anahtarı), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk).
+- **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk).
 - **Veri API'si:** RLS altında tek tabloda okuma, ekleme, güncelleme (`PATCH`) ve silme (`DELETE`). Okumada `order=kolon.desc,diğer`, `limit` (en çok 1000) ve `offset`; güncelleme ve silme yalnızca `kolon=eq.değer` filtresi alır ve en az birini ister. `qala db push` ile tablo ve politika.
 - **Proje yaşam döngüsü:** kurulum ve silme outbox'tan (`pending_ops`) çalışır: `qala serve` işçiyi çalıştırır (`QALA_ADMIN_URL` verilmişse), başarısız iş geri çekilmeyle yeniden denenir, hakkı biten dead-letter'a düşer. `qala project delete <id>` geri dönüşüm kutusuna taşır (7 gün, API 410), `qala project restore <id>` geri alır, `--now` hemen siler.
 - **Sürüm yükseltme:** sürümlü tenant migration'ları (`migrations/tenant`) sunucunun işçisi tarafından geride kalan projelere arka planda uygulanır (proje bu sırada kısa süre `warming`, 503); `qala project upgrade <id>` elle çalıştırır.
+- **API anahtarları:** `pk` (yayımlanabilir, istemcide durur; `anon` / `user` rolü) ve `sk` (gizli, yalnızca sunucuda; `service` rolü, RLS'yi atlar). Biçim `qala_<pk|sk>_v1_<proje>_<rastgele>_<crc32>`: sızıntı tarayıcıları tanır, bozuk anahtar veritabanına gitmeden reddedilir. İsteğe bağlı süre sonu, örtüşmeli rotasyon, `last_used_at` (birkaç saniyede bir toplu yazılır), `qala secrets scan` (CI'da da çalışır).
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 
@@ -22,8 +23,12 @@ qala project create demo-app        # "proje 1: provision tamam"
 qala project list                   # durum, geri dönüşüm kutusundakilerin kalan süresi
 qala jobs list                      # kurulum / silme kuyruğu, dead-letter (`qala jobs retry <id>`)
 qala db push 1 schema.sql          # tablo + RLS politikaları, p_1_owner olarak
-qala keys create 1                 # qala_pk_1_... (bir kez gösterilir)
-qala keys revoke qala_pk_1_...      # iptal; çalışan sunucu en geç 60 sn içinde reddeder
+qala keys create 1                 # qala_pk_v1_1_... (bir kez gösterilir)
+qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_...: yalnızca sunucuda
+qala keys list 1                   # tür, durum, son kullanım, bitiş (değerler gösterilmez)
+qala keys rotate qala_sk_v1_1_... --overlap-hours 2   # yeni anahtar; eskisi 2 saat daha geçerli
+qala keys revoke qala_pk_v1_1_...  # veya --id <kimlik>; çalışan sunucu en geç 60 sn içinde reddeder
+qala secrets scan .                # dosyalarda anahtar arar; sk bulursa çıkış kodu 1
 qala serve                         # 127.0.0.1:8080
 qala master-key status             # hangi ana anahtar sürümü kaç sırrı sarıyor (rotasyon: docs/deploy.md)
 ```
@@ -38,7 +43,7 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 | `GET /p/{id}/.well-known/jwks.json` | Kimliksiz; access token'ı harici servislerde doğrulamak için Ed25519 açık anahtar |
 | `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
-| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`, Bearer varsa `user` rolü yoksa `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
+| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`; Bearer varsa `user` rolü, yoksa `sk` anahtarı `service` (RLS atlanır), `pk` anahtarı `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
 | `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır |
 
 API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
@@ -51,7 +56,7 @@ API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tablo
 | `crates/qala-db` | Meta DB, zarf şifreleme, `TenantPool`, bütçe, `ScopedTx`, `PoolRegistry`, açık tablolar, REST sorguları |
 | `crates/qala-tenant` | Rol ve veritabanı provisioning / silme; proje içi `auth` şeması |
 | `crates/qala-jobs` | Outbox işçisi (`SKIP LOCKED`, kira, dead-letter) ve tek liderli uzlaştırıcı |
-| `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` API anahtarı, kayıt / giriş |
+| `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` / `sk` API anahtarları ve tarayıcı, kayıt / giriş |
 | `crates/qala-server` | axum router: `/health`, `/ready`, auth uçları |
 | `crates/qala-cli` | `qala` binary'si |
 | `tests/` (`qala-it`) | PostgreSQL 19 entegrasyon testleri |

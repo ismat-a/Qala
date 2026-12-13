@@ -117,6 +117,12 @@ qala/
   `qala.schema_migrations`'ta, meta `schema_version`; her sürüm kendi transaction'ında `SET LOCAL ROLE p_<id>_system`,
   `lock_timeout` 5 sn + 3 tekrar, `qala_meta` advisory kilidi; proje bu sırada `warming`. Uzlaştırıcı geride kalan
   projelere `migrate` işi ekler; kurulum son sürümü uygular. İlk sürüm: `qala.exposed_tables`. Test: `tests/src/jobs.rs`
+- [x] API anahtarı yaşam döngüsü (2026-12-13, Y13 / Y14): `sk` gizli anahtar (`service` rolü, BYPASSRLS; Bearer varsa
+  kullanıcı rolü kazanır), yeni biçim `qala_<pk|sk>_v1_<proje>_<base62 24 bayt>_<crc32>` (eski `qala_pk_<id>_…` hâlâ geçer),
+  meta 0009 (`expires_at`, `last_used_at`), süre sonu önbellekte de uygulanır, `keys rotate` (en çok 24 saat örtüşme),
+  `keys list`, `keys revoke --id`, `last_used_at` bellekte toplanıp 5 sn'de bir topluca yazılır, `qala secrets scan`
+  (CI adımı). Tenant migration 2: `service` rolüne `public`'te varsayılan DML yetkisi. Test: `tests/src/keys.rs`.
+  Kalan: anahtar başına kapsam (yalnızca belirli tablolar), konsoldan yönetim
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [~] qala-server: `ApiError` yanıtı ve CORS var; kalan `RequestId` katmanı (istek başında), trace (istek zaman aşımı 30 sn yapıldı)
 - [ ] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor (rate limit aşaması)

@@ -15,10 +15,11 @@ use qala_db::{
 };
 use qala_jobs::{Outcome, Worker};
 use qala_tenant::Provisioner;
-use qala_types::ProjectId;
 use qala_types::secret::{ExposeSecret, SecretString};
+use qala_types::{ApiKeyId, ProjectId};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,9 +42,12 @@ enum Command {
     },
     /// Meta veritabanı migration'larını çalıştırır (`QALA_META_URL`).
     Migrate,
-    /// Publishable (`pk`) API anahtarı işlemleri.
+    /// API anahtarları: yayımlanabilir (`pk`, istemci) ve gizli (`sk`, sunucu, RLS atlar).
     #[command(subcommand)]
     Keys(KeysCommand),
+    /// Gizli bilgi denetimi.
+    #[command(subcommand)]
+    Secrets(SecretsCommand),
     /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
     #[command(subcommand)]
     Db(DbCommand),
@@ -99,10 +103,43 @@ enum DbCommand {
 
 #[derive(Debug, Subcommand)]
 enum KeysCommand {
-    /// Projeye yeni `pk` anahtarı açar; anahtar yalnızca bir kez yazdırılır.
-    Create { project: i64 },
+    /// Projeye yeni anahtar açar; anahtar yalnızca bir kez yazdırılır.
+    Create {
+        project: i64,
+        /// Gizli (`sk`) anahtar: `service` rolü, RLS'yi atlar. Yalnızca sunucuda tutulmalı.
+        #[arg(long)]
+        secret: bool,
+        /// Kaç gün sonra kendiliğinden geçersizleşir (verilmezse süresiz).
+        #[arg(long)]
+        expires_days: Option<u32>,
+    },
+    /// Projenin anahtarları (değerleri değil, yalnızca kayıtları).
+    List { project: i64 },
+    /// Aynı türde yeni anahtar üretir; eskisi `--overlap-hours` (en çok 24) daha geçerli kalır.
+    Rotate {
+        key: String,
+        #[arg(long, default_value_t = 1)]
+        overlap_hours: u32,
+    },
     /// Anahtarı iptal eder; çalışan sunucular en geç 60 sn içinde reddetmeye başlar.
-    Revoke { key: String },
+    Revoke {
+        /// Anahtarın kendisi.
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        key: Option<String>,
+        /// Anahtar elde yoksa `keys list`'teki kimliği.
+        #[arg(long)]
+        id: Option<ApiKeyId>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretsCommand {
+    /// Dizindeki dosyalarda Qala anahtarı arar (`.git`, `target`, `node_modules` atlanır).
+    /// Gizli (`sk`) anahtar bulunursa çıkış kodu 1; `pk` yalnızca bildirilir.
+    Scan {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -172,22 +209,8 @@ async fn main() -> anyhow::Result<()> {
             println!("{} proje {id} veritabanına uygulandı", file.display());
             Ok(())
         }
-        Command::Keys(KeysCommand::Create { project }) => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
-            let key = qala_auth::apikey::create(&meta()?, id)
-                .await
-                .context("anahtar yazılamadı (proje var mı?)")?;
-            println!("{}", key.expose_secret());
-            Ok(())
-        }
-        Command::Keys(KeysCommand::Revoke { key }) => {
-            if qala_auth::apikey::revoke(&meta()?, &SecretString::from(key)).await? {
-                println!("anahtar iptal edildi");
-                Ok(())
-            } else {
-                bail!("anahtar bulunamadı veya zaten iptal edilmiş")
-            }
-        }
+        Command::Keys(cmd) => keys(cmd).await,
+        Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
         Command::MasterKey(cmd) => master_key_command(cmd).await,
         Command::Jobs(cmd) => jobs(cmd).await,
         Command::Doctor => doctor().await,
@@ -444,6 +467,166 @@ async fn doctor() -> anyhow::Result<()> {
 /// Tüm projelerin aynı anda kullanabileceği bağlantı (PG `max_connections` 100 varsayımıyla).
 const BUDGET: usize = 40;
 const CONNECTIONS_PER_POOL: u32 = 5;
+/// API anahtarı `last_used_at` toplu yazım aralığı.
+const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
+
+async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
+    use qala_auth::apikey::{self, KeyKind};
+    let meta = meta()?;
+    match cmd {
+        KeysCommand::Create {
+            project,
+            secret,
+            expires_days,
+        } => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let kind = if secret {
+                KeyKind::Secret
+            } else {
+                KeyKind::Publishable
+            };
+            let ttl = expires_days.map(|d| Duration::from_secs(u64::from(d) * 86_400));
+            let (key_id, key) = apikey::create(&meta, id, kind, ttl)
+                .await
+                .context("anahtar yazılamadı (proje var mı?)")?;
+            eprintln!("kimlik: {key_id}");
+            if secret {
+                eprintln!("gizli anahtar: yalnızca sunucuda tutun, istemciye veya repoya koymayın");
+            }
+            println!("{}", key.expose_secret());
+        }
+        KeysCommand::List { project } => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            println!(
+                "{:<36}  tür  durum      oluşturma         son kullanım      bitiş",
+                "kimlik"
+            );
+            for k in apikey::list(&meta, id).await? {
+                let state = match (k.revoked_at, k.expires_at) {
+                    (Some(_), _) => "iptal",
+                    (None, Some(e)) if e <= now => "süresi doldu",
+                    _ => "geçerli",
+                };
+                println!(
+                    "{:<36}  {:<3}  {:<9}  {:<16}  {:<16}  {}",
+                    k.id,
+                    k.kind,
+                    state,
+                    utc(Some(k.created_at)),
+                    utc(k.last_used_at),
+                    utc(k.expires_at),
+                );
+            }
+        }
+        KeysCommand::Rotate { key, overlap_hours } => {
+            let overlap = Duration::from_secs(u64::from(overlap_hours) * 3600);
+            let Some((key_id, new)) =
+                apikey::rotate(&meta, &SecretString::from(key), overlap).await?
+            else {
+                bail!("anahtar bulunamadı, iptal edilmiş veya süresi dolmuş");
+            };
+            eprintln!(
+                "yeni kimlik: {key_id}; eski anahtar {} saat daha geçerli",
+                overlap.min(apikey::MAX_ROTATION_OVERLAP).as_secs() / 3600
+            );
+            println!("{}", new.expose_secret());
+        }
+        KeysCommand::Revoke { key, id } => {
+            let done = match (key, id) {
+                (Some(k), _) => apikey::revoke(&meta, &SecretString::from(k)).await?,
+                (None, Some(id)) => meta.revoke_api_key_id(id).await?,
+                (None, None) => unreachable!("clap en az birini ister"),
+            };
+            if !done {
+                bail!("anahtar bulunamadı veya zaten iptal edilmiş");
+            }
+            println!("anahtar iptal edildi");
+        }
+    }
+    Ok(())
+}
+
+/// Unix saniyesi → `YYYY-MM-DD HH:MM` (UTC).
+fn utc(secs: Option<i64>) -> String {
+    let Some(secs) = secs else {
+        return "-".into();
+    };
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant, civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// `qala secrets scan`: anahtarlar maskelenerek yazılır, değerleri asla çıktıya düşmez.
+fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
+    use qala_auth::apikey::{KeyKind, find_keys};
+    const SKIP: &[&str] = &[".git", "target", "node_modules"];
+    const MAX_FILE: u64 = 4 * 1024 * 1024;
+    let (mut files, mut secret, mut public) = (0usize, 0usize, 0usize);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&d).with_context(|| format!("{} okunamadı", d.display()))?;
+        for e in entries {
+            let e = e?;
+            let path = e.path();
+            let ty = e.file_type()?;
+            if ty.is_dir() {
+                if !SKIP.iter().any(|s| e.file_name() == *s) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !ty.is_file() || e.metadata()?.len() > MAX_FILE {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            files += 1;
+            let text = String::from_utf8_lossy(&bytes);
+            for (offset, found) in find_keys(&text) {
+                let line = text[..offset].matches('\n').count() + 1;
+                let label = match found.kind {
+                    KeyKind::Secret => {
+                        secret += 1;
+                        "GİZLİ"
+                    }
+                    KeyKind::Publishable => {
+                        public += 1;
+                        "pk"
+                    }
+                };
+                println!(
+                    "{}:{line}: {label} anahtar, proje {} (qala_{}_…)",
+                    path.display(),
+                    found.project,
+                    found.kind.as_str()
+                );
+            }
+        }
+    }
+    eprintln!("{files} dosya tarandı: {secret} gizli, {public} yayımlanabilir anahtar");
+    if secret > 0 {
+        bail!("gizli anahtar bulundu: iptal edin (`qala keys revoke`) ve dosyadan çıkarın");
+    }
+    Ok(())
+}
 
 async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let problems = production_problems();
@@ -482,6 +665,20 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         registry.clone(),
         hashes,
     )?);
+
+    // API anahtarı kullanım zamanları bellekte toplanır, birkaç saniyede bir topluca yazılır.
+    {
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(KEY_USAGE_FLUSH);
+            loop {
+                tick.tick().await;
+                if let Err(e) = auth.flush_key_usage().await {
+                    tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
+                }
+            }
+        });
+    }
 
     // Outbox işçisi: yönetim rolü (`QALA_ADMIN_URL`) verilmişse bu süreçte çalışır.
     let (stop_jobs, jobs_stopped) = tokio::sync::watch::channel(false);

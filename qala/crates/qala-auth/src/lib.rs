@@ -15,5 +15,5 @@ pub mod service;
 pub use error::AuthError;
 pub use service::{
     API_KEY_TTL, Auth, Jwks, REFRESH_GRACE, REFRESH_GRACE_MAX, Session, SessionView, TV_CACHE_TTL,
-    UserInfo,
+    UserInfo, VerifiedKey,
 };

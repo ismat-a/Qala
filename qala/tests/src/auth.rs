@@ -8,12 +8,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use qala_auth::Auth;
+use qala_auth::apikey::KeyKind;
 use qala_db::{
     Budget, MasterKey, MasterKeys, PgSslMode, PoolRegistry, ProjectStatus, RegistryConfig,
 };
 use qala_tenant::Provisioner;
-use qala_types::ProjectId;
 use qala_types::secret::{ExposeSecret, SecretString};
+use qala_types::{ApiKeyId, ProjectId};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -100,8 +101,19 @@ impl Stack {
     }
 
     pub async fn key(&self, id: ProjectId) -> String {
-        let k = qala_auth::apikey::create(&self.meta.db, id).await.unwrap();
-        k.expose_secret().to_owned()
+        self.key_of(id, KeyKind::Publishable, None).await.1
+    }
+
+    pub async fn key_of(
+        &self,
+        id: ProjectId,
+        kind: KeyKind,
+        ttl: Option<Duration>,
+    ) -> (ApiKeyId, String) {
+        let (key_id, k) = qala_auth::apikey::create(&self.meta.db, id, kind, ttl)
+            .await
+            .unwrap();
+        (key_id, k.expose_secret().to_owned())
     }
 
     pub async fn db(&self, id: ProjectId) -> PgConnection {

@@ -240,17 +240,22 @@ impl MetaDb {
         }))
     }
 
-    /// Yeni `pk_` anahtarının özetini kaydeder.
+    /// Yeni anahtarın özetini kaydeder. `kind`: `pk` veya `sk`; `ttl` verilirse süreli.
     pub async fn insert_api_key(
         &self,
         id: ProjectId,
+        kind: &str,
         hash: &TokenHash,
+        ttl: Option<Duration>,
     ) -> Result<ApiKeyId, DbError> {
         let key: Uuid = sqlx::query_scalar(
-            "INSERT INTO api_keys (project_id, kind, key_hash) VALUES ($1, 'pk', $2) RETURNING id",
+            "INSERT INTO api_keys (project_id, kind, key_hash, expires_at)
+             VALUES ($1, $2, $3, now() + make_interval(secs => $4)) RETURNING id",
         )
         .bind(id.get())
+        .bind(kind)
         .bind(hash.as_bytes().as_slice())
+        .bind(ttl.map(|d| d.as_secs_f64()))
         .fetch_one(&self.pool)
         .await?;
         Ok(ApiKeyId::from_uuid(key))
@@ -267,16 +272,114 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// İptal edilmemiş anahtarın projesi; yoksa `None`.
-    pub async fn api_key_project(&self, hash: &TokenHash) -> Result<Option<ProjectId>, DbError> {
-        let id: Option<i64> = sqlx::query_scalar(
-            "SELECT project_id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+    /// Anahtarı kimliğiyle iptal eder (anahtarın kendisi kaybolmuşsa).
+    pub async fn revoke_api_key_id(&self, id: ApiKeyId) -> Result<bool, DbError> {
+        let r = sqlx::query(
+            "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Geçerli (iptal edilmemiş, süresi dolmamış) anahtar; yoksa `None`.
+    pub async fn api_key(&self, hash: &TokenHash) -> Result<Option<ApiKeyRecord>, DbError> {
+        let row: Option<(Uuid, i64, String, Option<f64>)> = sqlx::query_as(
+            "SELECT id, project_id, kind, EXTRACT(EPOCH FROM expires_at - now())::float8
+             FROM api_keys
+             WHERE key_hash = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())",
         )
         .bind(hash.as_bytes().as_slice())
         .fetch_optional(&self.pool)
         .await?;
-        id.map(|i| ProjectId::new(i).ok_or(DbError::Inconsistent("api_keys.project_id")))
-            .transpose()
+        row.map(|(id, project, kind, expires_in)| {
+            Ok(ApiKeyRecord {
+                id: ApiKeyId::from_uuid(id),
+                project: ProjectId::new(project)
+                    .ok_or(DbError::Inconsistent("api_keys.project_id"))?,
+                kind,
+                expires_in: expires_in.map(|s| Duration::from_secs_f64(s.max(0.0))),
+            })
+        })
+        .transpose()
+    }
+
+    /// İptal edilmemiş anahtarın projesi; yoksa `None`.
+    /// Eski anahtarın yerine yenisini yazar; eski anahtar `overlap` sonra düşer (daha önce
+    /// düşecekse o an kalır). Eski anahtar geçerli değilse `None`.
+    pub async fn rotate_api_key(
+        &self,
+        old: &TokenHash,
+        new: &TokenHash,
+        overlap: Duration,
+    ) -> Result<Option<ApiKeyId>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "UPDATE api_keys
+             SET expires_at = LEAST(coalesce(expires_at, 'infinity'),
+                                    now() + make_interval(secs => $2))
+             WHERE key_hash = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())
+             RETURNING project_id, kind",
+        )
+        .bind(old.as_bytes().as_slice())
+        .bind(overlap.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((project, kind)) = row else {
+            return Ok(None);
+        };
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO api_keys (project_id, kind, key_hash) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(project)
+        .bind(kind)
+        .bind(new.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ApiKeyId::from_uuid(id)))
+    }
+
+    /// Projenin anahtarları, en yeni önce (iptal edilenler dahil).
+    pub async fn list_api_keys(&self, project: ProjectId) -> Result<Vec<ApiKeyInfo>, DbError> {
+        let rows: Vec<ApiKeyRow> = sqlx::query_as(
+            "SELECT id, kind, EXTRACT(EPOCH FROM created_at)::int8,
+                    EXTRACT(EPOCH FROM expires_at)::int8, EXTRACT(EPOCH FROM last_used_at)::int8,
+                    EXTRACT(EPOCH FROM revoked_at)::int8
+             FROM api_keys WHERE project_id = $1 ORDER BY created_at DESC",
+        )
+        .bind(project.get())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, kind, created_at, expires_at, last_used_at, revoked_at)| ApiKeyInfo {
+                    id: ApiKeyId::from_uuid(id),
+                    kind,
+                    created_at,
+                    expires_at,
+                    last_used_at,
+                    revoked_at,
+                },
+            )
+            .collect())
+    }
+
+    /// Kullanılan anahtarların `last_used_at`'ını topluca yazar (istek başına yazma yok).
+    pub async fn touch_api_keys(&self, ids: &[ApiKeyId]) -> Result<(), DbError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = ids.iter().map(|i| *i.as_uuid()).collect();
+        sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler). `family`:
@@ -684,4 +787,28 @@ pub struct SessionInfo {
     pub started_at: i64,
     pub last_refreshed_at: i64,
     pub expires_at: i64,
+}
+
+type ApiKeyRow = (Uuid, String, i64, Option<i64>, Option<i64>, Option<i64>);
+
+/// Geçerli API anahtarı.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyRecord {
+    pub id: ApiKeyId,
+    pub project: ProjectId,
+    /// `pk` veya `sk`.
+    pub kind: String,
+    /// Süreliyse kalan süre.
+    pub expires_in: Option<Duration>,
+}
+
+/// Anahtar listesi satırı (zamanlar unix sn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyInfo {
+    pub id: ApiKeyId,
+    pub kind: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
 }
