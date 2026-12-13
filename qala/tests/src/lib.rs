@@ -28,6 +28,8 @@ mod mcp;
 #[cfg(test)]
 mod mfa;
 #[cfg(test)]
+mod oauth;
+#[cfg(test)]
 mod passkey;
 #[cfg(test)]
 mod pg_version;

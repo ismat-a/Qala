@@ -11,7 +11,7 @@ mod dispatch;
 mod net;
 mod secret;
 
-pub use client::{Client, SendError};
+pub use client::{Client, Fetch, SendError};
 pub use dispatch::Dispatcher;
 pub use net::{UrlError, is_global, validate_url};
 pub use secret::{InvalidSecret, WebhookSecret, sign};

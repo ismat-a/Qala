@@ -30,8 +30,16 @@ pub async fn serve(
     storage: Option<Storage>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let app =
-        router_with(auth, origins, storage).into_make_service_with_connect_info::<SocketAddr>();
+    serve_router(listener, router_with(auth, origins, storage), shutdown).await
+}
+
+/// Hazır router'ı (ör. [`with_oauth`] eklenmiş) dinleyicide çalıştırır.
+pub async fn serve_router(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app = router.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -69,6 +77,12 @@ pub fn router_with(
         .route("/p/{project}/v1/auth/logout", post(logout))
         .route("/p/{project}/v1/auth/user", get(user).put(change_password))
         .route("/p/{project}/v1/auth/sessions", get(sessions))
+        .route("/p/{project}/v1/auth/oauth", get(oauth::list))
+        .route("/p/{project}/v1/auth/oauth/{provider}", get(oauth::start))
+        .route(
+            "/p/{project}/v1/auth/oauth/{provider}/callback",
+            get(oauth::callback),
+        )
         .route("/p/{project}/v1/auth/user/export", post(privacy::export_me))
         .route("/p/{project}/v1/auth/user/forget", post(privacy::forget_me))
         .route(
@@ -389,6 +403,8 @@ mod admin;
 mod forms;
 mod mcp;
 mod mfa;
+mod oauth;
+pub use oauth::{OAuthWeb, with_oauth};
 mod passkey;
 mod plugins;
 mod privacy;
@@ -569,8 +585,12 @@ async fn token(
                 auth.mfa_verify(project, &token, &code).await?,
             )))
         }
+        Some("oauth_code") => {
+            let code = oauth::code_grant(&body)?;
+            Ok(Json(auth.oauth_code_login(project, &code).await?))
+        }
         _ => Err(ApiError::InvalidInput(
-            "desteklenen grant_type: password, refresh_token, mfa".into(),
+            "desteklenen grant_type: password, refresh_token, mfa, oauth_code".into(),
         )
         .into()),
     }

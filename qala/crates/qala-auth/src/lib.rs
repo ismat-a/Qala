@@ -3,7 +3,8 @@
 //!
 //! TOTP ikinci adımı ve kurtarma kodları.
 //!
-//! Henüz yok: e-posta doğrulama, OAuth.
+//! OAuth girişinin hesap tarafı `service::oauth`'ta (sağlayıcı istemcisi `qala-oauth`).
+//! Henüz yok: e-posta doğrulama.
 
 pub mod apikey;
 pub mod blocklist;
@@ -19,7 +20,7 @@ pub mod usage;
 pub use error::AuthError;
 pub use service::{
     API_KEY_TTL, Auth, DEFAULT_PROJECT_RPS, Forgotten, Jwks, LoginResult, MfaRequired, MfaStatus,
-    PasskeyOptions, REFRESH_GRACE, REFRESH_GRACE_MAX, Session, SessionView, TV_CACHE_TTL,
-    TotpEnrollment, UserInfo, VerifiedKey,
+    OAuthLogin, PasskeyOptions, REFRESH_GRACE, REFRESH_GRACE_MAX, Session, SessionView,
+    TV_CACHE_TTL, TotpEnrollment, UserInfo, VerifiedKey,
 };
 pub use usage::Metric;

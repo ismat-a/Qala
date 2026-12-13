@@ -767,7 +767,7 @@ impl MetaDb {
     }
 
     /// Ana anahtar sürümü başına şifreli sır sayısı (`project_secrets` + `signing_keys`,
-    /// emekli imza anahtarları dahil, + `webhooks`), artan sürüm sırasıyla.
+    /// emekli imza anahtarları dahil, + `webhooks`, `mfa_totp`, `oauth_providers`), artan sürüm sırasıyla.
     pub async fn master_key_usage(&self) -> Result<Vec<(i16, i64)>, DbError> {
         Ok(sqlx::query_as(
             "SELECT master_key_id, count(*) FROM (
@@ -778,6 +778,8 @@ impl MetaDb {
                  SELECT master_key_id FROM webhooks
                  UNION ALL
                  SELECT master_key_id FROM mfa_totp
+                 UNION ALL
+                 SELECT master_key_id FROM oauth_providers
              ) s
              GROUP BY master_key_id ORDER BY master_key_id",
         )
@@ -800,6 +802,7 @@ impl MetaDb {
             &SIGNING_KEYS,
             &WEBHOOK_SECRETS,
             &TOTP_SECRETS,
+            &OAUTH_SECRETS,
         ] {
             loop {
                 let n = self.rewrap_batch(keys, batch, table).await?;
@@ -917,6 +920,15 @@ const TOTP_SECRETS: SealedTable = SealedTable {
              FROM mfa_totp WHERE master_key_id = ANY($1)
              LIMIT $2 FOR UPDATE",
     update: "UPDATE mfa_totp SET master_key_id = $2, wrapped_dek = $3 WHERE ctid = $1::tid",
+};
+
+const OAUTH_SECRETS: SealedTable = SealedTable {
+    name: "oauth_providers",
+    select: "SELECT ctid::text, project_id, master_key_id, wrapped_dek, secret
+             FROM oauth_providers WHERE master_key_id = ANY($1)
+             LIMIT $2 FOR UPDATE",
+    update: "UPDATE oauth_providers SET master_key_id = $2, wrapped_dek = $3, updated_at = now()
+             WHERE ctid = $1::tid",
 };
 
 pub(crate) fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {

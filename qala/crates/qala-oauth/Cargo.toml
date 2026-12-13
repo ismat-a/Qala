@@ -1,0 +1,23 @@
+[package]
+name = "qala-oauth"
+description = "OAuth 2.0 / OIDC sağlayıcıları: takılabilir arayüz, GitHub / Google / genel OIDC ayarları, PKCE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qala-webhooks.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ring.workspace = true
+base64.workspace = true
+secrecy.workspace = true
+form_urlencoded.workspace = true
+http = "1"
+
