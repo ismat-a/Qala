@@ -21,6 +21,15 @@ pub enum AuthError {
     /// Aynı e-posta için çok fazla başarısız giriş.
     #[error("çok fazla başarısız giriş")]
     TooManyAttempts { retry_after_secs: u32 },
+    /// TOTP / kurtarma kodu yanlış ya da daha önce kullanılmış.
+    #[error("doğrulama kodu geçersiz")]
+    InvalidMfaCode,
+    #[error("TOTP zaten açık")]
+    MfaAlreadyEnabled,
+    #[error("onay bekleyen TOTP kaydı yok")]
+    MfaNotPending,
+    #[error("TOTP açık değil")]
+    MfaNotEnabled,
     /// Argon2 kuyruğu dolu.
     #[error("parola işleyicisi meşgul")]
     Busy,
@@ -46,7 +55,12 @@ impl From<AuthError> for ApiError {
             AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::InvalidApiKey => {
                 ApiError::Unauthorized
             }
-            AuthError::EmailTaken => ApiError::Conflict,
+            AuthError::EmailTaken | AuthError::MfaAlreadyEnabled => ApiError::Conflict,
+            AuthError::InvalidMfaCode => ApiError::Unprocessable("doğrulama kodu geçersiz".into()),
+            AuthError::MfaNotPending => {
+                ApiError::Unprocessable("onay bekleyen TOTP kaydı yok".into())
+            }
+            AuthError::MfaNotEnabled => ApiError::Unprocessable("TOTP açık değil".into()),
             AuthError::TooManyAttempts { retry_after_secs } => {
                 ApiError::RateLimited { retry_after_secs }
             }

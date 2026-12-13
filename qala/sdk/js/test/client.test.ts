@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createClient, QalaError, type Session } from "../src/index.ts";
+import { createClient, isMfaChallenge, QalaError, type Session } from "../src/index.ts";
 
 interface Call {
   url: string;
@@ -169,4 +169,27 @@ test("realtime: SSE olayları ayrıştırılır, kopunca Last-Event-ID ile devam
   assert.equal(f.calls[1].headers["last-event-id"], "5");
   assert.equal(f.calls[2].headers["last-event-id"], "7");
   assert.ok(errors[0] instanceof QalaError && errors[0].status === 403);
+});
+
+test("TOTP açıksa giriş ikinci adım ister; oturum ancak kodla gelir", async () => {
+  const f = fake(
+    json(200, { mfa_required: true, mfa_token: "qala_mfa_x", expires_in: 300 }),
+    json(200, session(3)),
+    json(200, { recovery_codes: ["abcde-fghij"] }),
+    new Response(null, { status: 204 }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  const r = await c.auth.signIn("ali@ornek.com", "parola");
+  assert.ok(isMfaChallenge(r));
+  assert.equal(c.session, null);
+  await c.auth.verifyMfa(r.mfa_token, "123456");
+  assert.equal(f.calls[1].url, "https://api.test/p/7/v1/auth/token?grant_type=mfa");
+  assert.equal(f.calls[1].headers.authorization, undefined);
+  assert.deepEqual(JSON.parse(f.calls[1].body as string), { mfa_token: "qala_mfa_x", code: "123456" });
+  assert.equal(c.session?.access_token, "a3");
+  assert.deepEqual(await c.auth.confirmTotp("654321"), ["abcde-fghij"]);
+  assert.equal(f.calls[2].url, "https://api.test/p/7/v1/auth/mfa/totp/confirm");
+  assert.equal(f.calls[2].headers.authorization, "Bearer a3");
+  await c.auth.disableTotp("abcde-fghij");
+  assert.equal(f.calls[3].method, "DELETE");
 });

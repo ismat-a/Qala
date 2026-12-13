@@ -13,7 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use qala_auth::{Auth, Jwks, Metric, Session, SessionView, UserInfo, VerifiedKey};
+use qala_auth::{Auth, Jwks, LoginResult, Metric, Session, SessionView, UserInfo, VerifiedKey};
 use qala_db::rest::{self, Select};
 use qala_db::{Anon, Authed, Ctx, Idempotency, Service};
 use qala_types::{ApiError, ProjectId, RequestId};
@@ -68,6 +68,12 @@ pub fn router_with(
         .route("/p/{project}/v1/auth/logout", post(logout))
         .route("/p/{project}/v1/auth/user", get(user).put(change_password))
         .route("/p/{project}/v1/auth/sessions", get(sessions))
+        .route("/p/{project}/v1/auth/mfa", get(mfa::status))
+        .route(
+            "/p/{project}/v1/auth/mfa/totp",
+            post(mfa::enroll).delete(mfa::disable),
+        )
+        .route("/p/{project}/v1/auth/mfa/totp/confirm", post(mfa::confirm))
         .route(
             "/p/{project}/v1/auth/sessions/{session}",
             axum::routing::delete(revoke_session),
@@ -324,6 +330,7 @@ macro_rules! with_caller {
 }
 
 mod mcp;
+mod mfa;
 mod realtime;
 mod storage;
 pub use storage::{DEFAULT_MAX_BYTES as DEFAULT_STORAGE_MAX_BYTES, Storage};
@@ -481,7 +488,7 @@ async fn token(
     peer: Peer,
     headers: HeaderMap,
     body: Bytes,
-) -> ApiResult<Json<Session>> {
+) -> ApiResult<Json<LoginResult>> {
     let project = limited_project(&auth, id, &headers, peer).await?;
     match grant.grant_type.as_deref() {
         Some("password") => {
@@ -490,11 +497,20 @@ async fn token(
         }
         Some("refresh_token") => {
             let r = refresh_body(&body)?;
-            Ok(Json(auth.refresh(project, &r.refresh_token).await?))
+            Ok(Json(LoginResult::Session(
+                auth.refresh(project, &r.refresh_token).await?,
+            )))
         }
-        _ => Err(
-            ApiError::InvalidInput("desteklenen grant_type: password, refresh_token".into()).into(),
-        ),
+        Some("mfa") => {
+            let (token, code) = mfa::grant(&body)?;
+            Ok(Json(LoginResult::Session(
+                auth.mfa_verify(project, &token, &code).await?,
+            )))
+        }
+        _ => Err(ApiError::InvalidInput(
+            "desteklenen grant_type: password, refresh_token, mfa".into(),
+        )
+        .into()),
     }
 }
 
