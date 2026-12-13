@@ -16,6 +16,9 @@ pub enum DbError {
     /// Proje yok, siliniyor veya silinmiş.
     #[error("proje bulunamadı: {0}")]
     ProjectNotFound(ProjectId),
+    /// Proje geri dönüşüm kutusunda (`soft_deleted`).
+    #[error("proje silinmiş (geri alınabilir): {0}")]
+    ProjectGone(ProjectId),
     /// Proje henüz hazır değil (`provisioning`, `warming`).
     #[error("proje hazır değil: {project} ({status})")]
     ProjectNotReady {
@@ -48,6 +51,7 @@ impl From<DbError> for ApiError {
             // Ayrıntı yalnızca log'a: istemci hangi projeyle eşleştiğini öğrenmez.
             DbError::ProjectMismatch { .. } => ApiError::Unauthorized,
             DbError::ProjectNotFound(_) | DbError::TableNotFound => ApiError::NotFound,
+            DbError::ProjectGone(_) => ApiError::Gone,
             DbError::InvalidQuery(msg) => ApiError::InvalidInput(msg),
             DbError::Sqlx(sqlx::Error::PoolTimedOut) => ApiError::Unavailable {
                 retry_after_secs: 1,
@@ -82,6 +86,7 @@ mod tests {
         assert_eq!(ApiError::from(not_ready).retry_after_secs(), Some(1));
         let crypto = ApiError::from(DbError::Crypto(CryptoError::Open));
         assert_eq!(crypto.status(), 500);
+        assert_eq!(ApiError::from(DbError::ProjectGone(p)).status(), 410);
         assert!(!crypto.public_message().contains("çözülemedi"));
     }
 }

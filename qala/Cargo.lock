@@ -1158,6 +1158,7 @@ dependencies = [
  "clap",
  "qala-auth",
  "qala-db",
+ "qala-jobs",
  "qala-server",
  "qala-tenant",
  "qala-types",
@@ -1189,6 +1190,7 @@ dependencies = [
  "axum",
  "qala-auth",
  "qala-db",
+ "qala-jobs",
  "qala-server",
  "qala-tenant",
  "qala-types",
@@ -1197,6 +1199,17 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "qala-jobs"
+version = "0.0.0"
+dependencies = [
+ "qala-db",
+ "qala-tenant",
+ "qala-types",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

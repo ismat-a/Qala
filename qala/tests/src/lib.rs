@@ -8,6 +8,8 @@
 #[cfg(test)]
 mod auth;
 #[cfg(test)]
+mod jobs;
+#[cfg(test)]
 mod master_key;
 #[cfg(test)]
 mod pg_version;

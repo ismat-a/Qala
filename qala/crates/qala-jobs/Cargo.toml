@@ -1,0 +1,18 @@
+[package]
+name = "qala-jobs"
+description = "Outbox (pending_ops) işçisi ve uzlaştırıcı"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qala-types.workspace = true
+qala-db.workspace = true
+qala-tenant.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -20,10 +20,11 @@ todo = "warn"
 
 [workspace.dependencies]
 # iç crate'ler (bağımlılık yönü: types <- query <- db <- modüller <- server <- cli).
-# Yalnızca kodu olan crate'ler var; qala-query, -settings, -jobs, -doctor kodu yazılınca eklenir.
+# Yalnızca kodu olan crate'ler var; qala-query, -settings, -doctor kodu yazılınca eklenir.
 qala-types = { path = "crates/qala-types" }
 qala-db = { path = "crates/qala-db" }
 qala-tenant = { path = "crates/qala-tenant" }
+qala-jobs = { path = "crates/qala-jobs" }
 qala-auth = { path = "crates/qala-auth" }
 qala-server = { path = "crates/qala-server" }
 
