@@ -1,7 +1,9 @@
 //! Process metrics in the Prometheus text format at `GET /metrics`. Off unless `qala serve` gets
 //! `QALA_METRICS_TOKEN`; the scraper sends it as `Authorization: Bearer <token>`. Counters are
-//! per process: with several nodes, scrape each one.
+//! per process: with several nodes, scrape each one. Besides the HTTP counters, the binary can
+//! add gauges with [`add_gauge`] (tenant pools, free connection budget, job queue depth).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,6 +32,24 @@ static METRICS: Metrics = Metrics {
     buckets: [const { AtomicU64::new(0) }; BUCKETS.len() + 1],
     sum_micros: AtomicU64::new(0),
 };
+
+type ReadGauge = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// Extra gauges: name, help text and a cheap, non-blocking read.
+static GAUGES: Mutex<Vec<(&'static str, &'static str, ReadGauge)>> = Mutex::new(Vec::new());
+
+/// Adds a gauge to `/metrics`. `read` runs on every scrape, so it must be cheap and must not
+/// block (read an atomic or an in-memory length, not the database). A second gauge with the same
+/// name replaces the first.
+pub fn add_gauge(
+    name: &'static str,
+    help: &'static str,
+    read: impl Fn() -> i64 + Send + Sync + 'static,
+) {
+    let mut gauges = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+    gauges.retain(|(n, _, _)| *n != name);
+    gauges.push((name, help, Box::new(read)));
+}
 
 /// Marks a request as started; dropping the guard records nothing by itself.
 pub(crate) struct InFlight;
@@ -111,6 +131,14 @@ pub fn render() -> String {
          qala_http_request_duration_seconds_count {count}",
         load(&METRICS.sum_micros) as f64 / 1e6
     );
+    let gauges = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, help, read) in gauges.iter() {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}",
+            read()
+        );
+    }
     out
 }
 
@@ -164,6 +192,15 @@ mod tests {
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap();
         assert!(inf >= 2);
+    }
+
+    #[test]
+    fn added_gauges_show_up_and_replace_by_name() {
+        add_gauge("qala_test_gauge", "A test gauge.", || 7);
+        add_gauge("qala_test_gauge", "A test gauge.", || 9);
+        let text = render();
+        assert!(text.contains("# TYPE qala_test_gauge gauge\nqala_test_gauge 9"));
+        assert_eq!(text.matches("qala_test_gauge 7").count(), 0);
     }
 
     #[test]

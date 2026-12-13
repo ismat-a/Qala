@@ -229,6 +229,17 @@ impl MetaDb {
         Ok(dead)
     }
 
+    /// Job queue depth for metrics: (waiting or running, dead-letter).
+    pub async fn op_counts(&self) -> Result<(i64, i64), DbError> {
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE NOT dead), count(*) FILTER (WHERE dead)
+             FROM pending_ops",
+        )
+        .fetch_one(self.pool())
+        .await?;
+        Ok(counts)
+    }
+
     /// All jobs (dead-letter included), oldest first.
     pub async fn list_ops(&self) -> Result<Vec<OpInfo>, DbError> {
         let rows: Vec<OpRow> = sqlx::query_as(

@@ -27,7 +27,7 @@ Three design principles:
 2. **Part of the logic moves inside PostgreSQL.** The optional `qala` extension, written with pgrx, speeds up RLS helpers and makes the security audit callable from SQL.
 3. **Safe plugin system.** User hooks run as WebAssembly in a sandbox with memory and CPU limits.
 
-The cost: development is noticeably slower and compile times are long; reading and maintaining the code requires serious Rust learning (a few months for someone who knows Java).
+The cost: development is noticeably slower and compile times are long; reading and maintaining the code requires serious Rust learning (expect a few months for someone new to the language).
 
 ## v2: Changes after review
 
