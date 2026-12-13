@@ -770,6 +770,58 @@ async fn doctor() -> anyhow::Result<()> {
 // (qala-settings).
 /// Connections all projects can use at once (assuming PG `max_connections` is 100).
 const BUDGET: usize = 40;
+
+/// Gauges for `/metrics` beyond the HTTP counters. The job queue is counted every 15 s by a
+/// background task, so a scrape never touches the database.
+fn add_runtime_gauges(meta: &MetaDb, registry: &Arc<PoolRegistry>, budget: &Budget) {
+    use qala_server::metrics::add_gauge;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let pools = registry.clone();
+    add_gauge(
+        "qala_tenant_pools",
+        "Project pools open on this node.",
+        move || i64::try_from(pools.len()).unwrap_or(i64::MAX),
+    );
+    let free = budget.clone();
+    add_gauge(
+        "qala_db_budget_available",
+        "Free permits in the global connection budget.",
+        move || i64::try_from(free.available()).unwrap_or(i64::MAX),
+    );
+    add_gauge(
+        "qala_db_budget_total",
+        "Size of the global connection budget.",
+        || i64::try_from(BUDGET).unwrap_or(i64::MAX),
+    );
+    let waiting = Arc::new(AtomicI64::new(0));
+    let dead = Arc::new(AtomicI64::new(0));
+    let (w, d) = (waiting.clone(), dead.clone());
+    add_gauge(
+        "qala_jobs_pending",
+        "Jobs waiting or running (counted every 15 s).",
+        move || w.load(Ordering::Relaxed),
+    );
+    add_gauge(
+        "qala_jobs_dead",
+        "Jobs in the dead-letter queue (counted every 15 s).",
+        move || d.load(Ordering::Relaxed),
+    );
+    let meta = meta.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            match meta.op_counts().await {
+                Ok((w, d)) => {
+                    waiting.store(w, Ordering::Relaxed);
+                    dead.store(d, Ordering::Relaxed);
+                }
+                Err(e) => tracing::debug!(error = %e, "could not count jobs for metrics"),
+            }
+        }
+    });
+}
 const CONNECTIONS_PER_POOL: u32 = 5;
 /// Batch write interval for API key `last_used_at`.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
@@ -1177,10 +1229,11 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     // shortcut: only host / port / sslmode carry over; TLS settings such as sslrootcert do not
     // reach the project pools; derive them from the meta options for setups that need
     // verify-full with a custom CA.
+    let budget = Budget::new(BUDGET);
     let registry = Arc::new(PoolRegistry::new(
         meta.clone(),
         master.clone(),
-        Budget::new(BUDGET),
+        budget.clone(),
         RegistryConfig {
             host: meta_opts.get_host().to_owned(),
             port: meta_opts.get_port(),
@@ -1290,6 +1343,8 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         });
     }
 
+    // Kept for the /metrics gauges; the cleanup task below takes the originals.
+    let (gauge_meta, gauge_registry) = (meta.clone(), registry.clone());
     // Idle pools are closed; otherwise new projects would wait once the ceiling is reached.
     // Expired refresh tokens are also deleted (including those of users who never come back).
     tokio::spawn(async move {
@@ -1351,6 +1406,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     match std::env::var("QALA_METRICS_TOKEN") {
         Ok(token) if token.len() >= 16 => {
             tracing::info!("GET /metrics enabled");
+            add_runtime_gauges(&gauge_meta, &gauge_registry, &budget);
             router = qala_server::metrics::with_metrics(router, token);
         }
         Ok(_) => bail!("QALA_METRICS_TOKEN must be at least 16 characters"),

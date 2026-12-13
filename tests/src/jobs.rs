@@ -136,6 +136,7 @@ async fn failing_op_backs_off_dead_letters_and_retries() {
     assert!(ops[0].dead);
     assert_eq!(ops[0].attempts, 2);
     assert!(ops[0].last_error.as_deref().unwrap().contains("warming"));
+    assert_eq!(meta.db.op_counts().await.unwrap(), (0, 1));
     exec(&meta, "UPDATE pending_ops SET run_after = now()").await;
     assert!(worker.run_one(Some(id)).await.unwrap().is_none());
 
@@ -209,6 +210,7 @@ async fn create_and_delete_write_their_ops_atomically() {
     let id = meta.db.create_project("outbox-app").await.unwrap();
     let ops = meta.db.list_ops().await.unwrap();
     assert_eq!(ops.len(), 1);
+    assert_eq!(meta.db.op_counts().await.unwrap(), (1, 0));
     assert_eq!((ops[0].kind, ops[0].project), (OpKind::Provision, id));
     // the reconciler adds no op to a project that already has one
     assert_eq!(

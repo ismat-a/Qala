@@ -48,7 +48,7 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_CLAMAV` | `host:port`: uploads are scanned with ClamAV (`clamd`); malicious `422`, scanner unreachable `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` defaults to 30 |
 | `QALA_SCAN` | `eicar`: a local scanner that recognizes only the test string (development); rejected in production |
 | `QALA_TRUSTED_PROXIES` | Reverse proxies allowed to set `X-Forwarded-For`, besides loopback: comma-separated addresses or CIDR ranges (`172.16.0.0/12`). Needed when the proxy runs on another host or in another container; otherwise every client counts as the proxy's address for the IP and sign-in limits |
-| `QALA_METRICS_TOKEN` | Turns on `GET /metrics` (Prometheus text format: requests by status class, duration histogram, in-flight requests). The scraper sends `Authorization: Bearer <token>`; at least 16 characters. Counters are per process |
+| `QALA_METRICS_TOKEN` | Turns on `GET /metrics` (Prometheus text format: requests by status class, duration histogram, in-flight requests, open project pools `qala_tenant_pools`, free and total connection budget `qala_db_budget_available` / `qala_db_budget_total`, job queue depth `qala_jobs_pending` / `qala_jobs_dead` counted every 15 s). The scraper sends `Authorization: Bearer <token>`; at least 16 characters. Counters are per process |
 
 ```powershell
 qala doctor                        # checks environment, connections and role privileges; says what to fix
