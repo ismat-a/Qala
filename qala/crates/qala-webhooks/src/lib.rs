@@ -19,6 +19,7 @@ pub use secret::{InvalidSecret, WebhookSecret, sign};
 /// Desteklenen olay türleri (`*`: hepsi).
 pub const EVENTS: &[&str] = &[
     "user.created",
+    "user.deleted",
     "storage.object.created",
     "storage.object.deleted",
     "webhook.test",
@@ -43,12 +44,18 @@ mod tests {
 
     #[test]
     fn event_names() {
-        for ok in ["*", "user.created", "app.order.paid", "app.x_1"] {
+        for ok in [
+            "*",
+            "user.created",
+            "user.deleted",
+            "app.order.paid",
+            "app.x_1",
+        ] {
             assert!(known_event(ok), "{ok}");
         }
         for bad in [
             "",
-            "user.deleted",
+            "user.updated",
             "app.",
             "app.Order",
             "app.a-b",

@@ -32,6 +32,7 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
   ```
 
   Kurulum: `enrollTotp()` (QR için `uri`), `confirmTotp(kod)` (kurtarma kodlarını bir kez döner), `mfaStatus()`, `disableTotp(kod)`.
+- Kişisel veri: `exportMyData()` (günde bir kez), `deleteAccount(parola, kod?)` (hesabı ve bağlı satırları kalıcı siler).
 - Hatalar `QalaError` olarak gelir: `status`, `code`, `message`, `requestId`, `retryAfter`.
 - `delete()` filtresiz çalışmaz.
 - Gizli (`sk`) anahtar RLS'yi atlar: yalnızca sunucuda, ortam değişkeninden kullanın; kaynak koda yazmayın.

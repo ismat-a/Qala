@@ -169,6 +169,14 @@ qala/
   `auth/mfa/totp`, `auth/mfa/totp/confirm`, `token?grant_type=mfa`; SDK `signIn` → `isMfaChallenge` → `verifyMfa`.
   `qala auth mfa-reset`. Test: `tests/src/mfa.rs`. Kalan: access token'da `aal` / `amr` iddiası ve adım adım
   doğrulama (step-up), WebAuthn / passkey, faktör açılınca diğer oturumları kapatma seçeneği.
+- [x] Kişisel veri hakları (2026-12-13, Faz 7 / Y31'in silme ve dışa aktarma kısmı): tenant 0006 `qala.user_columns`
+  (`auth.users (id)`'ye yabancı anahtar ya da `qala:user` yorumlu uuid kolon), `qala.user_data`, `export_user`,
+  `forget_user`, `export_me`, `forget_me`, `user.deleted` olayı; meta 0013 `privacy_requests` (dışa aktarma günde bir,
+  unutma kaydı). Silme tek transaction (zincirleme tablolar birkaç turda; silinemeyen satır varsa hepsi geri alınır),
+  ardından oturumlar ve TOTP meta'dan, dosyalar diskten silinir. Uçlar `auth/user/export`, `auth/user/forget`
+  (parola + TOTP), `auth/admin/users/{id}[/export]` (sk). SDK `exportMyData`, `deleteAccount`. Test:
+  `tests/src/privacy.rs`. Kalan: kullanıcı kapsamlı şifreli kolon ile kripto-imha (yedeklerdeki kopyalar için),
+  büyük veride asenkron dışa aktarma + imzalı URL, kolon bazlı anonimleştirme politikası
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

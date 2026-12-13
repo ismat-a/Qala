@@ -68,6 +68,16 @@ pub fn router_with(
         .route("/p/{project}/v1/auth/logout", post(logout))
         .route("/p/{project}/v1/auth/user", get(user).put(change_password))
         .route("/p/{project}/v1/auth/sessions", get(sessions))
+        .route("/p/{project}/v1/auth/user/export", post(privacy::export_me))
+        .route("/p/{project}/v1/auth/user/forget", post(privacy::forget_me))
+        .route(
+            "/p/{project}/v1/auth/admin/users/{user}/export",
+            get(privacy::export_user),
+        )
+        .route(
+            "/p/{project}/v1/auth/admin/users/{user}",
+            axum::routing::delete(privacy::forget_user),
+        )
         .route("/p/{project}/v1/auth/mfa", get(mfa::status))
         .route(
             "/p/{project}/v1/auth/mfa/totp",
@@ -331,6 +341,7 @@ macro_rules! with_caller {
 
 mod mcp;
 mod mfa;
+mod privacy;
 mod realtime;
 mod storage;
 pub use storage::{DEFAULT_MAX_BYTES as DEFAULT_STORAGE_MAX_BYTES, Storage};

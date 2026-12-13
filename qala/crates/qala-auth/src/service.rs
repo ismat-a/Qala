@@ -27,11 +27,13 @@ use crate::refresh::{self, REFRESH_TTL_SECS};
 use crate::usage::{Metric, Usage};
 
 mod mfa;
+mod privacy;
 
 pub use mfa::{
     LoginResult, MFA_CHALLENGE_ATTEMPTS, MFA_CHALLENGE_TTL_SECS, MfaRequired, MfaStatus,
     TotpEnrollment,
 };
+pub use privacy::Forgotten;
 
 const UNIQUE_VIOLATION: &str = "23505";
 const UNDEFINED_FUNCTION: &str = "42883";
@@ -751,8 +753,8 @@ impl Auth {
     fn remember_token_version(&self, project: ProjectId, user: Uuid, tv: u32) -> u32 {
         // Sürüm yalnızca artar: çıkıştan önce başlamış bir okuma eski değeri geri yazamaz. Önbellek
         // dolunca temizlenmez (temizlik bu korumayı siler); yeni kullanıcılar her seferinde DB'den okunur.
-        // shortcut: kayıtlar hiç çıkmaz (silinen projeler dahil, en çok TV_CACHE_CAP); kullanıcı
-        // silme gelince o kaydı da sil.
+        // shortcut: kayıtlar hiç çıkmaz (silinen projeler dahil, en çok TV_CACHE_CAP); silinen
+        // kullanıcının kaydı silmede çıkarılır.
         let key = (project, user);
         if self.token_versions.len() >= TV_CACHE_CAP && !self.token_versions.contains_key(&key) {
             return tv;

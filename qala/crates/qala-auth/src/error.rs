@@ -30,6 +30,8 @@ pub enum AuthError {
     MfaNotPending,
     #[error("TOTP açık değil")]
     MfaNotEnabled,
+    #[error("kullanıcı yok")]
+    UserNotFound,
     /// Argon2 kuyruğu dolu.
     #[error("parola işleyicisi meşgul")]
     Busy,
@@ -61,6 +63,7 @@ impl From<AuthError> for ApiError {
                 ApiError::Unprocessable("onay bekleyen TOTP kaydı yok".into())
             }
             AuthError::MfaNotEnabled => ApiError::Unprocessable("TOTP açık değil".into()),
+            AuthError::UserNotFound => ApiError::NotFound,
             AuthError::TooManyAttempts { retry_after_secs } => {
                 ApiError::RateLimited { retry_after_secs }
             }
