@@ -306,6 +306,17 @@ enum ProjectCommand {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Passkey girişini ayarlar: RP kimliği (alan adı) ve izinli origin'ler. `--off` kapatır.
+    /// Örnek: `qala project passkeys 3 --rp-id example.com --origin https://app.example.com`
+    Passkeys {
+        id: i64,
+        #[arg(long, required_unless_present = "off")]
+        rp_id: Option<String>,
+        #[arg(long = "origin", required_unless_present = "off")]
+        origins: Vec<String>,
+        #[arg(long, conflicts_with_all = ["rp_id", "origins"])]
+        off: bool,
+    },
 }
 
 #[tokio::main]
@@ -1298,6 +1309,31 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
                 "proje {id}: MCP yazma araçları {}",
                 if on { "açık" } else { "kapalı" }
             );
+            return Ok(());
+        }
+        ProjectCommand::Passkeys {
+            id,
+            rp_id,
+            origins,
+            off,
+        } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let cfg = match (off, rp_id) {
+                (false, Some(rp)) => {
+                    let rp = qala_webauthn::RelyingParty::new(&rp, &rp, origins)
+                        .map_err(|e| anyhow::anyhow!("geçersiz ayar: {e}"))?;
+                    Some((rp.id, rp.origins))
+                }
+                _ => None,
+            };
+            let set = cfg.as_ref().map(|(r, o)| (r.as_str(), o.as_slice()));
+            if !meta.set_project_webauthn(id, set).await? {
+                bail!("proje {id} yok");
+            }
+            match cfg {
+                Some((rp, o)) => println!("proje {id}: passkey açık (rp {rp}, {})", o.join(", ")),
+                None => println!("proje {id}: passkey kapalı"),
+            }
             return Ok(());
         }
         ProjectCommand::Upgrade { id } => {

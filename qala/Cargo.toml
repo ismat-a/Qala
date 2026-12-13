@@ -29,6 +29,7 @@ qala-auth = { path = "crates/qala-auth" }
 qala-server = { path = "crates/qala-server" }
 qala-webhooks = { path = "crates/qala-webhooks" }
 qala-forms = { path = "crates/qala-forms" }
+qala-webauthn = { path = "crates/qala-webauthn" }
 
 # çalışma zamanı ve HTTP (axum 0.8 serisi; tower-http eklenince 0.6 serisi, 0.7 değil)
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "fs", "io-util"] }
