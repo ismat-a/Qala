@@ -10,6 +10,7 @@ Durum: ilk kullanılabilir dilim.
 - **API anahtarları:** `pk` (yayımlanabilir, istemcide durur; `anon` / `user` rolü) ve `sk` (gizli, yalnızca sunucuda; `service` rolü, RLS'yi atlar). Biçim `qala_<pk|sk>_v1_<proje>_<rastgele>_<crc32>`: sızıntı tarayıcıları tanır, bozuk anahtar veritabanına gitmeden reddedilir. İsteğe bağlı süre sonu, örtüşmeli rotasyon, `last_used_at` (birkaç saniyede bir toplu yazılır), `qala secrets scan` (CI'da da çalışır).
 - **Yazmalarda tekrar güvenliği:** `POST` / `PATCH` / `DELETE` isteğine `Idempotency-Key` başlığı verilirse aynı istek 24 saat içinde bir kez işlenir; tekrarı önceki yanıtı `Idempotent-Replay: true` ile döner, aynı anahtarla farklı istek `422`, ilki sürerken `409`. Hata yanıtları saklanmaz.
 - **Kullanım ve hız sınırı:** proje başına günlük sayaçlar (`qala usage <id>`), Data API'de proje başına saniyede istek sınırı (`QALA_PROJECT_RPS`, varsayılan 200; aşan `429` + `Retry-After`).
+- **MCP sunucusu:** `POST /p/{id}/mcp` (durumsuz Streamable HTTP; 2026-07-28, 2025-11-25, 2025-06-18). AI ajanları `list_tables` ve `select_rows` araçlarıyla, `qala://schema/<tablo>` kaynaklarıyla projeyi okur; yetki Data API ile aynı (anahtar + isteğe bağlı Bearer, RLS). Yazma araçları henüz yok.
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 
@@ -48,6 +49,7 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
 | `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`; Bearer varsa `user` rolü, yoksa `sk` anahtarı `service` (RLS atlanır), `pk` anahtarı `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
 | `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır. İsteğe bağlı `Idempotency-Key` |
+| `POST /p/{id}/mcp` | `apikey`, Bearer isteğe bağlı; JSON-RPC 2.0 (MCP). Tarayıcıdan (`Origin`) gelen istek `403` |
 
 API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
 
