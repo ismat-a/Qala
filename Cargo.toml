@@ -32,6 +32,7 @@ qala-server = { path = "crates/qala-server" }
 qala-webhooks = { path = "crates/qala-webhooks" }
 qala-forms = { path = "crates/qala-forms" }
 qala-storage = { path = "crates/qala-storage" }
+qala-archive = { path = "crates/qala-archive" }
 qala-webauthn = { path = "crates/qala-webauthn" }
 qala-plugins = { path = "crates/qala-plugins" }
 qala-oauth = { path = "crates/qala-oauth" }

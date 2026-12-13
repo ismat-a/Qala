@@ -173,6 +173,13 @@ qala/
   table's comment contains `qala:aggregates`. Response keys are bound as one text-array parameter, never SQL text.
   Also in MCP `select_rows`. Test: `tests/src/select.rs`. Remaining: filters and ordering inside an embedding,
   `HAVING`, embedding in write responses
+- [x] Backup archives (2026-12-13): new crate `qala-archive` (tar + gzip with a pure Rust deflate, and the age v1
+  format with X25519 recipients on ring + `x25519-dalek`: bech32 keys, HKDF, header HMAC, 64 KiB ChaCha20-Poly1305
+  STREAM chunks; checked against the `age` tool in CI both ways). `Provisioner::backup_archive` packs a backup into
+  `backups/<project>/<time>-<id>.tar.gz.age` in a target (`QALA_BACKUP_DIR` or `QALA_BACKUP_S3_*`, through `Blobs`),
+  `archive::prune` keeps the newest N, `archive::fetch` downloads and unpacks one. CLI `qala backup keygen | run
+  [--all] [--every 6h] [--keep N] | list`, and `restore` takes a directory, an archive file or a target key.
+  Unencrypted archives only with `--unencrypted`. Tests: `qala-archive` unit tests, `tests/src/backup.rs`
 - [x] Webhooks, first slice (2026-12-13, Phase 6 / Y29): meta 0011 `webhooks` (secret envelope encrypted, covered by
   master key rotation) and the `webhook_deliveries` queue (`SKIP LOCKED` + lease, 8 attempts with 5 s → 3 h backoff, a
   circuit breaker after 20 consecutive failures, replay with the same id, kept for 14 days). `qala-webhooks`: Standard
@@ -279,8 +286,8 @@ qala/
   the schema history is replayed, data loads in one transaction, row counts + digests + table / column / file names are
   verified, counters advanced. CLI `qala backup create|restore|drill` (the drill measures RTO and deletes the temporary
   project). Test: `tests/src/backup.rs`. Deviation from the design: a native logical backup instead of `pg_dump` (the
-  PG 16 client cannot dump PG 19). Remaining: encryption (age), compression, an S3 target, a scheduler and retention
-  policy (systemd / cron for now), incremental backups and PITR (cluster level), automatic quarterly drills
+  PG 16 client cannot dump PG 19). Encryption, compression, a target, a scheduler and retention came later (see
+  the backup archives entry). Remaining: incremental backups and PITR (cluster level), automatic quarterly drills
 - [~] User migrations: `qala db push` exists; remaining: versioned files, a linter, a reconciler that shuts down the migrator after a crash
 - [x] qala-server: `ApiError` responses, CORS (`Idempotency-Key` allowed; `x-request-id`, `Idempotent-Replay`, `Retry-After` exposed), a `RequestId` layer, a 30 s request timeout
 - [~] Known gap: unknown project ids are not cached; a key with a broken format / CRC no longer reaches the database, but a well-formed fake key still costs one meta query

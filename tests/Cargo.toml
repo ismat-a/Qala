@@ -15,6 +15,7 @@ qala-types.workspace = true
 qala-db = { workspace = true, features = ["test-probe"] }
 qala-tenant.workspace = true
 qala-storage.workspace = true
+qala-archive.workspace = true
 qala-jobs.workspace = true
 qala-auth.workspace = true
 qala-server.workspace = true

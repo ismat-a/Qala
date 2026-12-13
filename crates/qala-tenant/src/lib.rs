@@ -1,6 +1,7 @@
 //! Project lifecycle: role and database provisioning and deletion.
 //! Next up (docs/roadmap.md): user migrations (versioned files, linter).
 
+pub mod archive;
 pub mod backup;
 pub mod branch;
 pub mod error;

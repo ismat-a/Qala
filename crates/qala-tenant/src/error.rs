@@ -28,4 +28,6 @@ pub enum TenantError {
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
     Storage(#[from] qala_storage::Error),
+    #[error(transparent)]
+    Archive(#[from] qala_archive::Error),
 }

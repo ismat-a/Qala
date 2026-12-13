@@ -304,10 +304,52 @@ enum BackupCommand {
     /// Loads a backup into a new project. Keys, signing keys and webhooks are set up again in
     /// the new project; old sessions are invalid.
     Restore {
-        dir: PathBuf,
+        /// A backup directory, an archive file, or an archive key in the backup target
+        /// (`backups/<id>/...`, see `qala backup list`).
+        source: String,
         /// Slug of the new project.
         #[arg(long = "as-project")]
         as_project: String,
+        /// age identity file for an encrypted archive (default `QALA_BACKUP_IDENTITY_FILE`).
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    /// Writes a new age identity (secret key) to a file and prints its recipient (public key).
+    /// Set the recipient as `QALA_BACKUP_RECIPIENTS` on the server that takes backups; keep the
+    /// identity elsewhere, it is needed only to restore.
+    Keygen {
+        /// Identity file to create (mode 0600; an existing file is not overwritten).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Takes archived backups into the backup target (`QALA_BACKUP_DIR` or
+    /// `QALA_BACKUP_S3_*`): compressed, encrypted to `QALA_BACKUP_RECIPIENTS`, then keeps the
+    /// newest `--keep` archives per project. With `--every` it keeps running as a scheduler.
+    Run {
+        /// Project ids (or `--all` for every active project).
+        ids: Vec<i64>,
+        #[arg(long)]
+        all: bool,
+        /// Archives to keep per project.
+        #[arg(long, default_value_t = 7)]
+        keep: usize,
+        /// Repeat at this interval (`30m`, `6h`, `1d`); without it, one round.
+        #[arg(long)]
+        every: Option<String>,
+        /// Also writes table digests (slow on large tables).
+        #[arg(long)]
+        verify: bool,
+        /// age recipients (`age1…`), in addition to `QALA_BACKUP_RECIPIENTS`.
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+        /// Stores archives without encryption (only compressed).
+        #[arg(long)]
+        unencrypted: bool,
+    },
+    /// Archives in the backup target, oldest first.
+    List {
+        /// Only this project.
+        id: Option<i64>,
     },
     /// Restore drill: takes a verified backup, loads it into a temporary project, compares the
     /// table digests, reports timings and deletes the temporary project.
@@ -1102,33 +1144,57 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
 /// Where Storage files are kept: `QALA_STORAGE_DIR` (local disk, single node) or an
 /// S3-compatible bucket (`QALA_S3_*`, any number of nodes). Neither: `None`.
 fn blobs_config() -> anyhow::Result<Option<qala_storage::Blobs>> {
+    blobs_from_env(
+        "QALA_STORAGE_DIR",
+        "QALA_S3_",
+        "QALA_STORAGE_TMP",
+        "qala-storage",
+    )
+}
+
+/// Backup target: `QALA_BACKUP_DIR` or `QALA_BACKUP_S3_*` (same keys as Storage's `QALA_S3_*`).
+fn backup_target() -> anyhow::Result<qala_storage::Blobs> {
+    blobs_from_env("QALA_BACKUP_DIR", "QALA_BACKUP_S3_", "QALA_BACKUP_TMP", "qala-backup")?
+        .context("set QALA_BACKUP_DIR or QALA_BACKUP_S3_ENDPOINT (+ BUCKET, ACCESS_KEY_ID, SECRET_ACCESS_KEY) for archives")
+}
+
+/// A disk directory (`dir_var`) or an S3 bucket (`{s3}ENDPOINT`, `{s3}BUCKET`...).
+fn blobs_from_env(
+    dir_var: &str,
+    s3: &str,
+    tmp_var: &str,
+    tmp_name: &str,
+) -> anyhow::Result<Option<qala_storage::Blobs>> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let dir = env("QALA_STORAGE_DIR");
-    let Some(endpoint) = env("QALA_S3_ENDPOINT") else {
+    let dir = env(dir_var);
+    let endpoint_var = format!("{s3}ENDPOINT");
+    let Some(endpoint) = env(&endpoint_var) else {
         return Ok(dir.map(|d| qala_storage::Blobs::Disk(d.into())));
     };
     if dir.is_some() {
-        bail!("QALA_STORAGE_DIR and QALA_S3_ENDPOINT cannot both be set; pick one");
+        bail!("{dir_var} and {endpoint_var} cannot both be set; pick one");
     }
-    let need = |k: &str| env(k).with_context(|| format!("{k} must be set with QALA_S3_ENDPOINT"));
-    let path_style = match env("QALA_S3_PATH_STYLE").as_deref() {
+    let need = |k: &str| {
+        let k = format!("{s3}{k}");
+        env(&k).with_context(|| format!("{k} must be set with {endpoint_var}"))
+    };
+    let path_style = match env(&format!("{s3}PATH_STYLE")).as_deref() {
         None | Some("true" | "1") => true,
         Some("false" | "0") => false,
-        Some(_) => bail!("QALA_S3_PATH_STYLE must be true or false"),
+        Some(_) => bail!("{s3}PATH_STYLE must be true or false"),
     };
     let cfg = qala_storage::S3Config {
         endpoint,
-        region: env("QALA_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
-        bucket: need("QALA_S3_BUCKET")?,
-        prefix: env("QALA_S3_PREFIX").unwrap_or_default(),
+        region: env(&format!("{s3}REGION")).unwrap_or_else(|| "us-east-1".into()),
+        bucket: need("BUCKET")?,
+        prefix: env(&format!("{s3}PREFIX")).unwrap_or_default(),
         credentials: qala_storage::Credentials {
-            access_key_id: need("QALA_S3_ACCESS_KEY_ID")?,
-            secret_access_key: need("QALA_S3_SECRET_ACCESS_KEY")?,
+            access_key_id: need("ACCESS_KEY_ID")?,
+            secret_access_key: need("SECRET_ACCESS_KEY")?,
         },
         path_style,
     };
-    let spool = env("QALA_STORAGE_TMP")
-        .map_or_else(|| std::env::temp_dir().join("qala-storage"), PathBuf::from);
+    let spool = env(tmp_var).map_or_else(|| std::env::temp_dir().join(tmp_name), PathBuf::from);
     Ok(Some(
         qala_storage::Blobs::s3(cfg, spool).context("invalid S3 settings")?,
     ))
@@ -1735,7 +1801,40 @@ fn print_tables(m: &qala_tenant::backup::Manifest) {
     }
 }
 
+/// `qala backup keygen`: needs no database.
+fn backup_keygen(out: &std::path::Path) -> anyhow::Result<()> {
+    let id = qala_archive::Identity::generate();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts
+        .open(out)
+        .with_context(|| format!("could not create {}", out.display()))?;
+    std::io::Write::write_all(
+        &mut f,
+        format!(
+            "# qala backup identity; restores archives made for this public key\n\
+                 # public key: {}\n{}\n",
+            id.recipient(),
+            *id.secret()
+        )
+        .as_bytes(),
+    )?;
+    println!("{}", id.recipient());
+    eprintln!(
+        "identity written to {}; set QALA_BACKUP_RECIPIENTS={} where backups run and \
+             keep the identity file somewhere else",
+        out.display(),
+        id.recipient()
+    );
+    Ok(())
+}
+
 async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
+    if let BackupCommand::Keygen { out } = &cmd {
+        return backup_keygen(out);
+    }
     let meta = meta()?;
     let prov = provisioner(&meta)?;
     let storage = blobs_config()?;
@@ -1759,27 +1858,97 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
                 r.manifest.snapshot_at
             );
         }
-        BackupCommand::Restore { dir, as_project } => {
-            qala_tenant::backup::read_manifest(&dir).await?;
-            let dst = new_project(&meta, &as_project).await?;
-            let r = prov
-                .restore(&dir, dst, storage.as_ref())
-                .await
-                .with_context(|| {
-                    format!(
-                        "restore stopped halfway; project {dst} is incomplete, delete it with \
-                         `qala project delete {dst} --now` and try again"
-                    )
-                })?;
-            print_tables(&r.manifest);
-            println!(
-                "{} → project {dst} ({as_project}): {} bytes, {} files, {:.1} s. New key: \
-                 `qala keys create {dst}`",
-                dir.display(),
-                r.bytes,
-                r.files,
-                r.elapsed.as_secs_f64()
-            );
+        BackupCommand::Restore {
+            source,
+            as_project,
+            identity,
+        } => {
+            let (dir, scratch) = backup_source(&source, identity).await?;
+            let res = restore_into(&meta, &prov, &dir, &as_project, storage.as_ref()).await;
+            if scratch {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            res?;
+        }
+        BackupCommand::Run {
+            ids,
+            all,
+            keep,
+            every,
+            verify,
+            recipients,
+            unencrypted,
+        } => {
+            let target = backup_target()?;
+            let mut list = std::env::var("QALA_BACKUP_RECIPIENTS").unwrap_or_default();
+            for r in recipients {
+                list.push(',');
+                list.push_str(&r);
+            }
+            let recipients =
+                qala_archive::age::parse_recipients(&list).context("invalid backup recipient")?;
+            if recipients.is_empty() && !unencrypted {
+                bail!(
+                    "no backup recipients: set QALA_BACKUP_RECIPIENTS (see `qala backup keygen`) \
+                     or pass --unencrypted"
+                );
+            }
+            if all == !ids.is_empty() {
+                bail!("give project ids or --all");
+            }
+            let round = Round {
+                meta: &meta,
+                prov: &prov,
+                storage: storage.as_ref(),
+                target: &target,
+                recipients: &recipients,
+                ids: &ids,
+                keep,
+                verify,
+            };
+            match every {
+                None => {
+                    let failed = round.run().await?;
+                    if failed > 0 {
+                        bail!("{failed} project backup(s) failed");
+                    }
+                }
+                Some(every) => {
+                    let every = parse_interval(&every)?;
+                    tracing::info!(every_secs = every.as_secs(), target = %target.describe(),
+                        "backup scheduler started");
+                    let mut tick = tokio::time::interval(every);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = tick.tick() => {}
+                            _ = tokio::signal::ctrl_c() => break,
+                        }
+                        match round.run().await {
+                            Ok(0) => {}
+                            Ok(n) => tracing::warn!(failed = n, "backup round had failures"),
+                            Err(e) => {
+                                tracing::error!(error = %format!("{e:#}"), "backup round failed")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        BackupCommand::Keygen { .. } => unreachable!("handled above"),
+        BackupCommand::List { id } => {
+            let target = backup_target()?;
+            let prefix = match id {
+                Some(id) => qala_tenant::archive::prefix(
+                    ProjectId::new(id).context("project id must be positive")?,
+                ),
+                None => "backups".to_owned(),
+            };
+            let mut all = target.list(&prefix).await?;
+            all.sort_by(|a, b| a.key.cmp(&b.key));
+            for l in all {
+                println!("{:>14}  {}", l.size, l.key);
+            }
         }
         BackupCommand::Drill { id, keep } => {
             let src = ProjectId::new(id).context("project id must be positive")?;
@@ -1795,6 +1964,164 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn restore_into(
+    meta: &MetaDb,
+    prov: &Provisioner,
+    dir: &std::path::Path,
+    as_project: &str,
+    storage: Option<&qala_storage::Blobs>,
+) -> anyhow::Result<()> {
+    qala_tenant::backup::read_manifest(dir).await?;
+    let dst = new_project(meta, as_project).await?;
+    let r = prov.restore(dir, dst, storage).await.with_context(|| {
+        format!(
+            "restore stopped halfway; project {dst} is incomplete, delete it with \
+             `qala project delete {dst} --now` and try again"
+        )
+    })?;
+    print_tables(&r.manifest);
+    println!(
+        "{} → project {dst} ({as_project}): {} bytes, {} files, {:.1} s. New key: \
+         `qala keys create {dst}`",
+        dir.display(),
+        r.bytes,
+        r.files,
+        r.elapsed.as_secs_f64()
+    );
+    Ok(())
+}
+
+/// A restore source as a directory: a backup directory is used as it is; an archive file or a
+/// key in the backup target is unpacked into a temporary directory (`true`: delete it after).
+async fn backup_source(source: &str, identity: Option<PathBuf>) -> anyhow::Result<(PathBuf, bool)> {
+    let path = PathBuf::from(source);
+    let meta = tokio::fs::metadata(&path).await.ok();
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return Ok((path, false));
+    }
+    let identities = match identity
+        .or_else(|| std::env::var_os("QALA_BACKUP_IDENTITY_FILE").map(PathBuf::from))
+    {
+        Some(f) => {
+            let text = tokio::fs::read_to_string(&f)
+                .await
+                .with_context(|| format!("could not read identity file {}", f.display()))?;
+            qala_archive::age::parse_identities(&text)?
+        }
+        None => Vec::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("qala-restore-{}", uuid::Uuid::now_v7().simple()));
+    let res = if meta.is_some() {
+        qala_tenant::archive::unpack_file(&path, &identities, &dir).await
+    } else if source.starts_with("backups/") {
+        qala_tenant::archive::fetch(&backup_target()?, source, &identities, &dir).await
+    } else {
+        bail!("{source}: no such directory, file or archive key (backups/<id>/...)");
+    };
+    match res {
+        Ok(_) => Ok((dir, true)),
+        Err(qala_tenant::TenantError::Archive(qala_archive::Error::NoIdentity))
+            if identities.is_empty() =>
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            bail!("the archive is encrypted: pass --identity or set QALA_BACKUP_IDENTITY_FILE")
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e.into())
+        }
+    }
+}
+
+/// `30s`, `15m`, `6h`, `1d` (at least one minute).
+fn parse_interval(s: &str) -> anyhow::Result<Duration> {
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: u64 = n
+        .parse()
+        .with_context(|| format!("invalid interval {s:?} (e.g. 6h)"))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86_400,
+        _ => bail!("invalid interval {s:?}: use s, m, h or d"),
+    };
+    if secs < 60 {
+        bail!("the backup interval must be at least one minute");
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// One backup round: each project is backed up, archived and pruned; a failure does not stop
+/// the others. Returns the number of failed projects.
+struct Round<'a> {
+    meta: &'a MetaDb,
+    prov: &'a Provisioner,
+    storage: Option<&'a qala_storage::Blobs>,
+    target: &'a qala_storage::Blobs,
+    recipients: &'a [qala_archive::Recipient],
+    ids: &'a [i64],
+    keep: usize,
+    verify: bool,
+}
+
+impl Round<'_> {
+    async fn run(&self) -> anyhow::Result<usize> {
+        let ids: Vec<ProjectId> = if self.ids.is_empty() {
+            self.meta
+                .list_projects()
+                .await?
+                .into_iter()
+                .filter(|p| p.status == qala_db::ProjectStatus::Active)
+                .map(|p| p.id)
+                .collect()
+        } else {
+            self.ids
+                .iter()
+                .map(|&i| ProjectId::new(i).context("project id must be positive"))
+                .collect::<anyhow::Result<_>>()?
+        };
+        let mut failed = 0;
+        for id in ids {
+            let res = async {
+                let a = self
+                    .prov
+                    .backup_archive(id, self.storage, self.target, self.recipients, self.verify)
+                    .await?;
+                let pruned = qala_tenant::archive::prune(self.target, id, self.keep).await?;
+                Ok::<_, qala_tenant::TenantError>((a, pruned))
+            }
+            .await;
+            match res {
+                Ok((a, pruned)) => {
+                    for m in &a.report.missing_files {
+                        eprintln!("warning: project {id}: object {m} has no file in storage");
+                    }
+                    println!(
+                        "project {id} → {} ({} bytes{}, {} files, {:.1} s; {} old archive(s) removed)",
+                        a.key,
+                        a.size,
+                        if a.encrypted {
+                            ", encrypted"
+                        } else {
+                            ", NOT encrypted"
+                        },
+                        a.report.manifest.files,
+                        a.report.elapsed.as_secs_f64(),
+                        pruned.len()
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("project {id}: backup failed: {e}");
+                    tracing::error!(project = %id, error = %e, "backup failed");
+                }
+            }
+        }
+        Ok(failed)
+    }
 }
 
 async fn drill(
@@ -2253,6 +2580,16 @@ fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_intervals() {
+        assert_eq!(parse_interval("6h").unwrap(), Duration::from_secs(6 * 3600));
+        assert_eq!(parse_interval("1d").unwrap(), Duration::from_secs(86_400));
+        assert_eq!(parse_interval("90s").unwrap(), Duration::from_secs(90));
+        for bad in ["", "h", "5", "30s", "1w", "-1h", "1.5h"] {
+            assert!(parse_interval(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn bucket_names_are_checked() {

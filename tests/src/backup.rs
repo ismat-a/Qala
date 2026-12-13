@@ -262,3 +262,87 @@ async fn tampered_backup_is_rejected_without_partial_data() {
     let _ = std::fs::remove_dir_all(&storage);
     st.cleanup().await;
 }
+
+#[tokio::test]
+async fn encrypted_archives_rotate_and_restore() {
+    let st = Stack::new(admin_or_skip!(), 2).await;
+    let (src, dst) = (st.projects[0], st.projects[1]);
+    let storage = tmp("archive-storage");
+    let target_dir = tmp("archive-target");
+    let blobs = qala_storage::Blobs::Disk(storage.clone());
+    let target = qala_storage::Blobs::Disk(target_dir.clone());
+    st.prov.run_user_sql(src, SCHEMA).await.unwrap();
+    seed(&mut st.db(src).await, &storage, src.get()).await;
+
+    let id = qala_archive::Identity::generate();
+    let recipients = [id.recipient()];
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        let a = st
+            .prov
+            .backup_archive(src, Some(&blobs), &target, &recipients, true)
+            .await
+            .unwrap();
+        assert!(a.encrypted && a.key.ends_with(".tar.gz.age"), "{}", a.key);
+        assert!(a.key.starts_with(&format!("backups/{src}/")));
+        keys.push(a.key);
+    }
+    // Encrypted at rest: no table data or file content in the clear.
+    let raw = std::fs::read(target_dir.join(&keys[2])).unwrap();
+    assert!(raw.starts_with(b"age-encryption.org/v1\n"));
+    assert!(!raw.windows(5).any(|w| w == b"hello"));
+    // The temporary backup directory and archive were cleaned up.
+    let spool: Vec<_> = std::fs::read_dir(target_dir.join(".tmp"))
+        .unwrap()
+        .collect();
+    assert!(spool.is_empty(), "{spool:?}");
+
+    // Retention keeps the newest.
+    let listed = qala_tenant::archive::list(&target, src).await.unwrap();
+    assert_eq!(listed.len(), 3);
+    let deleted = qala_tenant::archive::prune(&target, src, 2).await.unwrap();
+    assert_eq!(deleted, vec![listed[0].key.clone()]);
+    let left: Vec<String> = qala_tenant::archive::list(&target, src)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.key)
+        .collect();
+    assert_eq!(left, vec![listed[1].key.clone(), listed[2].key.clone()]);
+    // `keep 0` still keeps one.
+    assert_eq!(
+        qala_tenant::archive::prune(&target, src, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Without the identity the archive does not open; with it, it restores exactly.
+    let latest = &left[1];
+    let other = qala_archive::Identity::generate();
+    let dir = tmp("archive-unpacked");
+    assert!(
+        qala_tenant::archive::fetch(&target, latest, &[other], &dir)
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    qala_tenant::archive::fetch(&target, latest, &[id], &dir)
+        .await
+        .unwrap();
+    let r = st.prov.restore(&dir, dst, Some(&blobs)).await.unwrap();
+    assert_eq!(r.files, 1);
+    assert!(r.manifest.tables.iter().all(|t| t.md5.is_some()));
+    assert_eq!(
+        notes(&mut st.db(src).await).await,
+        notes(&mut st.db(dst).await).await
+    );
+    let file = storage.join(dst.get().to_string());
+    assert_eq!(std::fs::read_dir(file).unwrap().count(), 1);
+
+    for d in [&dir, &storage, &target_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    st.cleanup().await;
+}

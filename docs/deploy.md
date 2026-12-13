@@ -59,6 +59,10 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_S3_PREFIX` | Optional key prefix, so one bucket can hold several installations (`qala/` → `qala/<project>/<object id>`) |
 | `QALA_S3_PATH_STYLE` | `true` (default): `endpoint/bucket/key`, which compatible servers expect; `false`: `bucket.endpoint/key` (AWS virtual-hosted style) |
 | `QALA_STORAGE_TMP` | With S3: where uploads are staged before they are sent (size limit, hash, virus scan); default the system temporary directory. Needs room for the uploads in flight |
+| `QALA_BACKUP_RECIPIENTS` | `qala backup run`: age recipients (`age1…`, comma separated) the archives are encrypted to; create one with `qala backup keygen`. Only the public key belongs on the server |
+| `QALA_BACKUP_DIR` | `qala backup run`: directory for archives; or `QALA_BACKUP_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_REGION`, `_PREFIX`, `_PATH_STYLE` for a bucket (see [backup.md](backup.md)) |
+| `QALA_BACKUP_TMP` | Work space for a backup before it is packed and stored (needs room for one uncompressed backup) |
+| `QALA_BACKUP_IDENTITY_FILE` | `qala backup restore`: age identity file for encrypted archives (better passed with `--identity` on the machine that restores) |
 | `QALA_PUBLIC_URL` | The server's externally visible root (`https://api.example.com`, no path). The OAuth callback URL is built from it; if unset, the OAuth endpoints are off (`404`). Details: [oauth.md](oauth.md) |
 | `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhooks may also go to http and to local / private network addresses. **Development only**: in production (`QALA_ENV=production`) the server will not start. The webhook worker runs in every `qala serve` process; outbound https traffic must be allowed |
 | `QALA_STORAGE_MAX_BYTES` | Upper limit for a single file (default 50 MiB); if the bucket's `max_bytes` is smaller, that applies. The request timeout is 30 s, so large files may be cut off on slow connections |
@@ -173,7 +177,7 @@ qala master-key status                                 # "version 1: 0 secrets (
 - The IP limit (password / token endpoints, 30 per minute per project and IP) is in-process. The client IP is
   read from `X-Forwarded-For` only when the proxy is on the same machine (loopback) or listed in `QALA_TRUSTED_PROXIES`. Caddy adds it itself;
   nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, otherwise everyone counts as one IP.
-- Backups: `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same storage settings as the server (`QALA_STORAGE_DIR` or `QALA_S3_*`).
+- Backups: `qala backup run --all --every 6h` (encrypted archives with retention) or `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same storage settings as the server (`QALA_STORAGE_DIR` or `QALA_S3_*`).
 - Sign-out is announced to the other nodes over the cluster channel and takes effect at once; the 15 s refresh of the in-process `tv` cache is only a fallback for when that channel is down.
 - After installing a new binary, run `qala migrate` first (without the new meta columns, browser calls are rejected).
 - A new Qala version may add tenant objects (e.g. `auth.*` functions). After installing the new binary, run

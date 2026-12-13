@@ -60,36 +60,61 @@ be `data/NNNN.bin`; a hand-edited backup is rejected. Identity counters continue
 report: table and row counts, bytes, files, `backup_secs`, `restore_secs` (the data part of RTO). RPO is your
 backup interval. `--keep` leaves the temporary project in place for inspection.
 
-## Scheduling
+## Archives: encrypted, compressed, kept in a target
 
-Qala does not schedule backups itself. A systemd example:
+`qala backup run` takes the same backup, packs it into one file (tar + gzip), encrypts it with
+[age](https://age-encryption.org) and stores it in a backup target, then keeps only the newest archives:
 
-```ini
-# /etc/systemd/system/qala-backup@.service
-[Service]
-Type=oneshot
-EnvironmentFile=/etc/qala/env
-ExecStart=/bin/sh -c 'qala backup create %i --out /var/backups/qala/%i-$(date +%%F-%%H%%M) --verify'
+```sh
+# once, on a machine that is NOT the server: the identity (secret key) is needed only to restore
+qala backup keygen --out ~/qala-backup-identity.txt      # prints the recipient, age1...
 
-# /etc/systemd/system/qala-backup@.timer
-[Timer]
-OnCalendar=*-*-* 03:00
-Persistent=true
-[Install]
-WantedBy=timers.target
+# on the server (e.g. in /etc/qala/env)
+QALA_BACKUP_RECIPIENTS=age1...            # one or more, comma separated
+QALA_BACKUP_DIR=/var/backups/qala         # or QALA_BACKUP_S3_ENDPOINT, _BUCKET, _ACCESS_KEY_ID, ...
+
+qala backup run 42 --keep 14              # one project; --all for every active project
+qala backup run --all --every 6h --keep 28   # scheduler: runs until stopped
+qala backup list 42
+qala backup restore backups/42/20261213T030000Z-1a2b3c4d.tar.gz.age --as-project shop-restored \
+    --identity ~/qala-backup-identity.txt
 ```
 
-`systemctl enable --now qala-backup@42.timer`. To delete old backups:
-`find /var/backups/qala -maxdepth 1 -mtime +14 -exec rm -r {} +`. Run a drill once a month and keep the report.
+- **Target:** `QALA_BACKUP_DIR` (a directory) or an S3-compatible bucket with `QALA_BACKUP_S3_ENDPOINT`,
+  `QALA_BACKUP_S3_BUCKET`, `QALA_BACKUP_S3_ACCESS_KEY_ID`, `QALA_BACKUP_S3_SECRET_ACCESS_KEY` (and the optional
+  `_REGION`, `_PREFIX`, `_PATH_STYLE`, the same meaning as the Storage `QALA_S3_*` settings). Use a different
+  bucket (or at least different credentials) from Storage, so a leaked Storage key cannot delete backups; a bucket
+  with object versioning or object lock protects against deletion further. Archives are named
+  `backups/<project>/<UTC time>-<id>.tar.gz.age`. Work files go to `QALA_BACKUP_TMP` (default: the system
+  temporary directory) and are deleted afterwards; it needs room for one uncompressed backup.
+- **Encryption:** age X25519, the standard format: `age -d -i identity.txt FILE | tar xz` opens an archive without
+  Qala, and archives made with `age` are read back. The server only holds the public recipient, so a stolen
+  server cannot read old backups. Without recipients `run` refuses to start unless `--unencrypted` is given.
+- **Retention:** `--keep N` (default 7) keeps the newest N archives per project, at least one. Old archives are
+  deleted only after the new one is stored.
+- **Scheduler:** `--every 30m|6h|1d` runs a round immediately and then at that interval; a failing project is
+  logged and the others continue. Run exactly one scheduler. As a systemd service:
 
-The backup directory is not encrypted: keep it on an encrypted volume, or encrypt it before it leaves the
-machine (e.g. `tar c DIR | age -r <recipient> > backup.tar.age`). The master key file is not in this backup and
-must be backed up separately (see [deploy.md](deploy.md)).
+```ini
+# /etc/systemd/system/qala-backup.service
+[Service]
+EnvironmentFile=/etc/qala/env
+ExecStart=/usr/local/bin/qala backup run --all --every 6h --keep 28 --verify
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+```
+
+- **Restore source:** `qala backup restore` takes a backup directory, a local archive file, or an archive key in
+  the target. The identity comes from `--identity` or `QALA_BACKUP_IDENTITY_FILE`.
+
+The master key file is not in a backup and must be backed up separately (see [deploy.md](deploy.md)).
+Run a drill once a month and keep the report.
 
 ## Not yet available
 
-- Built-in encryption and compression, upload to a remote target such as S3
-- Scheduler and retention policy (use systemd / cron as above)
+- Retention by age or generations (daily / weekly / monthly); `--keep` counts archives only
+- Archive drills: `qala backup drill` uses a fresh backup, not a stored archive
 - Incremental backups and point-in-time recovery (PITR): these work at the cluster level
   (`pg_basebackup --incremental`, WAL archiving) and complement single-project backups rather than replace them
 - Projects set up before migration 0007 have no schema history; for these, record the schema once with
