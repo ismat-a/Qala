@@ -18,12 +18,12 @@ qala/
 ├── .gitignore  .gitattributes (eol=lf)  rustfmt.toml  README.md  LICENSE (Apache-2.0)
 ├── crates/
 │   ├── qala-types/         # dependencies: none
-│   ├── qala-query/         # → types          (+ fuzz/ directory, outside the workspace)
+│   ├── qala-query/         # → types          (pure parser; a fuzz/ directory is still to come)
 │   ├── qala-db/            # → types, query   (sqlx)
-│   ├── qala-settings/      # → types, db
+│   ├── qala-settings/      # no qala dependencies (pure, typed settings)
 │   ├── qala-tenant/        # → types, db
 │   ├── qala-jobs/          # → types, db
-│   ├── qala-doctor/        # → types, db
+│   ├── qala-doctor/        # → settings (sqlx for the role check)
 │   ├── qala-server/        # → all of the above (axum 0.8)
 │   └── qala-cli/           # → server (clap); binary name `qala`
 ├── migrations/meta/  migrations/tenant/
@@ -56,8 +56,8 @@ qala/
 - [x] `cargo test --workspace` passes with PG 19 (45 tests at last count)
 - [x] `qala serve` + `/health` and `/ready` → 200 (with curl inside the container)
 - [x] The test container is shut down (`docker compose down -v`); the cache volumes remain
-- [ ] GitHub Actions actually running (no remote repository)
-- [ ] A static musl release binary
+- [x] GitHub Actions actually running (2026-12-13: the `check`, `coverage`, `docker`, `musl` and `sdk-js` jobs run on every push and PR)
+- [x] A static musl release binary (2026-12-13: CI job `musl`, artifact `qala-x86_64-linux-musl` + SHA-256)
 
 ## Completed after the plan
 
@@ -267,4 +267,11 @@ qala/
 - [~] User migrations: `qala db push` exists; remaining: versioned files, a linter, a reconciler that shuts down the migrator after a crash
 - [x] qala-server: `ApiError` responses, CORS (`Idempotency-Key` allowed; `x-request-id`, `Idempotent-Replay`, `Retry-After` exposed), a `RequestId` layer, a 30 s request timeout
 - [~] Known gap: unknown project ids are not cached; a key with a broken format / CRC no longer reaches the database, but a well-formed fake key still costs one meta query
-- [ ] New crates (`qala-query`, `qala-settings`, `qala-doctor` …) are added together with their first code (`qala-jobs` has been added)
+- [x] New crates with their first code (2026-12-13; `qala-jobs` came earlier):
+  - `qala-query`: the Data API query string parser (`Select`, `Filter`, `Op`) moved out of `qala-db`; pure, no `sqlx`.
+    Remaining: `select=` / embedding, aggregates, fuzz targets.
+  - `qala-settings`: typed settings with defaults and bounds; `QALA_DB_BUDGET` and `QALA_POOL_CONNECTIONS` replace the
+    fixed budget and pool size. Remaining: per-project settings with a versioned store, JSON Schema.
+  - `qala-doctor`: admin role privileges, server version, TLS on network connections and the settings check, used by
+    `qala doctor` and the production start checks. Remaining: cluster health, meta ↔ `pg_database` ↔ blob reconciliation.
+  - Other crates in the design (`qala-egress`, `qala-policy` …) are still added only together with their code.

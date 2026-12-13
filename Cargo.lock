@@ -1527,10 +1527,12 @@ dependencies = [
  "clap",
  "qala-auth",
  "qala-db",
+ "qala-doctor",
  "qala-jobs",
  "qala-oauth",
  "qala-plugins",
  "qala-server",
+ "qala-settings",
  "qala-tenant",
  "qala-types",
  "qala-webauthn",
@@ -1548,6 +1550,7 @@ name = "qala-db"
 version = "0.0.0"
 dependencies = [
  "dashmap",
+ "qala-query",
  "qala-types",
  "ring",
  "serde_json",
@@ -1556,6 +1559,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "qala-doctor"
+version = "0.0.0"
+dependencies = [
+ "qala-settings",
+ "sqlx",
 ]
 
 [[package]]
@@ -1636,6 +1647,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qala-query"
+version = "0.0.0"
+dependencies = [
+ "qala-types",
+ "thiserror",
+]
+
+[[package]]
 name = "qala-server"
 version = "0.0.0"
 dependencies = [
@@ -1659,6 +1678,13 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "qala-settings"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

@@ -30,6 +30,14 @@ Do not expose the PostgreSQL port to the internet; it should be reachable only f
 cargo build --release --locked -p qala-cli     # target/release/qala(.exe)
 ```
 
+A static Linux build (one file, no glibc needed on the server) comes from the musl target. CI builds it on every
+push and keeps it as the `qala-x86_64-linux-musl` artifact, with a SHA-256 file next to it:
+
+```sh
+rustup target add x86_64-unknown-linux-musl     # plus the musl-tools package (musl-gcc)
+cargo build --release --locked --target x86_64-unknown-linux-musl -p qala-cli
+```
+
 Environment variables (if kept in a file, only the service account should be able to read it):
 
 | Variable | Meaning |
@@ -40,6 +48,8 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_MASTER_KEY` | A single key instead of a file: base64 of 32 bytes (`openssl rand -base64 32`); its version is `QALA_MASTER_KEY_ID` (default 1). Cannot be combined with `QALA_MASTER_KEY_FILE` |
 | `QALA_ENV` | `production`: the server will not start if `QALA_CORS_ORIGINS` is missing, or if a networked `QALA_META_URL` / `QALA_ADMIN_URL` is not `sslmode=verify-full` (loopback and Unix sockets are exempt) |
 | `QALA_CORS_ORIGINS` | `https://myapp.com,https://www.myapp.com` (comma separated; no path, `*` or trailing `/`) |
+| `QALA_DB_BUDGET` | Connections all projects may use at once (default 40, 2 to 10000). Leave room in PostgreSQL's `max_connections` for the meta pool, LISTEN and admin sessions. A value out of range stops the server instead of being clamped |
+| `QALA_POOL_CONNECTIONS` | Connections one project pool may open (default 5, 1 to 100, not more than `QALA_DB_BUDGET`). Open pools are capped at budget ÷ this |
 | `QALA_PROJECT_RPS` | Data API requests per second per project, per process (default 200, burst allowance twice that; `0`: no limit). Requests over the limit get `429` + `Retry-After` |
 | `QALA_STORAGE_DIR` | Directory for Storage files (`<dir>/<project>/<object id>`). If unset, the Storage endpoints are off (`404`). Meant for a single node: multiple replicas must see the same directory (shared disk). Back it up together with the database |
 | `QALA_PUBLIC_URL` | The server's externally visible root (`https://api.example.com`, no path). The OAuth callback URL is built from it; if unset, the OAuth endpoints are off (`404`). Details: [oauth.md](oauth.md) |

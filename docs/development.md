@@ -5,7 +5,9 @@
 | Path | Purpose |
 | --- | --- |
 | `crates/qala-types` | Newtypes, `Ident`, `RoleName`, `VerifiedClaims`, secret wrappers, `ApiError`; no IO |
-| `crates/qala-db` | Meta DB, envelope encryption, `TenantPool`, connection budget, `ScopedTx`, `PoolRegistry`, exposed tables, REST queries |
+| `crates/qala-query` | Data API query string parser (`Select`, `Filter`, `Op`); pure, no `sqlx` |
+| `crates/qala-settings` | Typed server settings with defaults and bounds (`QALA_DB_BUDGET`, `QALA_POOL_CONNECTIONS`) |
+| `crates/qala-db` | Meta DB, envelope encryption, `TenantPool`, connection budget, `ScopedTx`, `PoolRegistry`, exposed tables, REST queries (SQL from the `qala-query` AST) |
 | `crates/qala-tenant` | Role and database provisioning / deletion, tenant migrations, backup, project copies, vector setup |
 | `crates/qala-jobs` | Outbox worker (`SKIP LOCKED`, leases, dead-letter) and single-leader reconciler |
 | `crates/qala-auth` | Argon2id passwords, EdDSA JWT (ring), `pk` / `sk` API keys and scanner, sign-up / sign-in, TOTP, sessions |
@@ -15,6 +17,7 @@
 | `crates/qala-plugins` | WASM plugins: manifest, sandbox, hook and endpoint protocol |
 | `crates/qala-webhooks` | Standard Webhooks signing, SSRF-protected https client, delivery worker |
 | `crates/qala-server` | axum router and handlers (auth, Data API, Storage, realtime, MCP, admin panel in `admin/`) |
+| `crates/qala-doctor` | Preflight checks: admin role privileges, server version, TLS, settings |
 | `crates/qala-cli` | The `qala` binary |
 | `tests/` (`qala-it`) | PostgreSQL 19 integration tests |
 | `migrations/meta`, `migrations/tenant` | Meta and tenant SQL migrations |
@@ -23,9 +26,10 @@
 | `deploy/`, `scripts/` | Docker development environment, production `Dockerfile` and `Caddyfile`, `cargo.ps1` |
 | `docs/` | Design (`design.md`, the single source of truth), roadmap and feature documents |
 
-Dependency direction: `qala-types` ← `qala-db` ← feature crates ← `qala-server` ← `qala-cli`.
-The other crates in the design (`qala-query`, `qala-settings`, `qala-doctor` …)
-are added together with their first code; no empty skeletons are kept.
+Dependency direction: `qala-types` ← `qala-query` ← `qala-db` ← feature crates ← `qala-server` ← `qala-cli`.
+`qala-query` (query string parser) has no `sqlx`; `qala-settings` (typed settings) is pure; `qala-doctor`
+(preflight checks) is used only by `qala-cli`. Other crates in the design are added together with their first code;
+no empty skeletons are kept.
 
 Files under `migrations/meta` are checked by sqlx with a checksum: never edit a migration that has been released; add a new
 one instead. Tenant migrations are tracked by version and must stay re-runnable (`IF NOT EXISTS`).
