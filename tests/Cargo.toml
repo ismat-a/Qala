@@ -1,6 +1,6 @@
 [package]
 name = "qala-it"
-description = "PostgreSQL 19 entegrasyon testleri"
+description = "PostgreSQL 19 integration tests"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
