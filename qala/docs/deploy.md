@@ -38,6 +38,8 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa veya ağ üzerindeki `QALA_META_URL` / `QALA_ADMIN_URL` `sslmode=verify-full` değilse sunucu başlamaz (loopback ve Unix soketi muaf) |
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
 | `QALA_PROJECT_RPS` | Data API'de proje başına saniyede istek, süreç başına (varsayılan 200, patlama payı iki katı; `0`: sınır yok). Aşan istek `429` + `Retry-After` alır |
+| `QALA_STORAGE_DIR` | Storage dosyalarının dizini (`<dizin>/<proje>/<nesne id>`). Verilmezse Storage uçları kapalı (`404`). Tek düğüm içindir: birden çok kopya aynı dizini (paylaşılan disk) görmeli. Yedeğe veritabanıyla birlikte alınmalı |
+| `QALA_STORAGE_MAX_BYTES` | Tek dosyanın üst sınırı (varsayılan 50 MiB); bucket'ın `max_bytes`'ı daha küçükse o geçerli. İstek zaman aşımı 30 sn olduğu için büyük dosyalar yavaş bağlantıda kesilebilir |
 
 ```powershell
 qala doctor                        # ortam, bağlantı ve rol yetkilerini denetler; eksikse ne yapılacağını yazar

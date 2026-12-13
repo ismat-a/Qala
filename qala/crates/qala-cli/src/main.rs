@@ -54,6 +54,9 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         days: u16,
     },
+    /// Storage bucket'ları.
+    #[command(subcommand)]
+    Storage(StorageCommand),
     /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
     #[command(subcommand)]
     Db(DbCommand),
@@ -104,6 +107,22 @@ enum DbCommand {
     Push {
         project: i64,
         file: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StorageCommand {
+    /// Bucket açar. Nesne erişimi `storage.objects` üzerindeki RLS politikalarıyla verilir
+    /// (`qala db push`); `--public` bucket'taki nesneleri herkes okuyabilir.
+    Bucket {
+        project: i64,
+        /// Küçük harf, rakam, `.`, `_`, `-`; en çok 63 karakter.
+        name: String,
+        #[arg(long)]
+        public: bool,
+        /// Tek dosyanın üst sınırı (bayt); sunucu sınırı (`QALA_STORAGE_MAX_BYTES`) yine geçerli.
+        #[arg(long)]
+        max_bytes: Option<u64>,
     },
 }
 
@@ -215,6 +234,21 @@ async fn main() -> anyhow::Result<()> {
             println!("{} proje {id} veritabanına uygulandı", file.display());
             Ok(())
         }
+        Command::Storage(StorageCommand::Bucket {
+            project,
+            name,
+            public,
+            max_bytes,
+        }) => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let sql = bucket_sql(&name, public, max_bytes)?;
+            Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta()?, master_key()?)
+                .run_user_sql(id, &sql)
+                .await
+                .context("bucket açılamadı")?;
+            println!("bucket {name} açıldı (proje {id})");
+            Ok(())
+        }
         Command::Keys(cmd) => keys(cmd).await,
         Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
         Command::Usage { project, days } => usage(project, days).await,
@@ -222,6 +256,28 @@ async fn main() -> anyhow::Result<()> {
         Command::Jobs(cmd) => jobs(cmd).await,
         Command::Doctor => doctor().await,
     }
+}
+
+/// Bucket ekleme SQL'i; ad yalnızca güvenli karakterlerden oluştuğu için metne gömülür.
+fn bucket_sql(name: &str, public: bool, max_bytes: Option<u64>) -> anyhow::Result<String> {
+    let ok = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        && name.as_bytes()[0].is_ascii_alphanumeric();
+    if !ok {
+        bail!("geçersiz bucket adı {name:?}: küçük harf, rakam, . _ -; harf/rakamla başlar");
+    }
+    let max = match max_bytes {
+        Some(0) => bail!("--max-bytes sıfır olamaz"),
+        Some(n) => i64::try_from(n)
+            .context("--max-bytes çok büyük")?
+            .to_string(),
+        None => "NULL".into(),
+    };
+    Ok(format!(
+        "INSERT INTO storage.buckets (id, public, max_bytes) VALUES ('{name}', {public}, {max})"
+    ))
 }
 
 async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
@@ -663,6 +719,23 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `QALA_STORAGE_DIR` verilmişse Storage uçları açılır; dosyalar bu dizinde (tek düğüm).
+fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
+    let Ok(dir) = std::env::var("QALA_STORAGE_DIR") else {
+        tracing::info!("QALA_STORAGE_DIR yok: Storage uçları kapalı");
+        return Ok(None);
+    };
+    let max = match std::env::var("QALA_STORAGE_MAX_BYTES") {
+        Ok(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .context("QALA_STORAGE_MAX_BYTES pozitif bir sayı olmalı")?,
+        Err(_) => qala_server::DEFAULT_STORAGE_MAX_BYTES,
+    };
+    Ok(Some(qala_server::Storage::new(dir, max)))
+}
+
 async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let problems = production_problems();
     if !problems.is_empty() {
@@ -769,7 +842,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("{listen} dinlenemedi"))?;
     tracing::info!(%listen, "qala dinliyor");
-    qala_server::serve(listener, auth.clone(), origins, async {
+    qala_server::serve(listener, auth.clone(), origins, storage_config()?, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
@@ -1130,6 +1203,18 @@ fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_names_are_checked() {
+        assert_eq!(
+            bucket_sql("avatars", true, Some(10)).unwrap(),
+            "INSERT INTO storage.buckets (id, public, max_bytes) VALUES ('avatars', true, 10)"
+        );
+        for bad in ["", "A", "a'b", "-a", "a b", &"a".repeat(64)] {
+            assert!(bucket_sql(bad, false, None).is_err(), "{bad:?}");
+        }
+        assert!(bucket_sql("a", false, Some(0)).is_err());
+    }
 
     #[test]
     fn production_needs_verified_tls_over_the_network() {

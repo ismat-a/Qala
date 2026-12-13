@@ -26,6 +26,8 @@ mod rest;
 #[cfg(test)]
 mod restricted;
 #[cfg(test)]
+mod storage;
+#[cfg(test)]
 mod support;
 #[cfg(test)]
 mod tenant_pool;

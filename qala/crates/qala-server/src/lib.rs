@@ -26,10 +26,11 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     auth: Arc<Auth>,
     origins: Option<Vec<HeaderValue>>,
+    storage: Option<Storage>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let app =
-        router_with_origins(auth, origins).into_make_service_with_connect_info::<SocketAddr>();
+        router_with(auth, origins, storage).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -50,6 +51,15 @@ pub fn router(auth: Arc<Auth>) -> Router {
 
 /// Uygulama router'ı; `origins` verilirse yalnızca bu origin'ler tarayıcıdan çağırabilir.
 pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -> Router {
+    router_with(auth, origins, None)
+}
+
+/// Tam router: `storage` yoksa Storage uçları 404 döner.
+pub fn router_with(
+    auth: Arc<Auth>,
+    origins: Option<Vec<HeaderValue>>,
+    storage: Option<Storage>,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -71,7 +81,15 @@ pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -
                 .patch(rest_update)
                 .delete(rest_delete),
         )
+        .route("/p/{project}/v1/storage/{bucket}", get(storage::list))
+        .route(
+            "/p/{project}/v1/storage/{bucket}/{*name}",
+            get(storage::download)
+                .put(storage::upload)
+                .delete(storage::remove),
+        )
         .with_state(auth.clone())
+        .layer(Extension(storage.map(Arc::new)))
         .layer(timeout(REQUEST_TIMEOUT))
         .layer(cors(auth, origins))
         .layer(middleware::from_fn(request_id))
@@ -304,6 +322,8 @@ macro_rules! with_caller {
 }
 
 mod mcp;
+mod storage;
+pub use storage::{DEFAULT_MAX_BYTES as DEFAULT_STORAGE_MAX_BYTES, Storage};
 
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
 const IDEMPOTENT_REPLAY: &str = "idempotent-replay";
