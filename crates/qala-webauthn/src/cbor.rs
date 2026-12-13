@@ -1,5 +1,5 @@
-//! WebAuthn'ın kullandığı kadar CBOR (RFC 8949): tamsayı, bayt / metin dizisi, dizi, harita,
-//! basit değerler. Belirsiz uzunluk ve etiketler reddedilir (CTAP2 kanonik CBOR'u kullanmaz).
+//! Just as much CBOR (RFC 8949) as WebAuthn uses: integers, byte / text strings, arrays, maps and
+//! simple values. Indefinite lengths and tags are rejected (CTAP2 canonical CBOR has neither).
 
 use crate::Error;
 
@@ -61,18 +61,19 @@ impl Value {
 const MAX_DEPTH: usize = 16;
 const MAX_ITEMS: u64 = 1024;
 
-/// Baştaki tek değeri çözer; değer ve tükettiği bayt sayısı döner (arkası çağırana kalır).
+/// Decodes the single leading value; returns the value and the number of bytes consumed (the rest
+/// is left to the caller).
 pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize), Error> {
     let mut d = Decoder { buf: input, pos: 0 };
     let v = d.value(0)?;
     Ok((v, d.pos))
 }
 
-/// Girdinin tamamı tek bir değer olmalı.
+/// The whole input must be a single value.
 pub fn decode(input: &[u8]) -> Result<Value, Error> {
     let (v, n) = decode_prefix(input)?;
     if n != input.len() {
-        return Err(Error::Malformed("CBOR sonunda fazladan bayt"));
+        return Err(Error::Malformed("CBOR has trailing bytes"));
     }
     Ok(v)
 }
@@ -88,7 +89,7 @@ impl Decoder<'_> {
             .pos
             .checked_add(n)
             .filter(|e| *e <= self.buf.len())
-            .ok_or(Error::Malformed("CBOR kısa"))?;
+            .ok_or(Error::Malformed("CBOR too short"))?;
         let s = &self.buf[self.pos..end];
         self.pos = end;
         Ok(s)
@@ -105,7 +106,7 @@ impl Decoder<'_> {
                 self.take(4)?.try_into().unwrap_or_default(),
             )),
             27 => u64::from_be_bytes(self.take(8)?.try_into().unwrap_or_default()),
-            _ => return Err(Error::Malformed("CBOR belirsiz uzunluk desteklenmez")),
+            _ => return Err(Error::Malformed("CBOR indefinite length not supported")),
         })
     }
 
@@ -114,12 +115,12 @@ impl Decoder<'_> {
         usize::try_from(n)
             .ok()
             .filter(|n| *n <= self.buf.len())
-            .ok_or(Error::Malformed("CBOR uzunluk"))
+            .ok_or(Error::Malformed("CBOR length"))
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
         if depth > MAX_DEPTH {
-            return Err(Error::Malformed("CBOR çok derin"));
+            return Err(Error::Malformed("CBOR nested too deep"));
         }
         let b = self.take(1)?[0];
         let (major, info) = (b >> 5, b & 0x1f);
@@ -133,13 +134,13 @@ impl Decoder<'_> {
             3 => {
                 let n = self.len(info)?;
                 let s = std::str::from_utf8(self.take(n)?)
-                    .map_err(|_| Error::Malformed("CBOR metni UTF-8 değil"))?;
+                    .map_err(|_| Error::Malformed("CBOR text is not UTF-8"))?;
                 Value::Text(s.to_owned())
             }
             4 => {
                 let n = self.arg(info)?;
                 if n > MAX_ITEMS {
-                    return Err(Error::Malformed("CBOR dizi çok uzun"));
+                    return Err(Error::Malformed("CBOR array too long"));
                 }
                 let mut v = Vec::new();
                 for _ in 0..n {
@@ -150,14 +151,14 @@ impl Decoder<'_> {
             5 => {
                 let n = self.arg(info)?;
                 if n > MAX_ITEMS {
-                    return Err(Error::Malformed("CBOR harita çok uzun"));
+                    return Err(Error::Malformed("CBOR map too long"));
                 }
                 let mut m: Vec<(Value, Value)> = Vec::new();
                 for _ in 0..n {
                     let k = self.value(depth + 1)?;
                     let v = self.value(depth + 1)?;
                     if m.iter().any(|(x, _)| *x == k) {
-                        return Err(Error::Malformed("CBOR haritada tekrar eden anahtar"));
+                        return Err(Error::Malformed("CBOR map has a duplicate key"));
                     }
                     m.push((k, v));
                 }
@@ -168,17 +169,15 @@ impl Decoder<'_> {
                 21 => Value::Bool(true),
                 22 | 23 => Value::Null,
                 _ => {
-                    return Err(Error::Malformed(
-                        "CBOR kayan nokta / basit değer desteklenmez",
-                    ));
+                    return Err(Error::Malformed("CBOR float / simple value not supported"));
                 }
             },
-            _ => return Err(Error::Malformed("CBOR etiketi desteklenmez")),
+            _ => return Err(Error::Malformed("CBOR tags not supported")),
         })
     }
 }
 
-/// Testler ve yazılım doğrulayıcısı için kodlayıcı.
+/// Encoder for tests and the software authenticator.
 #[cfg(any(test, feature = "soft-authenticator"))]
 pub fn encode(v: &Value, out: &mut Vec<u8>) {
     fn head(major: u8, n: u64, out: &mut Vec<u8>) {
@@ -249,12 +248,12 @@ mod tests {
         assert_eq!(decode(&b).unwrap(), v);
         assert_eq!(v.get_int(3).unwrap().int(), Some(-7));
         assert_eq!(v.get_text("fmt").unwrap().text(), Some("none"));
-        // Arkasında bayt
+        // Trailing bytes
         let mut c = b.clone();
         c.push(0);
         assert!(decode(&c).is_err());
         assert_eq!(decode_prefix(&c).unwrap().1, b.len());
-        // Kısa, belirsiz uzunluk, tekrar eden anahtar, aşırı uzunluk
+        // Short, indefinite length, duplicate key, excessive length
         assert!(decode(&b[..b.len() - 1]).is_err());
         assert!(decode(&[0x5f]).is_err());
         assert!(decode(&[0xa2, 0x01, 0x01, 0x01, 0x02]).is_err());

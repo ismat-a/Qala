@@ -1,5 +1,5 @@
-//! Yazılım doğrulayıcısı (yalnızca testler): gerçek cihaz yerine ES256 anahtarıyla
-//! `navigator.credentials.create()` / `get()` yanıtı üretir.
+//! Software authenticator (tests only): produces `navigator.credentials.create()` / `get()`
+//! responses with an ES256 key instead of a real device.
 
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
@@ -16,7 +16,7 @@ pub struct SoftAuthenticator {
     pub credential_id: Vec<u8>,
     pub counter: u32,
     pub user_handle: Vec<u8>,
-    /// Kullanıcı doğrulaması bayrağı (UV).
+    /// User verification flag (UV).
     pub uv: bool,
 }
 
@@ -78,7 +78,7 @@ impl SoftAuthenticator {
         .into_bytes()
     }
 
-    /// `creation_options` çıktısından kayıt yanıtı.
+    /// Registration response from the output of `creation_options`.
     pub fn create(&mut self, options: &Json) -> Json {
         self.user_handle = unb64(options["user"]["id"].as_str().unwrap()).unwrap();
         let client = self.client_data("webauthn.create", options);
@@ -104,7 +104,7 @@ impl SoftAuthenticator {
         })
     }
 
-    /// `request_options` çıktısından giriş yanıtı; sayaç bir artar.
+    /// Sign-in response from the output of `request_options`; the counter goes up by one.
     pub fn get(&mut self, options: &Json) -> Json {
         self.counter += 1;
         let client = self.client_data("webauthn.get", options);
@@ -137,7 +137,7 @@ mod tests {
     fn rp() -> RelyingParty {
         RelyingParty::new(
             "example.com",
-            "Örnek",
+            "Example",
             vec!["https://app.example.com".into()],
         )
         .unwrap()
@@ -148,7 +148,7 @@ mod tests {
         let rp = rp();
         let mut dev = SoftAuthenticator::new("example.com", "https://app.example.com");
         let ch = new_challenge();
-        let opts = creation_options(&rp, &ch, b"user-1", "ali@ornek.com", &[]);
+        let opts = creation_options(&rp, &ch, b"user-1", "alice@example.com", &[]);
         let cred = verify_registration(&rp, &ch, &dev.create(&opts)).unwrap();
         assert_eq!(cred.id, dev.credential_id);
         assert_eq!(cred.alg, -7);
@@ -160,16 +160,16 @@ mod tests {
         let a = verify_assertion(&rp, &ch2, &cred, &resp).unwrap();
         assert_eq!(a.sign_count, 1);
 
-        // Başka görev, başka origin, eski sayaç, bozuk imza reddedilir.
+        // Another challenge, another origin, an old counter and a bad signature are rejected.
         assert_eq!(
             verify_assertion(&rp, &new_challenge(), &cred, &resp),
-            Err(Error::Rejected("görev uyuşmuyor"))
+            Err(Error::Rejected("challenge mismatch"))
         );
         let mut stored = cred.clone();
         stored.sign_count = 5;
         assert_eq!(
             verify_assertion(&rp, &ch2, &stored, &resp),
-            Err(Error::Rejected("imza sayacı geriye gitti"))
+            Err(Error::Rejected("signature counter went backwards"))
         );
         let mut bad = resp.clone();
         let mut sig = unb64(bad["response"]["signature"].as_str().unwrap()).unwrap();
@@ -182,10 +182,10 @@ mod tests {
             RelyingParty::new("example.com", "x", vec!["https://evil.example.com".into()]).unwrap();
         assert_eq!(
             verify_assertion(&other, &ch2, &cred, &resp),
-            Err(Error::Rejected("origin izinli değil"))
+            Err(Error::Rejected("origin not allowed"))
         );
         let phish = RelyingParty::new("evil.com", "x", vec!["https://app.example.com".into()]);
-        assert!(phish.is_err(), "origin RP kimliğinin alt alanı olmalı");
+        assert!(phish.is_err(), "origin must be a subdomain of the RP ID");
     }
 
     #[test]
@@ -197,12 +197,12 @@ mod tests {
         let opts = creation_options(&rp, &ch, b"u", "u", &[]);
         assert_eq!(
             verify_registration(&rp, &ch, &dev.create(&opts)),
-            Err(Error::Rejected("kullanıcı doğrulaması (UV) yok"))
+            Err(Error::Rejected("user verification (UV) missing"))
         );
         let mut dev = SoftAuthenticator::new("other.com", "https://app.example.com");
         assert_eq!(
             verify_registration(&rp, &ch, &dev.create(&opts)),
-            Err(Error::Rejected("RP kimliği özeti uyuşmuyor"))
+            Err(Error::Rejected("RP ID hash mismatch"))
         );
     }
 }

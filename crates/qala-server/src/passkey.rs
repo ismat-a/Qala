@@ -1,8 +1,8 @@
-//! Passkey uçları (Faz 7): `POST /auth/passkeys/register/options` → tarayıcıda
-//! `navigator.credentials.create()` → `POST /auth/passkeys/register`; giriş için
+//! Passkey endpoints (Phase 7): `POST /auth/passkeys/register/options` → in the browser
+//! `navigator.credentials.create()` → `POST /auth/passkeys/register`; for sign-in
 //! `POST /auth/passkeys/login/options` → `navigator.credentials.get()` → `POST
-//! /auth/passkeys/login` (oturum döner). `GET /auth/passkeys` listeler, `DELETE
-//! /auth/passkeys/{id}` siler. Proje `qala project passkeys` ile ayarlanmamışsa 422.
+//! /auth/passkeys/login` (returns a session). `GET /auth/passkeys` lists, `DELETE
+//! /auth/passkeys/{id}` deletes. 422 if the project was not set up with `qala project passkeys`.
 
 use std::sync::Arc;
 
@@ -28,10 +28,10 @@ struct Verify {
 
 fn verify_body(body: &Bytes) -> ApiResult<Verify> {
     if body.len() > 64 * 1024 {
-        return Err(ApiError::InvalidInput("gövde çok büyük".into()).into());
+        return Err(ApiError::InvalidInput("body too large".into()).into());
     }
     serde_json::from_slice(body).map_err(|_| {
-        ApiError::InvalidInput("gövde {\"challenge_id\", \"credential\"} olmalı".into()).into()
+        ApiError::InvalidInput("body must be {\"challenge_id\", \"credential\"}".into()).into()
     })
 }
 

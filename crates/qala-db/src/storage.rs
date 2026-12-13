@@ -1,7 +1,8 @@
-//! Storage nesne kayıtları (`storage.objects`), çağıranın rolü ve RLS'i altında.
-//! Dosya baytları burada değil, `qala-server`'ın disk deposunda; kayıt ile dosya şu sırayla
-//! bağlanır: dosya geçici yola yazılır → kayıt eklenir (RLS denetimi) → dosya yerine taşınır →
-//! commit. Commit olmazsa dosya silinir; çökme arada kalırsa kaydı olmayan dosya yetimdir.
+//! Storage object records (`storage.objects`), under the caller's role and RLS.
+//! File bytes are not here but in `qala-server`'s disk store; the record and the file are linked
+//! in this order: the file is written to a temp path → the record is inserted (RLS check) → the
+//! file is moved into place → commit. Without a commit the file is deleted; if a crash lands in
+//! between, a file without a record is an orphan.
 
 use uuid::Uuid;
 
@@ -23,7 +24,7 @@ pub struct Object {
     pub public: bool,
 }
 
-/// Yeni nesne.
+/// A new object.
 #[derive(Debug)]
 pub struct NewObject<'a> {
     pub id: Uuid,
@@ -50,7 +51,8 @@ pub async fn bucket<S: RoleState>(
     Ok(Bucket { public, max_bytes })
 }
 
-/// Kaydı ekler, `place` ile dosyayı yerine koyar, sonra commit eder. Aynı adda nesne varsa 409.
+/// Inserts the record, puts the file in place with `place`, then commits. 409 if an object with
+/// the same name exists.
 pub async fn insert<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -78,7 +80,7 @@ pub async fn insert<S: RoleState>(
     Ok(row)
 }
 
-/// RLS'in gösterdiği nesne; yoksa `TableNotFound` (404).
+/// The object as visible under RLS; otherwise `TableNotFound` (404).
 pub async fn get<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -105,7 +107,7 @@ pub async fn get<S: RoleState>(
     })
 }
 
-/// Kaydı siler; silinen nesnenin kimliği (dosya commit'ten sonra silinir).
+/// Deletes the record; returns the deleted object's id (the file is deleted after commit).
 pub async fn delete<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -124,7 +126,7 @@ pub async fn delete<S: RoleState>(
     id.ok_or(DbError::TableNotFound)
 }
 
-/// Bucket'taki görünür nesneler, ada göre, `prefix` ile başlayanlar; JSON dizi metni.
+/// Visible objects in the bucket starting with `prefix`, by name; JSON array text.
 pub async fn list<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,

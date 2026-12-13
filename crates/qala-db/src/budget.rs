@@ -1,7 +1,7 @@
-//! Global bağlantı bütçesi: tüm projelerin aynı anda kullanabileceği bağlantı sayısı.
+//! Global connection budget: how many connections all projects may use at once.
 //!
-//! `global_budget = max_connections − ayrılmış − meta − listen_budget − işçiler`.
-//! İzin `ScopedTx` içinde taşınır, drop edilince geri döner.
+//! `global_budget = max_connections − reserved − meta − listen_budget − workers`.
+//! The permit is carried inside `ScopedTx` and returned on drop.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::DbError;
 
-/// Tasarımdaki kabul sınırı: izin bu süre içinde alınamazsa `503 + Retry-After`.
+/// Admission limit from the design: no permit within this time means `503 + Retry-After`.
 pub const DEFAULT_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
@@ -19,7 +19,7 @@ pub struct Budget {
     wait: Duration,
 }
 
-/// Bir bağlantı kullanım hakkı. Drop edilince bütçeye döner.
+/// The right to use one connection. Returned to the budget on drop.
 #[derive(Debug)]
 pub struct BudgetPermit {
     _permit: OwnedSemaphorePermit,
@@ -40,12 +40,12 @@ impl Budget {
     pub async fn acquire(&self) -> Result<BudgetPermit, DbError> {
         match tokio::time::timeout(self.wait, self.sem.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Ok(BudgetPermit { _permit: permit }),
-            // zaman aşımı veya kapatılmış semafor (kapanış sırasında)
+            // timeout or a closed semaphore (during shutdown)
             Ok(Err(_)) | Err(_) => Err(DbError::Busy),
         }
     }
 
-    /// Şu an boşta olan izin sayısı (metrik).
+    /// Number of currently free permits (metric).
     pub fn available(&self) -> usize {
         self.sem.available_permits()
     }

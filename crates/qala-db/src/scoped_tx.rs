@@ -1,12 +1,12 @@
-//! Rolü ve claim'leri ayarlanmış transaction.
+//! A transaction with its role and claims already set.
 
 use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::budget::BudgetPermit;
 use crate::error::DbError;
 
-/// Yalnızca [`crate::TenantPool::begin`] üretir. Commit edilmeden düşürülürse rollback yapar
-/// ve bütçe izni geri döner.
+/// Only produced by [`crate::TenantPool::begin`]. If dropped without a commit it rolls back
+/// and the budget permit is returned.
 #[derive(Debug)]
 pub struct ScopedTx {
     tx: Transaction<'static, Postgres>,
@@ -21,9 +21,9 @@ impl ScopedTx {
         }
     }
 
-    /// Sorguların çalıştığı bağlantı. Kullanıcı girdisi buraya yalnızca bağlı parametre veya
-    /// `Ident` olarak girer. Oturum ayarları (`role`, `search_path`, `request.*`) değiştirilmez;
-    /// değişirse bağlantı havuza dönerken kapatılır.
+    /// The connection queries run on. User input enters only as a bound parameter or an
+    /// `Ident`. Session settings (`role`, `search_path`, `request.*`) must not be changed;
+    /// if they are, the connection is closed when it returns to the pool.
     pub fn conn(&mut self) -> &mut PgConnection {
         &mut self.tx
     }

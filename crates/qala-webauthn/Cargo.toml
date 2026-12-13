@@ -1,6 +1,6 @@
 [package]
 name = "qala-webauthn"
-description = "Passkey (WebAuthn L3) doğrulaması: kayıt ve giriş, ES256 / EdDSA / RS256"
+description = "Passkey (WebAuthn L3) verification: registration and sign-in, ES256 / EdDSA / RS256"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Testler için yazılım doğrulayıcısı (gerçek cihaz yerine). Üretim kodu kullanmaz.
+# Software authenticator for tests (instead of a real device). Production code does not use it.
 soft-authenticator = []
 
 [dependencies]

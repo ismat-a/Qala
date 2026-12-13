@@ -19,8 +19,8 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
-# iç crate'ler (bağımlılık yönü: types <- query <- db <- modüller <- server <- cli).
-# Yalnızca kodu olan crate'ler var; qala-query, -settings, -doctor kodu yazılınca eklenir.
+# internal crates (dependency direction: types <- query <- db <- modules <- server <- cli).
+# Only crates with code are listed; qala-query, -settings, -doctor are added once written.
 qala-types = { path = "crates/qala-types" }
 qala-db = { path = "crates/qala-db" }
 qala-tenant = { path = "crates/qala-tenant" }
@@ -33,53 +33,53 @@ qala-webauthn = { path = "crates/qala-webauthn" }
 qala-plugins = { path = "crates/qala-plugins" }
 qala-oauth = { path = "crates/qala-oauth" }
 
-# çalışma zamanı ve HTTP (axum 0.8 serisi; tower-http eklenince 0.6 serisi, 0.7 değil)
+# runtime and HTTP (axum 0.8 series; tower-http on the 0.6 series, not 0.7)
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "fs", "io-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
-# trace, request-id, timeout özellikleri kodları yazılınca eklenir
+# trace, request-id and timeout features are added once their code is written
 tower-http = { version = "0.6", default-features = false, features = ["cors", "timeout"] }
 
-# veritabanı: TLS sağlayıcısı ring (aws-lc-rs yasak, deny.toml)
+# database: TLS provider is ring (aws-lc-rs is banned, see deny.toml)
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros", "json", "uuid"] }
-# havuz kaydı (tasarım: DashMap<ProjectId, Arc<TenantPool>>); 7.x henüz rc
+# pool registry (design: DashMap<ProjectId, Arc<TenantPool>>); 7.x is still an rc
 dashmap = "6"
 
-# veri, hata, CLI, log
+# data, errors, CLI, logging
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", default-features = false, features = ["std", "serde", "v7"] }
 thiserror = "2"
 anyhow = "1"
 
-# gizli değerler
+# secrets
 secrecy = "0.10"
 sha2 = "0.11"
-# Zarf şifreleme (AES-256-GCM): ring zaten rustls üzerinden ağaçta, yeni kripto crate'i eklemez.
+# Envelope encryption (AES-256-GCM): ring is already in the tree via rustls, no new crypto crate.
 ring = "0.17"
-# SCRAM doğrulayıcısı (sqlx üzerinden zaten ağaçta)
+# SCRAM verifier (already in the tree via sqlx)
 base64 = "0.22"
-# Parola özeti (Argon2id, RustCrypto); NFC normalizasyonu (sqlx üzerinden zaten ağaçta)
+# Password hashing (Argon2id, RustCrypto); NFC normalization (already in the tree via sqlx)
 argon2 = "0.5"
 unicode-normalization = "0.1"
-# OAuth form gövdesi ve yetkilendirme adresi (url üzerinden zaten ağaçta)
+# OAuth form body and authorization URL (already in the tree via url)
 form_urlencoded = "1"
-# akış yardımcıları (axum/hyper üzerinden zaten ağaçta)
+# stream helpers (already in the tree via axum/hyper)
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
-# WASM eklentileri (deny.toml: <48.0.7 yasak). WASI, bileşen modeli, async, önbellek kapalı;
-# yalnızca çekirdek modül + Cranelift. `wat` yalnızca testlerde.
+# WASM plugins (deny.toml: <48.0.7 is banned). WASI, component model, async and cache are off;
+# core modules + Cranelift only. `wat` is used only in tests.
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
-# CLI, log
+# CLI, logging
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Kodu yazıldıkça eklenecekler (cargo kullanılmayan workspace bağımlılığını uyarır):
+# To be added as their code is written (cargo warns about unused workspace dependencies):
 #   garde = { version = "0.23", features = ["derive"] }
 #   figment = { version = "0.10", features = ["env", "toml"] }
-#   jsonwebtoken kullanılmaz: rust_crypto özelliği rsa crate'ini çeker (RUSTSEC-2023-0071);
-#   qala-auth yalnızca EdDSA'yı ring ile imzalar / doğrular.
+#   jsonwebtoken is not used: its rust_crypto feature pulls in the rsa crate (RUSTSEC-2023-0071);
+#   qala-auth signs and verifies only EdDSA, with ring.

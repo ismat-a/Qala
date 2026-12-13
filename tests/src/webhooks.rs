@@ -1,5 +1,5 @@
-//! Giden webhook'lar uçtan uca: olay kuyruğa yazılır, işçi imzalı gönderir, başarısızlıkta
-//! geri çekilir, tekrar oynatma aynı kimliği korur, devre kesici uç noktayı askıya alır.
+//! Outgoing webhooks end to end: the event is queued, the worker sends it signed, backs off on
+//! failure, a replay keeps the same ID, and the circuit breaker suspends the endpoint.
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ use crate::support::admin_or_skip;
 
 type Received = Arc<Mutex<Vec<(HeaderMap, String)>>>;
 
-/// Yerel alıcı: gelenleri kaydeder, `status` ile yanıt verir.
+/// Local receiver: records what arrives and responds with `status`.
 async fn receiver() -> (String, Arc<AtomicU16>, Received) {
     let status = Arc::new(AtomicU16::new(204));
     let got: Received = Arc::default();
@@ -47,7 +47,7 @@ async fn webhooks_are_signed_retried_and_replayed() {
     let st = Stack::new(admin_or_skip!(), 1).await;
     let p = st.projects[0];
     let meta = &st.meta.db;
-    // Stack ile aynı ana anahtar.
+    // The same master key as Stack.
     let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
     let (url, status, got) = receiver().await;
 
@@ -58,7 +58,7 @@ async fn webhooks_are_signed_retried_and_replayed() {
         .create_webhook(p, &url, &["user.created".into()], &sealed)
         .await
         .unwrap();
-    // Yalnızca storage olaylarına abone: kayıt olayı ona gitmez.
+    // Subscribed only to storage events: the signup event does not go to it.
     let other = meta
         .create_webhook(p, &url, &["storage.object.created".into()], &sealed)
         .await
@@ -71,14 +71,14 @@ async fn webhooks_are_signed_retried_and_replayed() {
         &format!("/p/{}/v1/auth/signup", p.get()),
         &key,
         None,
-        json!({ "email": "kanca@ornek.com", "password": PW }),
+        json!({ "email": "hook@example.com", "password": PW }),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "kayıt");
+    assert_eq!(s, StatusCode::CREATED, "signup");
 
     let disp = Dispatcher::new(meta.clone(), master.clone(), Client::new(true));
     assert_eq!(disp.run_once().await.unwrap(), 1);
-    assert_eq!(disp.run_once().await.unwrap(), 0, "kuyruk boş");
+    assert_eq!(disp.run_once().await.unwrap(), 0, "queue is empty");
 
     let (h, body) = got.lock().unwrap()[0].clone();
     let id = header(&h, "webhook-id").to_owned();
@@ -91,7 +91,7 @@ async fn webhooks_are_signed_retried_and_replayed() {
     assert_eq!(header(&h, "content-type"), "application/json");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["type"], "user.created");
-    assert_eq!(v["data"]["email"], "kanca@ornek.com");
+    assert_eq!(v["data"]["email"], "hook@example.com");
     assert!(v["timestamp"].as_str().unwrap().ends_with('Z'));
 
     let ds = meta.list_webhook_deliveries(p, None, 10).await.unwrap();
@@ -105,7 +105,7 @@ async fn webhooks_are_signed_retried_and_replayed() {
             .is_empty()
     );
 
-    // Alıcı hata dönerse teslim beklemede kalır, sonraki deneme ileri atılır.
+    // If the receiver returns an error the delivery stays pending and the next attempt is deferred.
     status.store(500, Ordering::SeqCst);
     assert!(meta.replay_webhook_delivery(p, &id).await.unwrap());
     assert_eq!(disp.run_once().await.unwrap(), 1);
@@ -118,12 +118,12 @@ async fn webhooks_are_signed_retried_and_replayed() {
     assert_eq!(
         disp.run_once().await.unwrap(),
         0,
-        "geri çekilme süresi dolmadı"
+        "backoff period has not passed"
     );
     let w = meta.list_webhooks(p).await.unwrap();
     assert_eq!(w.iter().find(|w| w.id == hook).unwrap().failures, 1);
 
-    // Tekrar oynatma: aynı kimlik ve gövde, başarıda hata sayacı sıfırlanır.
+    // Replay: same ID and body; on success the failure counter is reset.
     status.store(200, Ordering::SeqCst);
     assert!(meta.replay_webhook_delivery(p, &id).await.unwrap());
     assert_eq!(disp.run_once().await.unwrap(), 1);
@@ -135,11 +135,11 @@ async fn webhooks_are_signed_retried_and_replayed() {
     let w = meta.list_webhooks(p).await.unwrap();
     assert_eq!(w.iter().find(|w| w.id == hook).unwrap().failures, 0);
 
-    // Başka projenin kimliğiyle tekrar oynatılamaz.
+    // Cannot be replayed with another project's ID.
     let stranger = qala_types::ProjectId::new(p.get() + 1_000_000).unwrap();
     assert!(!meta.replay_webhook_delivery(stranger, &id).await.unwrap());
 
-    // Devre kesici: eşikte uç nokta askıya alınır, yeni olaylar ona yazılmaz.
+    // Circuit breaker: at the threshold the endpoint is suspended and new events skip it.
     sqlx::query("UPDATE webhooks SET failures = 19 WHERE id = $1")
         .bind(hook)
         .execute(&mut st.meta.conn().await)
@@ -198,8 +198,9 @@ async fn client_refuses_local_targets_in_production_mode() {
     );
 }
 
-/// Olay işle aynı transaction'da yazılır: geri alınan işin olayı yoktur; taşıma yarıda kalıp
-/// tekrarlanırsa aynı teslim ikinci kez açılmaz; sahip hazır olay adlarını taklit edemez.
+/// The event is written in the same transaction as the work: rolled back work has no event; if a
+/// relay stops halfway and is repeated, the same delivery is not opened twice; the owner cannot
+/// forge built-in event names.
 #[tokio::test]
 async fn events_are_written_with_the_work_and_relayed_once() {
     let st = Stack::new(admin_or_skip!(), 1).await;
@@ -212,14 +213,14 @@ async fn events_are_written_with_the_work_and_relayed_once() {
     let mut db = st.db(p).await;
     let pending = "SELECT count(*) FROM qala.events";
 
-    // Web kancası yokken de olaylar birikmez: taşıyıcı onları onaylayıp siler.
+    // Events do not pile up without a webhook either: the relay acknowledges and deletes them.
     let (s, _) = call(
         &st.app,
         "POST",
         &format!("/p/{}/v1/auth/signup", p.get()),
         &st.key(p).await,
         None,
-        json!({"email": "once@ornek.com", "password": PW}),
+        json!({"email": "first@example.com", "password": PW}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
@@ -228,17 +229,17 @@ async fn events_are_written_with_the_work_and_relayed_once() {
         .fetch_one(&mut db)
         .await
         .unwrap();
-    assert_eq!(n, 0, "kayıt hemen taşındı");
+    assert_eq!(n, 0, "signup was relayed at once");
     assert!(meta.projects_with_webhooks().await.unwrap().is_empty());
 
     let hook = meta
-        .create_webhook(p, "https://ornek.com/hook", &["*".into()], &sealed)
+        .create_webhook(p, "https://example.com/hook", &["*".into()], &sealed)
         .await
         .unwrap();
 
-    // Geri alınan iş: olay da yok.
+    // Rolled back work: no event either.
     let mut tx = sqlx::Connection::begin(&mut db).await.unwrap();
-    sqlx::query("INSERT INTO auth.users (email, password_hash) VALUES ('geri@ornek.com', 'x')")
+    sqlx::query("INSERT INTO auth.users (email, password_hash) VALUES ('undo@example.com', 'x')")
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -246,15 +247,15 @@ async fn events_are_written_with_the_work_and_relayed_once() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    assert_eq!(n, 1, "iş ile birlikte yazıldı");
+    assert_eq!(n, 1, "written together with the work");
     tx.rollback().await.unwrap();
     let n: i64 = sqlx::query_scalar(pending)
         .fetch_one(&mut db)
         .await
         .unwrap();
-    assert_eq!(n, 0, "iş geri alındı, olay da");
+    assert_eq!(n, 0, "the work was rolled back, and so was the event");
 
-    // Sahibin kendi olayı; hazır olay adı reddedilir.
+    // The owner's own event; a built-in event name is rejected.
     let mut tx = sqlx::Connection::begin(&mut db).await.unwrap();
     sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE p_{}_owner", p.get())))
         .execute(&mut *tx)
@@ -267,7 +268,7 @@ async fn events_are_written_with_the_work_and_relayed_once() {
     assert_eq!(
         forged.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("22023"),
-        "hazır olay taklit edilemez"
+        "a built-in event cannot be forged"
     );
     tx.rollback().await.unwrap();
     let mut tx = sqlx::Connection::begin(&mut db).await.unwrap();
@@ -282,7 +283,7 @@ async fn events_are_written_with_the_work_and_relayed_once() {
     let direct = sqlx::query("SELECT count(*) FROM qala.events")
         .execute(&mut *tx)
         .await;
-    assert!(direct.is_err(), "kuyruk tablosu sahibe kapalı");
+    assert!(direct.is_err(), "the queue table is closed to the owner");
     tx.rollback().await.unwrap();
     let mut tx = sqlx::Connection::begin(&mut db).await.unwrap();
     sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE p_{}_owner", p.get())))
@@ -304,7 +305,7 @@ async fn events_are_written_with_the_work_and_relayed_once() {
         .fetch_one(&mut db)
         .await
         .unwrap();
-    assert_eq!(n, 0, "taşınan olay silindi");
+    assert_eq!(n, 0, "the relayed event was deleted");
     let list = meta
         .list_webhook_deliveries(p, Some(hook), 10)
         .await
@@ -312,7 +313,7 @@ async fn events_are_written_with_the_work_and_relayed_once() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].event, "app.order.paid");
 
-    // Taşıma silmeden önce kesildi: aynı olay yeniden görünür, teslim ikinci kez açılmaz.
+    // The relay was cut before deleting: the same event reappears, no second delivery is opened.
     sqlx::query(
         "INSERT INTO qala.events (id, event, data) VALUES ($1, 'app.order.paid', '{\"order\": 7}')",
     )
@@ -325,8 +326,8 @@ async fn events_are_written_with_the_work_and_relayed_once() {
         .list_webhook_deliveries(p, Some(hook), 10)
         .await
         .unwrap();
-    assert_eq!(list.len(), 1, "aynı olay tek teslim");
-    assert_eq!(st.auth.relay_events(p).await.unwrap(), 0, "kuyruk boş");
+    assert_eq!(list.len(), 1, "same event, single delivery");
+    assert_eq!(st.auth.relay_events(p).await.unwrap(), 0, "queue is empty");
     assert_eq!(meta.projects_with_webhooks().await.unwrap(), vec![p]);
 
     drop(db);

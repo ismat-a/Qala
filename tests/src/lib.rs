@@ -1,6 +1,6 @@
-//! PostgreSQL 19 entegrasyon testleri. `DATABASE_URL` yoksa veritabanı testleri atlanır.
+//! PostgreSQL 19 integration tests. Database tests are skipped when `DATABASE_URL` is unset.
 //!
-//! Yerel çalıştırma:
+//! Running locally:
 //!   docker compose -f deploy/compose.yaml up -d --wait db
 //!   $env:DATABASE_URL = "postgres://postgres:qala@host.docker.internal:55432/postgres"
 //!   ./scripts/cargo.ps1 test --workspace

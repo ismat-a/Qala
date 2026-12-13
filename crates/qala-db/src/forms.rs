@@ -1,5 +1,5 @@
-//! Herkese açık formlar (tenant `qala.forms`, `qala.form_submit`). Ziyaretçi tarafı `anon`
-//! bağlamında yalnızca SECURITY DEFINER fonksiyonlarını çağırır; yönetim gizli anahtarla
+//! Public forms (tenant `qala.forms`, `qala.form_submit`). The visitor side only calls
+//! SECURITY DEFINER functions in the `anon` context; management uses the secret key
 //! (`service`).
 
 use serde_json::Value;
@@ -9,7 +9,7 @@ use crate::ctx::{Anon, Ctx, Service};
 use crate::error::DbError;
 use crate::pool::TenantPool;
 
-/// Açık formun tanımı (`fields`, `honeypot`, `pow_max`); yoksa ya da kapalıysa `None`.
+/// Definition of an open form (`fields`, `honeypot`, `pow_max`); `None` if missing or closed.
 pub async fn public_spec(
     pool: &TenantPool,
     ctx: &Ctx<Anon>,
@@ -24,7 +24,7 @@ pub async fn public_spec(
     Ok(v)
 }
 
-/// Görevi kaydeder; form yoksa `None`.
+/// Stores the challenge; `None` if the form does not exist.
 pub async fn challenge(
     pool: &TenantPool,
     ctx: &Ctx<Anon>,
@@ -43,16 +43,16 @@ pub async fn challenge(
     Ok(v)
 }
 
-/// Gönderim sonucu.
+/// Submission result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submitted {
     Ok {
         id: Uuid,
         spam: bool,
     },
-    /// Görev yok, harcanmış ya da süresi dolmuş.
+    /// The challenge is missing, spent or expired.
     BadToken,
-    /// Çözüm yanlış (görev harcandı).
+    /// Wrong solution (the challenge is spent).
     BadPow,
 }
 
@@ -80,7 +80,7 @@ pub async fn submit(
             id: v["id"]
                 .as_str()
                 .and_then(|s| s.parse().ok())
-                .ok_or(DbError::Inconsistent("form_submit kimlik döndürmedi"))?,
+                .ok_or(DbError::Inconsistent("form_submit returned no id"))?,
             spam: v["spam"].as_bool().unwrap_or(false),
         },
         Some("bad_pow") => Submitted::BadPow,
@@ -88,7 +88,7 @@ pub async fn submit(
     })
 }
 
-/// Tanımı yazar (varsa değiştirir).
+/// Writes the definition (replaces it if it exists).
 pub async fn define(
     pool: &TenantPool,
     ctx: &Ctx<Service>,
@@ -116,7 +116,7 @@ pub async fn define(
     tx.commit().await
 }
 
-/// Tanımlar.
+/// Definitions.
 pub async fn list(pool: &TenantPool, ctx: &Ctx<Service>) -> Result<Value, DbError> {
     let mut tx = pool.begin(ctx).await?;
     let v: Value = sqlx::query_scalar(
@@ -131,7 +131,7 @@ pub async fn list(pool: &TenantPool, ctx: &Ctx<Service>) -> Result<Value, DbErro
     Ok(v)
 }
 
-/// Formu ve bütün gönderimlerini siler; yoksa `false`.
+/// Deletes the form and all its submissions; `false` if missing.
 pub async fn drop(pool: &TenantPool, ctx: &Ctx<Service>, form: &str) -> Result<bool, DbError> {
     let mut tx = pool.begin(ctx).await?;
     let n = sqlx::query("DELETE FROM qala.forms WHERE name = $1")
@@ -143,7 +143,7 @@ pub async fn drop(pool: &TenantPool, ctx: &Ctx<Service>, form: &str) -> Result<b
     Ok(n > 0)
 }
 
-/// Gelen kutusu (`spam = false`) ya da spam kutusu, yeniden eskiye.
+/// The inbox (`spam = false`) or the spam box, newest first.
 pub async fn submissions(
     pool: &TenantPool,
     ctx: &Ctx<Service>,
@@ -173,7 +173,7 @@ pub async fn submissions(
     Ok(v)
 }
 
-/// Gönderimi gelen kutusu ile spam kutusu arasında taşır; yoksa `false`.
+/// Moves a submission between the inbox and the spam box; `false` if missing.
 pub async fn mark(
     pool: &TenantPool,
     ctx: &Ctx<Service>,
@@ -193,7 +193,7 @@ pub async fn mark(
     Ok(n > 0)
 }
 
-/// Gönderimi siler; yoksa `false`.
+/// Deletes a submission; `false` if missing.
 pub async fn delete(
     pool: &TenantPool,
     ctx: &Ctx<Service>,

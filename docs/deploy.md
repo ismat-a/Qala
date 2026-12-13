@@ -1,70 +1,70 @@
-# Docker olmadan çalıştırma
+# Running without Docker
 
-Qala tek bir binary'dir; yanında yalnızca bir PostgreSQL (19+) kümesi gerekir. TLS'i binary
-yapmaz: HTTPS'i önündeki ters vekil (Caddy / nginx) sonlandırır, Qala yalnızca `127.0.0.1`'i dinler.
+Qala is a single binary; it needs only a PostgreSQL (19+) cluster next to it. The binary does not do TLS: a
+reverse proxy in front (Caddy / nginx) terminates HTTPS, and Qala listens only on `127.0.0.1`.
 
 ## 1. PostgreSQL
 
-Meta veritabanı, yönetim rolü ve HTTP sunucusunun rolü (superuser olarak bir kez):
+The meta database, the management role and the HTTP server's role (once, as superuser):
 
 ```sql
 CREATE ROLE qala_mgmt LOGIN PASSWORD '...' CREATEROLE CREATEDB BYPASSRLS;
 GRANT pg_signal_backend TO qala_mgmt;
 CREATE DATABASE qala_meta OWNER qala_mgmt;
--- qala serve bununla çalışır: küme yetkisi yok, meta'da yalnızca gereken tablolar (2. adım)
+-- qala serve runs with this: no cluster privileges, only the tables it needs in meta (step 2)
 CREATE ROLE qala_app LOGIN PASSWORD '...';
 ```
 
-`qala_mgmt` rolleri ve veritabanlarını yönetir; bilgileri yalnızca operatörün kabuğunda durur, servisin
-ortamına konmaz. Sızan bir servis ortamı proje verilerine yine ulaştırır (ana anahtar login parolalarını
-açar), ama rol / veritabanı oluşturma ve küme yönetimi yetkisi vermez.
+`qala_mgmt` manages roles and databases; its credentials live only in the operator's shell and are not put into
+the service's environment. A leaked service environment still reaches project data (the master key decrypts the
+login passwords), but it gives no privilege to create roles / databases or manage the cluster.
 
-Vektör arama (isteğe bağlı) için pgvector paketi kurulur (`apt install postgresql-19-pgvector`); eklenti
-superuser ister, proje başına kurulumu [docs/vector.md](vector.md) anlatır.
+For vector search (optional), install the pgvector package (`apt install postgresql-19-pgvector`); the extension
+needs a superuser, and per-project setup is described in [docs/vector.md](vector.md).
 
-PostgreSQL portunu internete açmayın; yalnızca Qala'nın makinesinden erişilebilsin.
+Do not expose the PostgreSQL port to the internet; it should be reachable only from Qala's machine.
 
-## 2. Derleme ve kurulum
+## 2. Build and install
 
 ```powershell
 cargo build --release --locked -p qala-cli     # target/release/qala(.exe)
 ```
 
-Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
+Environment variables (if kept in a file, only the service account should be able to read it):
 
-| Değişken | Anlamı |
+| Variable | Meaning |
 |---|---|
-| `QALA_META_URL` | CLI komutları: `postgres://qala_mgmt:...@localhost:5432/qala_meta`; `qala serve`: aynı adres `qala_app` ile |
-| `QALA_ADMIN_URL` | `qala_mgmt`, `.../postgres` veritabanı; yalnızca CLI kullanır, `qala serve` istemez |
-| `QALA_MASTER_KEY_FILE` | Ana anahtar dosyası (önerilen): her satır `<sürüm> <32 baytın base64'ü>`, `#` yorum. En yüksek sürüm etkindir; diğerleri rotasyon için yüklü kalır. `qala master-key generate 1 > /etc/qala/master.keys`, sonra `chmod 600`. **Kaybı, proje sırlarının kaybıdır**: yedekleyin |
-| `QALA_MASTER_KEY` | Dosya yerine tek anahtar: 32 baytın base64'ü (`openssl rand -base64 32`); sürümü `QALA_MASTER_KEY_ID` (varsayılan 1). `QALA_MASTER_KEY_FILE` ile birlikte verilemez |
-| `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa veya ağ üzerindeki `QALA_META_URL` / `QALA_ADMIN_URL` `sslmode=verify-full` değilse sunucu başlamaz (loopback ve Unix soketi muaf) |
-| `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
-| `QALA_PROJECT_RPS` | Data API'de proje başına saniyede istek, süreç başına (varsayılan 200, patlama payı iki katı; `0`: sınır yok). Aşan istek `429` + `Retry-After` alır |
-| `QALA_STORAGE_DIR` | Storage dosyalarının dizini (`<dizin>/<proje>/<nesne id>`). Verilmezse Storage uçları kapalı (`404`). Tek düğüm içindir: birden çok kopya aynı dizini (paylaşılan disk) görmeli. Yedeğe veritabanıyla birlikte alınmalı |
-| `QALA_PUBLIC_URL` | Sunucunun dışarıdan görünen kökü (`https://api.ornek.com`, yol yok). OAuth dönüş adresi bundan kurulur; verilmezse OAuth uçları kapalı (`404`). Ayrıntı: [oauth.md](oauth.md) |
-| `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhook'lar http'ye ve yerel / özel ağ adreslerine de gider. **Yalnızca geliştirme**: prodüksiyonda (`QALA_ENV=production`) sunucu başlamaz. Webhook işçisi her `qala serve` sürecinde çalışır; giden https trafiğine izin verilmeli |
-| `QALA_STORAGE_MAX_BYTES` | Tek dosyanın üst sınırı (varsayılan 50 MiB); bucket'ın `max_bytes`'ı daha küçükse o geçerli. İstek zaman aşımı 30 sn olduğu için büyük dosyalar yavaş bağlantıda kesilebilir |
-| `QALA_CLAMAV` | `host:port`: yüklemeler ClamAV (`clamd`) ile taranır; zararlı `422`, tarayıcıya ulaşılamazsa `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` varsayılan 30 |
-| `QALA_SCAN` | `eicar`: yalnızca test dizesini tanıyan yerel tarayıcı (geliştirme); üretimde reddedilir |
+| `QALA_META_URL` | CLI commands: `postgres://qala_mgmt:...@localhost:5432/qala_meta`; `qala serve`: the same address with `qala_app` |
+| `QALA_ADMIN_URL` | `qala_mgmt`, the `.../postgres` database; used only by the CLI, `qala serve` does not need it |
+| `QALA_MASTER_KEY_FILE` | Master key file (recommended): each line is `<version> <base64 of 32 bytes>`, `#` starts a comment. The highest version is active; the others stay loaded for rotation. `qala master-key generate 1 > /etc/qala/master.keys`, then `chmod 600`. **Losing it means losing the project secrets**: back it up |
+| `QALA_MASTER_KEY` | A single key instead of a file: base64 of 32 bytes (`openssl rand -base64 32`); its version is `QALA_MASTER_KEY_ID` (default 1). Cannot be combined with `QALA_MASTER_KEY_FILE` |
+| `QALA_ENV` | `production`: the server will not start if `QALA_CORS_ORIGINS` is missing, or if a networked `QALA_META_URL` / `QALA_ADMIN_URL` is not `sslmode=verify-full` (loopback and Unix sockets are exempt) |
+| `QALA_CORS_ORIGINS` | `https://myapp.com,https://www.myapp.com` (comma separated; no path, `*` or trailing `/`) |
+| `QALA_PROJECT_RPS` | Data API requests per second per project, per process (default 200, burst allowance twice that; `0`: no limit). Requests over the limit get `429` + `Retry-After` |
+| `QALA_STORAGE_DIR` | Directory for Storage files (`<dir>/<project>/<object id>`). If unset, the Storage endpoints are off (`404`). Meant for a single node: multiple replicas must see the same directory (shared disk). Back it up together with the database |
+| `QALA_PUBLIC_URL` | The server's externally visible root (`https://api.example.com`, no path). The OAuth callback URL is built from it; if unset, the OAuth endpoints are off (`404`). Details: [oauth.md](oauth.md) |
+| `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhooks may also go to http and to local / private network addresses. **Development only**: in production (`QALA_ENV=production`) the server will not start. The webhook worker runs in every `qala serve` process; outbound https traffic must be allowed |
+| `QALA_STORAGE_MAX_BYTES` | Upper limit for a single file (default 50 MiB); if the bucket's `max_bytes` is smaller, that applies. The request timeout is 30 s, so large files may be cut off on slow connections |
+| `QALA_CLAMAV` | `host:port`: uploads are scanned with ClamAV (`clamd`); malicious `422`, scanner unreachable `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` defaults to 30 |
+| `QALA_SCAN` | `eicar`: a local scanner that recognizes only the test string (development); rejected in production |
 
 ```powershell
-qala doctor                        # ortam, bağlantı ve rol yetkilerini denetler; eksikse ne yapılacağını yazar
-qala migrate                       # sonra aşağıdaki grant'ler
-qala project create uygulamam      # "proje 1 hazır"
+qala doctor                        # checks environment, connections and role privileges; says what to fix
+qala migrate                       # then the grants below
+qala project create myapp          # "project 1 ready"
 qala db push 1 schema.sql
-qala keys create 1                 # qala_pk_v1_1_... → istemciye
-qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_... → yalnızca kendi sunucunuza (RLS'yi atlar)
-qala keys revoke qala_pk_v1_1_...  # sızan anahtarı kapatır (en geç 60 sn); anahtar elde yoksa --id
-qala secrets scan .                # dağıtımdan önce: dosyalarda sk anahtarı var mı
-qala usage 1 --days 7              # günlük rest / auth / 429 sayıları (UTC)
-qala project upgrade 1          # sonraki sürümlerde, mevcut projeler için
-qala project cors 1 https://uygulamam.com   # yalnızca bu projeye; --clear ile QALA_CORS_ORIGINS'e döner
-qala serve --listen 127.0.0.1:8080   # QALA_META_URL qala_app ile, QALA_ADMIN_URL yok
+qala keys create 1                 # qala_pk_v1_1_... → to the client
+qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_... → only to your own server (bypasses RLS)
+qala keys revoke qala_pk_v1_1_...  # disables a leaked key (within 60 s); use --id if you no longer have the key
+qala secrets scan .                # before deploying: is there an sk key in the files?
+qala usage 1 --days 7              # daily rest / auth / 429 counts (UTC)
+qala project upgrade 1          # in later versions, for existing projects
+qala project cors 1 https://myapp.com   # for this project only; --clear falls back to QALA_CORS_ORIGINS
+qala serve --listen 127.0.0.1:8080   # QALA_META_URL with qala_app, no QALA_ADMIN_URL
 ```
 
-`qala migrate`'ten sonra, `qala_meta`'da `qala_mgmt` olarak (yeni sürüm meta'ya tablo eklerse sürüm
-notu ek grant'i yazar):
+After `qala migrate`, as `qala_mgmt` in `qala_meta` (if a new version adds tables to meta, its release notes list
+the extra grants):
 
 ```sql
 GRANT CONNECT ON DATABASE qala_meta TO qala_app;
@@ -85,62 +85,63 @@ GRANT SELECT ON oauth_providers TO qala_app;
 GRANT SELECT, INSERT, DELETE ON oauth_states, oauth_codes TO qala_app;
 ```
 
-`sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya
-yerleştirin. Planlı değişimde örtüşme (en çok 24 saat) eski ve yeni anahtarın birlikte çalışmasını sağlar.
+If an `sk` key leaks: `qala keys rotate <key> --overlap-hours 0` (or `revoke`), then put the new key on the
+server. For a planned change, the overlap (at most 24 hours) lets the old and new keys work side by side.
 
-## 3. HTTPS: Caddy (sertifika otomatik)
+## 3. HTTPS: Caddy (automatic certificates)
 
 ```
-api.uygulamam.com {
+api.myapp.com {
     reverse_proxy 127.0.0.1:8080
 }
 ```
 
-## 4. Servis olarak çalıştırma
+## 4. Running as a service
 
 **Linux (systemd)**, `/etc/systemd/system/qala.service`:
 
 ```ini
 [Service]
 ExecStart=/usr/local/bin/qala serve --listen 127.0.0.1:8080
-# yalnızca QALA_META_URL (qala_app), QALA_MASTER_KEY_FILE, QALA_ENV, QALA_CORS_ORIGINS
+# only QALA_META_URL (qala_app), QALA_MASTER_KEY_FILE, QALA_ENV, QALA_CORS_ORIGINS
 EnvironmentFile=/etc/qala/env
 User=qala
 Restart=on-failure
 ```
 
-**Windows:** [NSSM](https://nssm.cc) ile (`nssm install qala C:\qala\qala.exe serve --listen 127.0.0.1:8080`,
-ortam değişkenlerini `nssm set qala AppEnvironmentExtra ...` ile verin) ya da Görev Zamanlayıcı'da
-"başlangıçta çalıştır" görevi.
+**Windows:** with [NSSM](https://nssm.cc) (`nssm install qala C:\qala\qala.exe serve --listen 127.0.0.1:8080`,
+set the environment variables with `nssm set qala AppEnvironmentExtra ...`) or a "run at startup" task in Task
+Scheduler.
 
-## 5. Ana anahtar rotasyonu
+## 5. Master key rotation
 
-Ana anahtar yalnızca proje veri anahtarlarını (DEK) sarar. Rotasyon her DEK'i yeni anahtarla yeniden
-sarar; proje sırları (login şifreleri, JWT imza anahtarları) yeniden şifrelenmez, kesinti olmaz.
+The master key only wraps the project data keys (DEKs). Rotation rewraps every DEK with the new key; project
+secrets (login passwords, JWT signing keys) are not re-encrypted, so there is no downtime.
 
 ```sh
-qala master-key generate 2 >> /etc/qala/master.keys   # dosyada artık 1 ve 2 var; 2 etkin
-# 1) Tüm qala serve kopyalarını yeniden başlatın: yeni sırlar 2 ile sarılır, eskiler 1 ile çözülür.
-qala master-key rotate                                 # QALA_META_URL qala_mgmt ile; tekrar çalıştırılabilir
-qala master-key status                                 # "sürüm 1: 0 sır (yüklü, kullanılmıyor)"
-# 2) Sürüm 1'in satırını dosyadan silin (yedeğini ayrı saklayın), sunucuları yeniden başlatın.
+qala master-key generate 2 >> /etc/qala/master.keys   # the file now has 1 and 2; 2 is active
+# 1) Restart every qala serve replica: new secrets are wrapped with 2, old ones decrypted with 1.
+qala master-key rotate                                 # QALA_META_URL with qala_mgmt; safe to rerun
+qala master-key status                                 # "version 1: 0 secrets (loaded, unused)"
+# 2) Delete version 1's line from the file (keep a separate backup of it), restart the servers.
 ```
 
-- Sıra önemli: sunucular yeni halkayla başlamadan `rotate` çalıştırılırsa, eski halkalı sunucu yeniden
-  sarılmış satırları çözemez (`ana anahtar sürümü 2 yüklü değil`).
-- `rotate` her partiyi (varsayılan 500 satır, `--batch`) ayrı transaction'da yazar. Eski anahtar yanlış
-  yüklenmişse ilk çözülemeyen satırda durur; o parti geri alınır, önceki partiler kalır.
-- `qala doctor`, halkada olmayan bir sürümle sarılı sır varsa hata, eski sürümde sır kalmışsa uyarı verir.
+- Order matters: if `rotate` runs before the servers start with the new ring, a server with the old ring cannot
+  decrypt the rewrapped rows (`master key version 2 is not loaded`).
+- `rotate` writes each batch (default 500 rows, `--batch`) in its own transaction. If the old key was loaded
+  wrongly, it stops at the first row it cannot decrypt; that batch rolls back, earlier batches stay.
+- `qala doctor` reports an error if any secret is wrapped with a version not in the ring, and a warning if
+  secrets remain on an old version.
 
-## Bilinen sınırlar
+## Known limits
 
-- Giriş sınırı süreç içidir: tek kopya çalıştırın.
-- IP sınırı (parola / token uçları, proje ve IP başına dakikada 30) süreç içidir. İstemci IP'si
-  `X-Forwarded-For`'dan yalnızca aynı makinedeki (loopback) vekilden okunur. Caddy bunu kendisi ekler;
-  nginx'te `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` gerekir, yoksa herkes tek IP sayılır.
-- Yedekleme: proje başına `qala backup create` (bkz. [backup.md](backup.md)); meta veritabanı için `pg_dump` (sürümü sunucuyla aynı olmalı) ve ana anahtar dosyası (rotasyonda eski sürümler dahil, yedek ondan eskiyse). Storage dosyalarının da yedeğe girmesi için CLI'ya sunucuyla aynı `QALA_STORAGE_DIR` verin.
-- Çıkışta access token'ı kapatan `tv` önbelleği süreç içidir ve 15 sn'de tazelenir: birden çok kopyada bir kopyadaki çıkış diğerlerinde en geç 15 sn sonra etkili olur.
-- Yeni binary kurulunca önce `qala migrate` (yeni meta kolonları olmadan tarayıcı çağrıları reddedilir).
-- Qala yeni sürümde tenant nesneleri (ör. `auth.*` fonksiyonları) ekleyebilir. Yeni binary'yi kurduktan sonra her etkin proje için
-  bir kez `qala project upgrade <id>` çalıştırın (tekrar çalıştırılabilir, kullanıcı tablolarına dokunmaz); yapılmazsa
-  ilgili özellik (ör. çıkış, parola değiştirme) eski projelerde hata verir.
+- The sign-in limit is in-process: run a single replica.
+- The IP limit (password / token endpoints, 30 per minute per project and IP) is in-process. The client IP is
+  read from `X-Forwarded-For` only when the proxy is on the same machine (loopback). Caddy adds it itself;
+  nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, otherwise everyone counts as one IP.
+- Backups: `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same `QALA_STORAGE_DIR` as the server.
+- The `tv` cache that invalidates access tokens on sign out is in-process and refreshed every 15 s: with several replicas, a sign out on one replica takes effect on the others within 15 s.
+- After installing a new binary, run `qala migrate` first (without the new meta columns, browser calls are rejected).
+- A new Qala version may add tenant objects (e.g. `auth.*` functions). After installing the new binary, run
+  `qala project upgrade <id>` once for every active project (safe to rerun, does not touch user tables);
+  otherwise the related feature (e.g. sign out, password change) fails on older projects.

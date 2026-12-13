@@ -1,9 +1,9 @@
-//! Outbox (`pending_ops`) ve geri dönüşüm kutusu sorguları.
+//! Outbox (`pending_ops`) and recycle bin queries.
 //!
-//! İşi `qala-jobs` işçisi yürütür; burada yalnızca kuyruğun kendisi var. Bir iş `FOR UPDATE SKIP
-//! LOCKED` ile kiralanır (`locked_until`); işçi çökerse kira dolar ve iş başkasına geçer. Her
-//! kiralama `attempts`'i artırır, bu sayı aynı zamanda kiranın sahiplik kanıtıdır: süresi dolup
-//! başkasına geçmiş bir iş eski sahibi tarafından tamamlanamaz.
+//! The `qala-jobs` worker runs the jobs; only the queue itself lives here. A job is leased with
+//! `FOR UPDATE SKIP LOCKED` (`locked_until`); if the worker crashes the lease expires and the job
+//! moves to someone else. Every lease increments `attempts`, and that number also proves lease
+//! ownership: a job whose lease expired and moved on cannot be completed by its old owner.
 
 use std::fmt;
 use std::time::Duration;
@@ -14,18 +14,18 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use crate::error::DbError;
 use crate::meta::{MetaDb, ProjectStatus};
 
-/// Uzlaştırıcının lider kilidi (iki tamsayılı anahtar uzayı: proje kilitleriyle çakışmaz).
+/// The reconciler's leader lock (two-integer key space: does not clash with project locks).
 const LEADER_LOCK: (i32, i32) = (0x71_61_6c_61, 1);
-/// Hata metninin saklanan en çok uzunluğu.
+/// Maximum stored length of an error message.
 const ERROR_MAX: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpKind {
-    /// Rolleri ve `p_<id>` veritabanını kurar (`provisioning` → `active`).
+    /// Creates the roles and the `p_<id>` database (`provisioning` → `active`).
     Provision,
-    /// Veritabanını ve rolleri siler (`deleting` → `deleted`).
+    /// Drops the database and roles (`deleting` → `deleted`).
     Deprovision,
-    /// Tenant sistem migration'larını uygular (`active` → `warming` → `active`).
+    /// Applies the tenant system migrations (`active` → `warming` → `active`).
     Migrate,
 }
 
@@ -43,7 +43,9 @@ impl OpKind {
             "provision" => Ok(Self::Provision),
             "deprovision" => Ok(Self::Deprovision),
             "migrate" => Ok(Self::Migrate),
-            _ => Err(DbError::Inconsistent("pending_ops.kind bilinmeyen değer")),
+            _ => Err(DbError::Inconsistent(
+                "pending_ops.kind has an unknown value",
+            )),
         }
     }
 }
@@ -54,21 +56,21 @@ impl fmt::Display for OpKind {
     }
 }
 
-/// id, tür, proje, deneme, hak, dead-letter, son hata, kalan saniye.
+/// id, kind, project, attempts, max attempts, dead-letter, last error, seconds left.
 type OpRow = (i64, String, i64, i32, i32, bool, Option<String>, i64);
 
-/// Kiralanmış iş.
+/// A leased job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Op {
     pub id: i64,
     pub kind: OpKind,
     pub project: ProjectId,
-    /// Bu kiralama dahil deneme sayısı.
+    /// Number of attempts, this lease included.
     pub attempts: i32,
     pub max_attempts: i32,
 }
 
-/// Kuyruktaki iş (listeleme için).
+/// A queued job (for listing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpInfo {
     pub id: i64,
@@ -78,32 +80,32 @@ pub struct OpInfo {
     pub max_attempts: i32,
     pub dead: bool,
     pub last_error: Option<String>,
-    /// Sonraki denemeye kalan saniye (geçmişse 0).
+    /// Seconds until the next attempt (0 if past).
     pub due_in_secs: i64,
 }
 
-/// Proje listesi satırı.
+/// A project list row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub id: ProjectId,
     pub slug: String,
     pub status: ProjectStatus,
-    /// `soft_deleted` iken kalıcı silmeye kalan saniye.
+    /// While `soft_deleted`, the seconds left until permanent deletion.
     pub deletes_in_secs: Option<i64>,
 }
 
-/// Uzlaştırıcının bir turda yaptıkları.
+/// What the reconciler did in one round.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Reconciled {
-    /// Süresi dolup silme akışına devredilen projeler.
+    /// Projects whose time ran out and were handed to the delete flow.
     pub expired: u64,
-    /// İşi olmayan yarım projeler için yeniden kuyruğa eklenen işler.
+    /// Jobs requeued for half-finished projects that had no job.
     pub requeued: u64,
-    /// Tenant şeması geride kalan projeler için eklenen `migrate` işleri.
+    /// `migrate` jobs added for projects with an outdated tenant schema.
     pub outdated: u64,
 }
 
-/// Uzlaştırıcı liderliği; düşürülünce (bağlantı kapanınca) kilit bırakılır.
+/// Reconciler leadership; the lock is released on drop (when the connection closes).
 #[derive(Debug)]
 pub struct LeaderLock {
     _conn: PgConnection,
@@ -136,7 +138,7 @@ fn truncate(s: &str) -> &str {
     &s[..end]
 }
 
-/// `attempts`. denemeden sonraki bekleme: 2^n saniye, en çok 10 dakika.
+/// Wait after attempt number `attempts`: 2^n seconds, at most 10 minutes.
 pub fn backoff(attempts: i32) -> Duration {
     let exp = u32::try_from(attempts.clamp(1, 10)).unwrap_or(10);
     Duration::from_secs((1u64 << exp).min(600))
@@ -147,11 +149,11 @@ fn secs(d: Duration) -> f64 {
 }
 
 fn project_id(id: i64) -> Result<ProjectId, DbError> {
-    ProjectId::new(id).ok_or(DbError::Inconsistent("project_id pozitif değil"))
+    ProjectId::new(id).ok_or(DbError::Inconsistent("project_id is not positive"))
 }
 
 impl MetaDb {
-    /// İşi kuyruğa ekler; aynı türden canlı iş varsa eklemez (`false`).
+    /// Queues a job; does nothing if a live job of the same kind exists (`false`).
     pub async fn enqueue_op(&self, kind: OpKind, project: ProjectId) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let added = enqueue_in(&mut tx, kind, project).await?;
@@ -159,8 +161,8 @@ impl MetaDb {
         Ok(added)
     }
 
-    /// Zamanı gelmiş, kimsenin kiralamadığı (veya kirası dolmuş) bir işi kiralar.
-    /// `project` verilirse yalnızca o projenin işine bakar.
+    /// Leases a due job that no one holds (or whose lease expired).
+    /// With `project`, only that project's jobs are considered.
     pub async fn claim_op(
         &self,
         lease: Duration,
@@ -197,7 +199,7 @@ impl MetaDb {
         .transpose()
     }
 
-    /// Kiralanmış işi siler. Kira bu arada başkasına geçtiyse `false`.
+    /// Deletes a leased job. `false` if the lease has meanwhile moved to someone else.
     pub async fn complete_op(&self, op: &Op) -> Result<bool, DbError> {
         let done = sqlx::query("DELETE FROM pending_ops WHERE id = $1 AND attempts = $2")
             .bind(op.id)
@@ -207,8 +209,8 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Başarısız denemeyi yazar: hak kaldıysa geri çekilmeyle yeniden kuyruğa, yoksa
-    /// dead-letter'a. Dead-letter'a düştüyse `true`.
+    /// Records a failed attempt: requeued with backoff if attempts remain, otherwise moved to
+    /// dead-letter. `true` if it went to dead-letter.
     pub async fn fail_op(&self, op: &Op, error: &str) -> Result<bool, DbError> {
         let dead = op.attempts >= op.max_attempts;
         sqlx::query(
@@ -227,7 +229,7 @@ impl MetaDb {
         Ok(dead)
     }
 
-    /// Tüm işler (dead-letter dahil), en eskisi önce.
+    /// All jobs (dead-letter included), oldest first.
     pub async fn list_ops(&self) -> Result<Vec<OpInfo>, DbError> {
         let rows: Vec<OpRow> = sqlx::query_as(
             "SELECT id, kind, project_id, attempts, max_attempts, dead, last_error,
@@ -254,8 +256,8 @@ impl MetaDb {
             .collect()
     }
 
-    /// Dead-letter'daki işi hakları sıfırlanmış olarak kuyruğa döndürür. Aynı türden canlı iş
-    /// varsa veya iş dead-letter'da değilse `false`.
+    /// Returns a dead-letter job to the queue with its attempts reset. `false` if a live job of
+    /// the same kind exists or the job is not in dead-letter.
     pub async fn retry_op(&self, id: i64) -> Result<bool, DbError> {
         let done = sqlx::query(
             "UPDATE pending_ops o
@@ -272,8 +274,8 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Projeyi geri dönüşüm kutusuna taşır (`active` → `soft_deleted`). Çalışan sunucular en
-    /// geç bir dakika içinde havuzu kapatır ve 410 döner. `false`: proje yok veya etkin değil.
+    /// Moves the project to the recycle bin (`active` → `soft_deleted`). Running servers close
+    /// the pool within a minute and return 410. `false`: the project is missing or not active.
     pub async fn soft_delete_project(
         &self,
         id: ProjectId,
@@ -292,7 +294,7 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Geri dönüşüm kutusundaki projeyi geri alır (`soft_deleted` → `active`).
+    /// Restores a project from the recycle bin (`soft_deleted` → `active`).
     pub async fn restore_project(&self, id: ProjectId) -> Result<bool, DbError> {
         let done = sqlx::query(
             "UPDATE projects SET status = 'active', delete_after = NULL, updated_at = now()
@@ -304,8 +306,9 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Projeyi hemen silme akışına alır (`deleting` + silme işi, tek transaction). Etkin, geri
-    /// dönüşüm kutusunda veya kurulumu yarım projeler için; kurulum işi varsa iptal edilir.
+    /// Moves the project straight into the delete flow (`deleting` + a delete job, one
+    /// transaction). For active, recycle-bin or half-provisioned projects; a provision job, if
+    /// any, is cancelled.
     pub async fn delete_project_now(&self, id: ProjectId) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let done = sqlx::query(
@@ -327,11 +330,11 @@ impl MetaDb {
         Ok(true)
     }
 
-    /// Silinmemiş projeler (`deleted` hariç), kimliğe göre.
+    /// Projects not deleted (excluding `deleted`), by id.
     pub async fn list_projects(&self) -> Result<Vec<ProjectInfo>, DbError> {
         let rows: Vec<(i64, String, String, Option<i64>)> = sqlx::query_as(
             "SELECT id, slug, status,
-                    -- greatest() NULL'ı yok sayar; silinmesi planlanmamış projede NULL kalmalı.
+                    -- greatest() ignores NULL; must stay NULL if no deletion is scheduled.
                     CASE WHEN delete_after IS NOT NULL
                          THEN greatest(0, ceil(extract(epoch FROM delete_after - now())))::bigint
                     END
@@ -351,7 +354,7 @@ impl MetaDb {
             .collect()
     }
 
-    /// Verilen projelerden etkin olmayanlar (yok sayılanlar dahil): havuzu kapatılmalı.
+    /// Those of the given projects that are not active (missing ones included): close their pools.
     pub async fn inactive_projects(&self, ids: &[ProjectId]) -> Result<Vec<ProjectId>, DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -369,14 +372,14 @@ impl MetaDb {
             .collect())
     }
 
-    /// Uzlaştırıcı turu (lider çalıştırır):
-    /// - süresi dolan `soft_deleted` projeler `deleting` olur ve silme işi eklenir;
-    /// - işi hiç olmayan (dead-letter dahil) `provisioning` / `deleting` projelere iş eklenir
-    ///   (outbox öncesi açılmış kayıtlar, elle değiştirilmiş durumlar);
-    /// - `schema_version`'ı `tenant_version`'dan küçük etkin projelere `migrate` işi eklenir
-    ///   (yeni sürüm dağıtılınca eski projeler böyle güncellenir).
+    /// One reconciler round (run by the leader):
+    /// - expired `soft_deleted` projects become `deleting` and a delete job is added;
+    /// - `provisioning` / `deleting` projects with no job at all (dead-letter included) get a job
+    ///   (records created before the outbox, manually changed states);
+    /// - active projects whose `schema_version` is below `tenant_version` get a `migrate` job
+    ///   (this is how old projects are updated when a new version ships).
     ///
-    /// `grace`: bu süreden yeni kayıtlar atlanır (işi az önce yazılıyor olabilir).
+    /// `grace`: records newer than this are skipped (their job may be being written).
     pub async fn reconcile(
         &self,
         grace: Duration,
@@ -426,7 +429,7 @@ impl MetaDb {
         })
     }
 
-    /// Uzlaştırıcı liderliğini dener; başka süreç lider ise `None`.
+    /// Tries to take reconciler leadership; `None` if another process is the leader.
     pub async fn try_leader_lock(&self) -> Result<Option<LeaderLock>, DbError> {
         let mut conn = self.pool().acquire().await?.detach();
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")

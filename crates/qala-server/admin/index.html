@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Qala yönetim</title>
+<title>Qala admin</title>
 <link rel="stylesheet" href="admin/app.css">
 <script src="admin/app.js" defer></script>
 </head>
@@ -12,20 +12,20 @@
 <header>
   <strong>Qala</strong> <span id="project"></span>
   <nav id="nav" hidden>
-    <button data-tab="overview">Genel</button>
-    <button data-tab="tables">Tablolar</button>
-    <button data-tab="users">Kullanıcılar</button>
-    <button data-tab="forms">Formlar</button>
+    <button data-tab="overview">Overview</button>
+    <button data-tab="tables">Tables</button>
+    <button data-tab="users">Users</button>
+    <button data-tab="forms">Forms</button>
   </nav>
-  <button id="logout" hidden>Çıkış</button>
+  <button id="logout" hidden>Log out</button>
 </header>
 <main id="main">
   <section id="login">
-    <h1>Yönetim paneli</h1>
-    <p>Projenin gizli anahtarını (<code>qala_sk_…</code>) girin. Anahtar yalnızca bu sekmede tutulur, sekme kapanınca silinir.</p>
+    <h1>Admin panel</h1>
+    <p>Enter the project's secret key (<code>qala_sk_…</code>). The key is kept only in this tab and is cleared when the tab closes.</p>
     <form id="login-form">
       <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="qala_sk_..." required>
-      <button type="submit">Gir</button>
+      <button type="submit">Sign in</button>
     </form>
     <p id="login-error" class="error"></p>
   </section>

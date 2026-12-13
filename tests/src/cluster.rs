@@ -1,6 +1,7 @@
-//! Çok düğüm: aynı meta'yı paylaşan iki `Auth` (iki sunucu süreci gibi). Anahtar iptali ve çıkış
-//! `qala_cluster` kanalıyla diğer düğümün önbelleğine TTL'den önce ulaşır; giriş deneme sınırı
-//! iki düğümde ortaktır; düğümler kalp atışıyla görünür, kapanınca kaydı silinir.
+//! Multiple nodes: two `Auth`s sharing the same meta (like two server processes). Key revocation
+//! and logout reach the other node's cache through the `qala_cluster` channel before the TTL;
+//! the login attempt limit is shared by both nodes; nodes are visible via heartbeats and their
+//! rows are removed on shutdown.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use tokio::sync::watch;
 use crate::auth::{Stack, call};
 use crate::support::admin_or_skip;
 
-const PW: &str = "kume-testi-uzun-parola-42";
+const PW: &str = "cluster-test-long-password-42";
 
 fn node(st: &Stack, shared: bool) -> Arc<Auth> {
     let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
@@ -28,7 +29,7 @@ fn node(st: &Stack, shared: bool) -> Arc<Auth> {
     )
 }
 
-/// `want` dönene kadar (en çok 5 sn) tekrar dener; TTL'ler (15 / 60 sn) bundan uzun.
+/// Retries until `want` comes back (at most 5 s); the TTLs (15 / 60 s) are longer than that.
 async fn eventually(app: &Router, uri: &str, key: &str, bearer: Option<&str>, want: StatusCode) {
     let start = Instant::now();
     loop {
@@ -38,7 +39,7 @@ async fn eventually(app: &Router, uri: &str, key: &str, bearer: Option<&str>, wa
         }
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "{uri}: {s} {body}, beklenen {want}"
+            "{uri}: {s} {body}, expected {want}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -56,18 +57,18 @@ async fn caches_follow_other_nodes_and_limits_are_shared() {
         qala_server::router(a.clone()),
         qala_server::router(b.clone()),
     );
-    // Dinleyiciler bağlansın.
+    // Let the listeners connect.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let (_, key) = st.key_of(p, KeyKind::Publishable, None).await;
     let url = |s: &str| format!("/p/{}/v1/auth/{s}", p.get());
-    let creds = json!({"email": "kume@ornek.com", "password": PW});
+    let creds = json!({"email": "cluster@example.com", "password": PW});
     let (s, signed) = call(&app_a, "POST", &url("signup"), &key, None, creds.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{signed}");
     let access = signed["access_token"].as_str().unwrap();
     let refresh = signed["refresh_token"].as_str().unwrap();
 
-    // B, kullanıcının sürümünü önbelleğe alır; A'daki çıkış B'de TTL'den (15 sn) önce geçerli.
+    // B caches the user's version; a logout on A takes effect on B before the TTL (15 s).
     let (s, _) = call(&app_b, "GET", &url("user"), &key, Some(access), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
     a.logout(p, refresh).await.unwrap();
@@ -80,23 +81,23 @@ async fn caches_follow_other_nodes_and_limits_are_shared() {
     )
     .await;
 
-    // Giriş deneme sınırı iki düğümde ortak: düğümler arasında dağılan 5 yanlış denemeden sonra
-    // 6. deneme hangi düğüme gelirse gelsin 429 (süreç içi sayaçlarda her düğüm 3 görürdü).
-    let wrong = json!({"email": "kume@ornek.com", "password": "yanlis-parola-uzun-123"});
+    // The login attempt limit is shared by both nodes: after 5 wrong attempts spread across nodes
+    // the 6th gets 429 on whichever node (with in-process counters each node would see 3).
+    let wrong = json!({"email": "cluster@example.com", "password": "wrong-password-long-123"});
     let login = url("token?grant_type=password");
     for i in 0..5 {
         let app = if i % 2 == 0 { &app_a } else { &app_b };
         let (s, body) = call(app, "POST", &login, &key, None, wrong.clone()).await;
-        assert_ne!(s, StatusCode::TOO_MANY_REQUESTS, "deneme {i}: {body}");
+        assert_ne!(s, StatusCode::TOO_MANY_REQUESTS, "attempt {i}: {body}");
     }
     let (s, body) = call(&app_b, "POST", &login, &key, None, wrong.clone()).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    // Sayaç başka e-postayı etkilemez.
-    let other = json!({"email": "baska@ornek.com", "password": "yanlis-parola-uzun-123"});
+    // The counter does not affect another email.
+    let other = json!({"email": "other@example.com", "password": "wrong-password-long-123"});
     let (s, _) = call(&app_a, "POST", &login, &key, None, other).await;
     assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
 
-    // Anahtar iptali: B anahtarı önbelleğe almış (TTL 60 sn); iptal kanaldan hemen ulaşır.
+    // Key revocation: B has cached the key (TTL 60 s); revocation arrives at once via the channel.
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let users = format!("/p/{}/v1/admin/users", p.get());
     let (s, _) = call(&app_b, "GET", &users, &sk, None, Value::Null).await;
@@ -114,12 +115,13 @@ async fn caches_follow_other_nodes_and_limits_are_shared() {
         }
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "iptal ulaşmadı: {s}"
+            "revocation did not arrive: {s}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Kalp atışı: iki düğüm görünür, proje hız sınırı ikiye bölünür; kapanınca kayıtlar silinir.
+    // Heartbeat: both nodes are visible, the project rate limit is split in two; rows are removed
+    // on shutdown.
     let ha = tokio::spawn(a.clone().run_heartbeat(
         uuid::Uuid::now_v7(),
         "a".into(),

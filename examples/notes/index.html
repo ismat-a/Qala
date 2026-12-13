@@ -1,29 +1,29 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <meta charset="utf-8">
-<title>Qala notları</title>
-<!-- Karar noktası örneği: kayıt / giriş / çıkış + RLS altında kişisel notlar (ekle, düzenle, sil). Kurulum: examples/notes/README.md -->
+<title>Qala notes</title>
+<!-- Milestone example: sign up / sign in / sign out + personal notes under RLS (add, edit, delete). Setup: examples/notes/README.md -->
 <form id="auth">
-  <input name="email" type="email" placeholder="e-posta" autocomplete="username" required>
-  <input name="password" type="password" placeholder="parola (en az 15 karakter)" autocomplete="current-password" required>
-  <button name="mode" value="signup">Kayıt ol</button>
-  <button name="mode" value="token?grant_type=password">Giriş yap</button>
+  <input name="email" type="email" placeholder="email" autocomplete="username" required>
+  <input name="password" type="password" placeholder="password (at least 15 characters)" autocomplete="current-password" required>
+  <button name="mode" value="signup">Sign up</button>
+  <button name="mode" value="token?grant_type=password">Sign in</button>
 </form>
 <div id="app" hidden>
   <form id="add">
-    <input name="body" placeholder="yeni not" required>
-    <button>Ekle</button>
+    <input name="body" placeholder="new note" required>
+    <button>Add</button>
   </form>
-  <button id="logout">Çıkış</button>
+  <button id="logout">Sign out</button>
 </div>
 <p id="msg" role="status"></p>
 <ul id="notes"></ul>
 <script>
 const API = "http://127.0.0.1:8080/p/1/v1";
-const KEY = "BURAYA_qala_pk_ANAHTARI"; // yalnızca pk; sk anahtarı tarayıcıya asla konmaz
+const KEY = "YOUR_qala_pk_KEY_HERE"; // pk only; never put the sk key in a browser
 let token = null;
 let refreshing = null;
-// Örnek için refresh token sessionStorage'da (sekme kapanınca gider). Gerçek uygulamada XSS riskini tartın.
+// For the example the refresh token is in sessionStorage (gone when the tab closes). Weigh the XSS risk in a real app.
 
 async function raw(path, opts, bearer) {
   const res = await fetch(API + path, {
@@ -36,13 +36,13 @@ async function raw(path, opts, bearer) {
   return body;
 }
 
-// Access token bitince (401) bir kez yenile ve isteği tekrarla; eş zamanlı istekler tek yenilemeyi paylaşır.
+// When the access token expires (401), refresh once and retry; concurrent requests share one refresh.
 async function qala(path, opts = {}) {
   try { return await raw(path, opts, token); }
   catch (e) {
     if (e.status !== 401 || !token) throw e;
     try { await (refreshing ??= renew().finally(() => (refreshing = null))); }
-    catch { signedOut("Oturum süresi doldu, yeniden giriş yapın."); throw e; }
+    catch { signedOut("Session expired, please sign in again."); throw e; }
     return raw(path, opts, token);
   }
 }
@@ -72,11 +72,11 @@ function signedOut(text = "") {
 
 function noteItem(n) {
   const li = document.createElement("li");
-  const edit = Object.assign(document.createElement("button"), { textContent: "Düzenle" });
-  const del = Object.assign(document.createElement("button"), { textContent: "Sil" });
+  const edit = Object.assign(document.createElement("button"), { textContent: "Edit" });
+  const del = Object.assign(document.createElement("button"), { textContent: "Delete" });
   const target = "/rest/notes?id=eq." + n.id;
   edit.onclick = () => change(async () => {
-    const body = prompt("Not", n.body);
+    const body = prompt("Note", n.body);
     if (body) await qala(target, { method: "PATCH", body: JSON.stringify({ body }) });
   });
   del.onclick = () => change(() => qala(target, { method: "DELETE" }));
@@ -97,7 +97,7 @@ $("auth").onsubmit = async (e) => {
   const f = new FormData(e.target);
   try {
     start(await raw("/auth/" + e.submitter.value, { method: "POST", body: JSON.stringify({ email: f.get("email"), password: f.get("password") }) }));
-    show("Giriş yapıldı: " + f.get("email"));
+    show("Signed in: " + f.get("email"));
     await load();
   } catch (err) { show(err.message); }
 };
@@ -112,10 +112,10 @@ $("add").onsubmit = (e) => {
 
 $("logout").onclick = async () => {
   try { await raw("/auth/logout", { method: "POST", body: JSON.stringify({ refresh_token: sessionStorage.rt }) }); } catch {}
-  signedOut("Çıkış yapıldı.");
+  signedOut("Signed out.");
 };
 
-// Sayfa yenilenince kayıtlı refresh token ile oturumu sürdür.
+// On page reload, resume the session with the stored refresh token.
 if (sessionStorage.rt) renew().then(load).catch(() => signedOut());
 </script>
 </html>

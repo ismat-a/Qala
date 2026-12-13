@@ -1,5 +1,5 @@
--- OAuth / OIDC kimlikleri: (sağlayıcı, sağlayıcıdaki kimlik) → kullanıcı. Kullanıcı silinince
--- kimlikleri de gider. Diğer roller tabloyu görmez; tek yol aşağıdaki fonksiyon.
+-- OAuth / OIDC identities: (provider, subject at the provider) → user. When a user is deleted,
+-- its identities go too. Other roles cannot see the table; the only way in is the function below.
 CREATE TABLE IF NOT EXISTS auth.identities (
     provider      text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,31}$'),
     subject       text NOT NULL CHECK (length(subject) BETWEEN 1 AND 255),
@@ -12,10 +12,11 @@ CREATE TABLE IF NOT EXISTS auth.identities (
 CREATE INDEX IF NOT EXISTS identities_user ON auth.identities (user_id);
 ALTER TABLE auth.identities ENABLE ROW LEVEL SECURITY;
 
--- Giriş ya da kayıt. Kimlik kayıtlıysa o kullanıcı (`created` false). Değilse ve e-posta başka bir
--- hesaba aitse `conflict` (otomatik bağlama yok: Qala e-posta doğrulamadığı için o hesabın sahibi
--- bilinmiyor, önceden açılmış hesapla ele geçirme olur). Hiçbiri değilse yeni kullanıcı; parola
--- özeti çağıranın ürettiği kullanılamaz bir parolanın özetidir.
+-- Sign in or sign up. If the identity is known, that user (`created` false). Otherwise, if the
+-- email belongs to another account, `conflict` (no automatic linking: Qala does not verify email,
+-- so the owner of that account is unknown and linking would allow takeover via a pre-registered
+-- account). Otherwise a new user; the password hash is the hash of an unusable password made by
+-- the caller.
 CREATE OR REPLACE FUNCTION auth.oauth_login(
     p_provider text, p_subject text, p_email text, p_password_hash text)
 RETURNS TABLE (user_id uuid, created boolean, conflict boolean)
@@ -45,7 +46,7 @@ $$;
 REVOKE ALL ON FUNCTION auth.oauth_login(text, text, text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth.oauth_login(text, text, text, text) TO {anon};
 
--- Kullanıcının bağlı sağlayıcıları (kendisi için).
+-- The user's linked providers (for the user themselves).
 CREATE OR REPLACE FUNCTION auth.my_identities()
 RETURNS TABLE (provider text, email text, created_at timestamptz, last_login_at timestamptz)
 LANGUAGE sql STABLE SECURITY DEFINER

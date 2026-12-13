@@ -1,4 +1,4 @@
-//! Idempotency-Key (Y16), proje hız sınırı ve kullanım sayaçları (Y15) uçtan uca.
+//! Idempotency-Key (Y16), the project rate limit and usage counters (Y15) end to end.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,29 +92,29 @@ async fn idempotency_key_replays_and_guards() {
             format!("Bearer {}", v["access_token"].as_str().unwrap())
         }
     };
-    let (ali, veli) = (
-        signup("ali@ornek.com").await,
-        signup("veli@ornek.com").await,
+    let (alice, bob) = (
+        signup("alice@example.com").await,
+        signup("bob@example.com").await,
     );
     let rest = format!("/p/{n}/v1/rest/notes");
     let h = |bearer: &'static str, key: &'static str| -> Vec<(&'static str, &'static str)> {
         vec![("authorization", bearer), ("idempotency-key", key)]
     };
-    let ali: &'static str = Box::leak(ali.into_boxed_str());
-    let veli: &'static str = Box::leak(veli.into_boxed_str());
+    let alice: &'static str = Box::leak(alice.into_boxed_str());
+    let bob: &'static str = Box::leak(bob.into_boxed_str());
     let with_key = |hs: Vec<(&'static str, &'static str)>| {
         let mut hs = hs;
         hs.push(("apikey", Box::leak(pk.clone().into_boxed_str())));
         hs
     };
 
-    // İlk istek işlenir, tekrarı aynı yanıtı döner ve satır bir kez yazılır.
+    // The first request is processed, a replay gets the same response and the row is written once.
     let (s1, h1, b1) = send(
         app,
         "POST",
         &rest,
-        &with_key(h(ali, "k-1")),
-        json!({"body": "bir"}),
+        &with_key(h(alice, "k-1")),
+        json!({"body": "one"}),
     )
     .await;
     assert_eq!(s1, StatusCode::CREATED, "{b1}");
@@ -123,8 +123,8 @@ async fn idempotency_key_replays_and_guards() {
         app,
         "POST",
         &rest,
-        &with_key(h(ali, "k-1")),
-        json!({"body": "bir"}),
+        &with_key(h(alice, "k-1")),
+        json!({"body": "one"}),
     )
     .await;
     assert_eq!(s2, StatusCode::CREATED);
@@ -134,19 +134,19 @@ async fn idempotency_key_replays_and_guards() {
         app,
         "GET",
         &rest,
-        &with_key(vec![("authorization", ali)]),
+        &with_key(vec![("authorization", alice)]),
         Value::Null,
     )
     .await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
 
-    // Aynı anahtar, farklı gövde: 422. Başka kullanıcı aynı anahtarı kendi adına kullanabilir.
+    // Same key, different body: 422. Another user may use the same key on their own behalf.
     let (s, _, _) = send(
         app,
         "POST",
         &rest,
-        &with_key(h(ali, "k-1")),
-        json!({"body": "iki"}),
+        &with_key(h(alice, "k-1")),
+        json!({"body": "two"}),
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
@@ -154,20 +154,20 @@ async fn idempotency_key_replays_and_guards() {
         app,
         "POST",
         &rest,
-        &with_key(h(veli, "k-1")),
-        json!({"body": "bir"}),
+        &with_key(h(bob, "k-1")),
+        json!({"body": "one"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(h3.get("idempotent-replay").is_none());
 
-    // Hatalı istek saklanmaz: aynı anahtarla düzeltilmiş istek işlenir.
-    let bad = format!("/p/{n}/v1/rest/yok");
+    // A failed request is not stored: a corrected request with the same key is processed.
+    let bad = format!("/p/{n}/v1/rest/missing");
     let (s, _, _) = send(
         app,
         "POST",
         &bad,
-        &with_key(h(ali, "k-2")),
+        &with_key(h(alice, "k-2")),
         json!({"body": "x"}),
     )
     .await;
@@ -176,19 +176,19 @@ async fn idempotency_key_replays_and_guards() {
         app,
         "POST",
         &bad,
-        &with_key(h(ali, "k-2")),
+        &with_key(h(alice, "k-2")),
         json!({"body": "x"}),
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Anahtarsız çağıranda (sk) sahip anahtar kimliğidir; başka istekle alınmış anahtar 422.
+    // For a caller without a user (sk) the owner is the key ID; a key held by another request: 422.
     let (sk_id, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let principal = format!("k:{sk_id}");
     assert_eq!(
         st.meta
             .db
-            .idempotency_begin(p, &principal, "k-3", b"baska istek")
+            .idempotency_begin(p, &principal, "k-3", b"other request")
             .await
             .unwrap(),
         Idempotency::Begun
@@ -199,7 +199,7 @@ async fn idempotency_key_replays_and_guards() {
         "POST",
         &rest,
         &[("apikey", sk), ("idempotency-key", "k-3")],
-        json!({"body": "servis"}),
+        json!({"body": "service"}),
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
@@ -213,25 +213,25 @@ async fn idempotency_key_replays_and_guards() {
         "POST",
         &rest,
         &[("apikey", sk), ("idempotency-key", "k-3")],
-        json!({"body": "servis"}),
+        json!({"body": "service"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
     let (s, _, _) = send(
         app,
         "DELETE",
-        &format!("{rest}?body=eq.servis"),
-        &[("apikey", sk), ("idempotency-key", "boşluk var")],
+        &format!("{rest}?body=eq.service"),
+        &[("apikey", sk), ("idempotency-key", "has space")],
         Value::Null,
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Süren istek (yanıtı henüz yazılmamış, aynı parmak izi): 409.
+    // A request in flight (response not written yet, same fingerprint): 409.
     let (s, _, _) = send(
         app,
         "DELETE",
-        &format!("{rest}?body=eq.servis"),
+        &format!("{rest}?body=eq.service"),
         &[("apikey", sk), ("idempotency-key", "k-4")],
         Value::Null,
     )
@@ -245,14 +245,14 @@ async fn idempotency_key_replays_and_guards() {
     let (s, _, _) = send(
         app,
         "DELETE",
-        &format!("{rest}?body=eq.servis"),
+        &format!("{rest}?body=eq.service"),
         &[("apikey", sk), ("idempotency-key", "k-4")],
         Value::Null,
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
 
-    // 24 saati geçen kayıt süpürülür.
+    // A record older than 24 hours is swept.
     sqlx::query("UPDATE idempotency_keys SET started_at = now() - interval '25 hours'")
         .execute(&mut meta)
         .await
@@ -280,7 +280,7 @@ async fn project_rate_limit_and_usage_counters() {
             send(
                 &app,
                 "GET",
-                &format!("/p/{}/v1/rest/yok", p.get()),
+                &format!("/p/{}/v1/rest/missing", p.get()),
                 &[("apikey", Box::leak(key.into_boxed_str()) as &str)],
                 Value::Null,
             )
@@ -292,7 +292,7 @@ async fn project_rate_limit_and_usage_counters() {
     let (s, h, body) = get(a, &ka).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(h.get("retry-after").is_some());
-    // Başka proje etkilenmez; auth uçları bu sınırda değil.
+    // Other projects are unaffected; auth endpoints are not under this limit.
     assert_eq!(get(b, &kb).await.0, StatusCode::NOT_FOUND);
     let (s, _) = call(
         &app,
@@ -300,14 +300,14 @@ async fn project_rate_limit_and_usage_counters() {
         &format!("/p/{}/v1/auth/token?grant_type=password", a.get()),
         &ka,
         None,
-        json!({"email": "yok@ornek.com", "password": PW}),
+        json!({"email": "nobody@example.com", "password": PW}),
     )
     .await;
     assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     assert_eq!(get(a, &ka).await.0, StatusCode::NOT_FOUND);
 
-    // Sayaçlar bellekte; flush sonrası meta'da.
+    // Counters are in memory; in meta after a flush.
     assert!(st.meta.db.usage(a, 1).await.unwrap().is_empty());
     assert!(auth.flush_usage().await.unwrap() >= 3);
     let usage = st.meta.db.usage(a, 1).await.unwrap();
@@ -315,7 +315,7 @@ async fn project_rate_limit_and_usage_counters() {
     assert_eq!(count("rest"), 3);
     assert_eq!(count("rate_limited"), 1);
     assert_eq!(count("auth"), 1);
-    // İkinci flush üstüne ekler.
+    // A second flush adds on top.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     assert_eq!(get(a, &ka).await.0, StatusCode::NOT_FOUND);
     auth.flush_usage().await.unwrap();

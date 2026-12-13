@@ -1,287 +1,287 @@
-# Qala Rust Varyantı — Proje Tasarımı
+# Qala Rust Variant: Project Design
 
-**Güncelleme:** 30 Kasım 2026 · Tek tasarım dokümanı: ürün tasarımı, Rust uygulaması ve v2.3 araştırma bulguları bir arada.
+**Updated:** 30 November 2026 · Single design document: product design, the Rust implementation and the v2.3 research findings in one place.
 
-## Özet
+## Summary
 
-**Qala** (çalışma adı, Azerbaycanca "kale"), PostgreSQL üzerine kurulan, tek binary olarak çalışan, ücretsiz ve açık kaynak bir backend platformudur. Geliştirici kendi sitesini birkaç satır SDK koduyla bağlar; auth, veri API'si, rate limit, realtime ve dosya depolama hazır gelir.
+**Qala** (working name, Azerbaijani for "fortress") is a free and open-source backend platform built on PostgreSQL that runs as a single binary. Developers connect their own site with a few lines of SDK code; auth, a data API, rate limiting, realtime and file storage come ready to use.
 
-Temel karar: **Rust ile yazılmış tek binary + tek bağımlılık olarak PostgreSQL.** Redis, Kong, ayrı auth servisi veya 10+ container yok.
+Core decision: **a single binary written in Rust + PostgreSQL as the only dependency.** No Redis, no Kong, no separate auth service and no 10+ containers.
 
-| Ölçüt | Hedef | Karşılaştırma |
+| Metric | Target | Comparison |
 | --- | --- | --- |
-| Çalışan süreç sayısı | 1 binary + PostgreSQL | Supabase self-host: 11-12 container |
-| Boşta RAM (Qala süreci) | < 25 MB | Supabase: minimum 4 GB, önerilen 8 GB+ |
-| Zorunlu harici servis | Yok (SMTP opsiyonel) | Supabase: SMTP yoksa kayıt 500 hatası verir |
-| Kurulum | `qala serve` veya tek docker-compose | — |
+| Number of running processes | 1 binary + PostgreSQL | Supabase self-host: 11-12 containers |
+| Idle RAM (Qala process) | < 25 MB | Supabase: 4 GB minimum, 8 GB+ recommended |
+| Required external services | None (SMTP optional) | Supabase: without SMTP, signup returns a 500 error |
+| Installation | `qala serve` or a single docker-compose | — |
 
-Üç tasarım ilkesi:
+Three design principles:
 
-1. **Varsayılan olarak güvenli.** Hiçbir tablo, açıkça izin verilmeden dışarı açılmaz.
-2. **Self-host ile cloud aynı ürün.** Özellik farkı yok; çoklu proje self-host'ta da var.
-3. **Rate limit ve gözlemlenebilirlik birinci sınıf özellik.** Dışarıdan bir gateway eklemeye gerek yok.
+1. **Secure by default.** No table is exposed unless explicitly allowed.
+2. **Self-host and cloud are the same product.** No feature gap; multiple projects are available in self-host too.
+3. **Rate limiting and observability are first-class features.** No need to add an external gateway.
 
-### Rust'ın üç temel kazancı
+### Three core gains from Rust
 
-1. **Güvenlik kuralları derleyiciye taşınır.** "Doğrulanmamış istek veritabanına ulaşamaz", "kullanıcı girdisi SQL tanımlayıcısı olamaz" gibi kurallar test değil, tip hatasıdır.
-2. **Mantığın bir kısmı PostgreSQL'in içine girer.** pgrx ile yazılan opsiyonel `qala` uzantısı RLS yardımcılarını hızlandırır ve güvenlik denetimini SQL'den çağrılabilir yapar.
-3. **Güvenli eklenti sistemi.** Kullanıcı hook'ları WebAssembly olarak, bellek ve CPU sınırlı bir kum havuzunda çalışır.
+1. **Security rules move into the compiler.** Rules such as "an unauthenticated request cannot reach the database" and "user input cannot become an SQL identifier" are type errors, not tests.
+2. **Part of the logic moves inside PostgreSQL.** The optional `qala` extension, written with pgrx, speeds up RLS helpers and makes the security audit callable from SQL.
+3. **Safe plugin system.** User hooks run as WebAssembly in a sandbox with memory and CPU limits.
 
-Bedeli: geliştirme belirgin şekilde yavaştır, derleme süreleri uzundur; kodu okuyup bakımını yapabilmek için ciddi Rust öğrenimi gerekir (Java bilen biri için birkaç ay).
+The cost: development is noticeably slower and compile times are long; reading and maintaining the code requires serious Rust learning (a few months for someone who knows Java).
 
-## v2: İnceleme sonrası değişiklikler
+## v2: Changes after review
 
-Gemini ve Qwen incelemelerinden sonra güvenlik temeli değişti: roller proje önekli oldu, bağlantılar global bütçeye girdi, proje oluşturma outbox'a bağlandı. Rust varyantında bu kuralların çoğu tip düzeyinde zorlanıyor.
+After the Gemini and Qwen reviews the security foundation changed: roles became project-prefixed, connections joined a global budget, and project creation was tied to an outbox. In the Rust variant most of these rules are enforced at the type level.
 
-| Değişiklik | Neden | Rust'ta nasıl zorlanıyor |
+| Change | Why | How Rust enforces it |
 | --- | --- | --- |
-| Roller `p_<id>_*`, proje başına login rolü | PostgreSQL rolleri küme geneldir; v1'deki ortak `qala_user` izolasyonu bozardı | Rol adları yalnızca `ProjectRoles::for_project(ProjectId)` ile üretilir |
-| `REVOKE CONNECT, TEMP ... FROM PUBLIC` | Yeni veritabanı herkese bağlanma izni verir | Provisioning adımları tek fonksiyonda, entegrasyon testli |
-| `FORCE ROW LEVEL SECURITY` + açık `WITH CHECK` + kolon yetkileri | Tablo sahibi RLS'ye tabi değildir; tablo düzeyinde açma yetmez | Politika şablonları `qala-policy`'de, linter kuralı |
-| Global bağlantı bütçesi + LISTEN refcount | LISTEN veritabanına bağlıdır; proje başına kalıcı bağlantı `max_connections`'ı aşar | `ScopedTx` bir bütçe izni (`BudgetPermit`) olmadan kurulamaz |
-| Proje oluşturma / silme outbox + uzlaştırıcı | `CREATE DATABASE` transaction içinde çalışamaz | `qala-jobs` crate'i |
-| Tenant migration runner | Mevcut projeler sürüm yükseltmede güncellenmeli | `qala-tenant` crate'i |
-| JWT'de proje bazlı `iss` / `aud`, `tv` | Projeler arası token karışması, oturum iptali | `Ctx<Authed>` yalnızca projesi isteğin projesiyle eşleşen `VerifiedClaims`'ten kurulur |
-| Refresh token tolerans penceresi (v2.3'te varsayılan 30 sn) | Paralel yenileme yapan mobil istemciler sebepsiz logout olurdu | — |
-| Auth rate limit ve minimum API anahtarı Faz 1'de | Yol haritasında sıra hatası | — |
-| Realtime için tek kullanımlık ticket | Tarayıcı WebSocket API'si özel başlık gönderemez | — |
-| Yerel GCRA birinci hat, Postgres yalnızca kota kiralama | Her istekte veritabanına yazmak ölçeklenmez | `RateStore` trait'i |
-| İstek logları Postgres'e yazılmaz, güvenlik olayları partition'lı | Tablo şişmesi | `qala-housekeeping` |
-| `qala doctor` + self-managed / managed profilleri | Yönetilen Postgres'te bazı yetkiler yok | `qala-doctor` |
+| Roles `p_<id>_*`, one login role per project | PostgreSQL roles are cluster-wide; the shared `qala_user` in v1 would break isolation | Role names are produced only by `ProjectRoles::for_project(ProjectId)` |
+| `REVOKE CONNECT, TEMP ... FROM PUBLIC` | A new database grants everyone permission to connect | Provisioning steps in a single function, covered by integration tests |
+| `FORCE ROW LEVEL SECURITY` + explicit `WITH CHECK` + column privileges | The table owner is not subject to RLS; enabling it at table level is not enough | Policy templates in `qala-policy`, linter rule |
+| Global connection budget + LISTEN refcount | LISTEN is tied to a database; a persistent connection per project exceeds `max_connections` | `ScopedTx` cannot be built without a budget permit (`BudgetPermit`) |
+| Project creation / deletion via outbox + reconciler | `CREATE DATABASE` cannot run inside a transaction | `qala-jobs` crate |
+| Tenant migration runner | Existing projects must be updated on version upgrade | `qala-tenant` crate |
+| Per-project `iss` / `aud`, `tv` in the JWT | Token mix-ups between projects, session revocation | `Ctx<Authed>` is built only from `VerifiedClaims` whose project matches the request's project |
+| Refresh token grace window (default 30 s in v2.3) | Mobile clients that refresh in parallel would be logged out for no reason | — |
+| Auth rate limit and minimum API key in Phase 1 | Ordering mistake in the roadmap | — |
+| One-time ticket for realtime | The browser WebSocket API cannot send custom headers | — |
+| Local GCRA as the first line, Postgres only for quota leasing | Writing to the database on every request does not scale | `RateStore` trait |
+| Request logs are not written to Postgres, security events are partitioned | Table bloat | `qala-housekeeping` |
+| `qala doctor` + self-managed / managed profiles | Some privileges are missing on managed Postgres | `qala-doctor` |
 
-Bu varyantta v1'de zaten bulunanlar: `ScopedTx` ile tek veritabanı kapısı, Argon2 semaforu, realtime'da sınırlı kuyruk ve geri basınç.
+Already present in v1 of this variant: a single database gate via `ScopedTx`, the Argon2 semaphore, a bounded queue and backpressure in realtime.
 
-**Kaldırılan v1 iddiaları:** "veritabanı izolasyonu sızıntıyı yapısal olarak imkânsız kılar" ve "bir proje diğerlerini yavaşlatamaz". Yeni metinler neyin garanti edildiğini ve neyin edilmediğini açıkça yazıyor.
+**Withdrawn v1 claims:** "database isolation makes leaks structurally impossible" and "one project cannot slow down the others". The new text states clearly what is guaranteed and what is not.
 
-**Alınmayan öneriler:** realtime veri dağıtımı için Valkey (NOTIFY tüm düğümlere zaten ulaşır); `CONNECTION LIMIT`'in `NOLOGIN` role konması (etkisiz, login rolüne konur); `int8`'in varsayılan string olması (PostgREST uyumu için varsayılan number).
+**Rejected suggestions:** Valkey for realtime data distribution (NOTIFY already reaches all nodes); putting `CONNECTION LIMIT` on the `NOLOGIN` role (has no effect, it goes on the login role); `int8` as string by default (default is number for PostgREST compatibility).
 
-**v0.2 sonrasına bırakılanlar:** kümeler arası yerleştirme, okuma replikası, KVKK için kullanıcı başına anahtar silme, Supabase uyumluluk modu, imzalı claim'ler (pgrx uzantısıyla yapılabilir).
+**Deferred until after v0.2:** cross-cluster placement, read replicas, per-user key deletion for KVKK, a Supabase compatibility mode, signed claims (possible with the pgrx extension).
 
-## Mevcut projelerin eksikleri
+## Gaps in existing projects
 
-En büyük açık: Supabase güçlü ama ağır ve güvenliği kullanıcıya bırakıyor; PocketBase hafif ama PostgreSQL değil ve tek sunucuya kilitli; Appwrite ise SQL'i soyutluyor.
+The biggest gap: Supabase is powerful but heavy and leaves security to the user; PocketBase is lightweight but is not PostgreSQL and is locked to a single server; Appwrite abstracts SQL away.
 
-| Proje | Eksik | Somut etkisi |
+| Project | Gap | Concrete impact |
 | --- | --- | --- |
-| [Supabase](https://www.upguard.com/blog/everything-everywhere-systemic-data-exposure-in-supabase-apps) | Güvenlik RLS'nin doğru kurulmasına bağlı; `public` şemasındaki tablolar varsayılan olarak API'ye açık | Eylül 2026'da UpGuard 16.326 Supabase veritabanında okunabilir tablo buldu ([BleepingComputer](https://bleepingcomputer.com/news/security/misconfigured-supabase-apps-expose-data-in-over-16-000-databases)); Lovable kaynaklı CVE-2025-48757 170+ uygulamayı etkiledi |
-| [Supabase](https://adhdecode.com/articles/supabase/supabase-rate-limiting-api/) | Veri API'si için kullanıcı başına / endpoint başına ayarlanabilir rate limit yok | Geliştiriciler Cloudflare, Zuplo gibi harici gateway'ler veya Edge Function proxy'leri eklemek zorunda ([Zuplo](https://www.zuplo.com/blog/2023/01/09/per-user-rate-limit-for-supabase)) |
-| [Supabase](https://supabase.com/docs/guides/hosting/docker) | Self-host ağır: 11-12 container, minimum 4 GB RAM | Küçük VPS'te çalışmaz; güncelleme ve bakım yükü yüksek |
-| [Supabase](https://github.com/supabase/supabase-js/issues/1581) | Self-host ile cloud arasında özellik farkı (loglar, çoklu proje) | Self-host'ta tek proje; çoklu organizasyon/proje yok |
-| [Supabase](https://learnwithhasan.com/guide/self-host-supabase/) | SMTP kurulmadan kayıt akışı çalışmıyor | Kurulumdan hemen sonra signup 500 hatası veriyor |
-| [PocketBase](https://news.lavx.hu/article/pocketbase-vs-supabase-architectural-trade-offs-in-backend-as-a-service) | SQLite tabanlı: tek yazıcı, yalnızca dikey ölçekleme | Yazım yükü saniyede birkaç yüz işlemde darboğaz olur; yatay ölçekleme yok |
-| [PocketBase](https://www.opentechhub.io/pocketbase/) | PostgreSQL desteği planlanmıyor; tek bakımcı | Postgres eklentileri, ileri SQL, replikasyon kullanılamaz |
-| [Appwrite](https://www.rapidevelopers.com/md/vs/appwrite-vs-supabase) | Doküman tarzı soyut veri modeli (MariaDB üzerinde), tam SQL yok | Karışık ilişkisel sorgular ve taşıma zor |
-| [Appwrite](https://checkthat.ai/brands/appwrite/alternatives) | Self-host kaynak tüketimi yüksek, ölçekleme zahmetli | 4 GB RAM'li sunucularda sorun raporları var |
+| [Supabase](https://www.upguard.com/blog/everything-everywhere-systemic-data-exposure-in-supabase-apps) | Security depends on RLS being set up correctly; tables in the `public` schema are exposed to the API by default | In September 2026 UpGuard found readable tables in 16,326 Supabase databases ([BleepingComputer](https://bleepingcomputer.com/news/security/misconfigured-supabase-apps-expose-data-in-over-16-000-databases)); CVE-2025-48757, originating from Lovable, affected 170+ apps |
+| [Supabase](https://adhdecode.com/articles/supabase/supabase-rate-limiting-api/) | No configurable per-user / per-endpoint rate limit for the data API | Developers have to add external gateways such as Cloudflare or Zuplo, or Edge Function proxies ([Zuplo](https://www.zuplo.com/blog/2023/01/09/per-user-rate-limit-for-supabase)) |
+| [Supabase](https://supabase.com/docs/guides/hosting/docker) | Self-host is heavy: 11-12 containers, 4 GB RAM minimum | Does not run on a small VPS; high update and maintenance burden |
+| [Supabase](https://github.com/supabase/supabase-js/issues/1581) | Feature gap between self-host and cloud (logs, multiple projects) | Single project in self-host; no multiple organizations/projects |
+| [Supabase](https://learnwithhasan.com/guide/self-host-supabase/) | Signup flow does not work without SMTP configured | Signup returns a 500 error right after installation |
+| [PocketBase](https://news.lavx.hu/article/pocketbase-vs-supabase-architectural-trade-offs-in-backend-as-a-service) | SQLite-based: single writer, vertical scaling only | Write load becomes a bottleneck at a few hundred operations per second; no horizontal scaling |
+| [PocketBase](https://www.opentechhub.io/pocketbase/) | No PostgreSQL support planned; single maintainer | Postgres extensions, advanced SQL and replication are unavailable |
+| [Appwrite](https://www.rapidevelopers.com/md/vs/appwrite-vs-supabase) | Document-style abstract data model (on MariaDB), no full SQL | Complex relational queries and migration are hard |
+| [Appwrite](https://checkthat.ai/brands/appwrite/alternatives) | High self-host resource usage, scaling is laborious | Problem reports on servers with 4 GB RAM |
 
-Ortak eksik: hiçbiri **"PostgreSQL'in tam gücü + PocketBase hafifliği + varsayılan güvenlik + yerleşik rate limit"** dörtlüsünü birlikte sunmuyor. Qala tam bu boşluğu hedefliyor.
+Common gap: none of them offers the combination of **"the full power of PostgreSQL + PocketBase-level lightness + security by default + built-in rate limiting"**. Qala targets exactly this gap.
 
-## Farklılaşma: eksiklere karşı çözümler
+## Differentiation: solutions to the gaps
 
-Her eksik için somut bir tasarım kararı var; bunlar ürünün ana satış noktaları.
+Each gap has a concrete design decision; these are the product's main selling points.
 
-| Eksik | Qala'nın çözümü |
+| Gap | Qala's solution |
 | --- | --- |
-| Tablolar varsayılan olarak açık, RLS unutulabiliyor | **Deny-by-default:** Yeni tablo API'de görünmez. Tabloyu açmak için en az bir politika seçmek zorunlu (şablonlar: "sadece sahibi", "herkes okur, sahibi yazar", "sadece giriş yapanlar"). RLS açma işi otomatik. |
-| Yanlış yapılandırma fark edilmiyor | **Güvenlik denetçisi (linter):** Panelde ve CLI'de sürekli çalışır. Politikasız açık tablo, açık şemada SECURITY DEFINER fonksiyon, `search_path` eksikliği gibi durumlarda uyarır; kritik olanlar yayını engeller. |
-| Secret key tarayıcıya sızıyor | **Anahtar ayrımı:** `pk_` (publishable) ve `sk_` (secret) önekleri. `sk_` anahtarı `Origin` başlığı taşıyan (tarayıcıdan gelen) isteklerde reddedilir ve olay audit log'a düşer. Bu bir güvenlik garantisi değil, kazara sızıntı frenidir; asıl koruma kapsamlı (tablo ve işlem kısıtlı), kısa ömürlü ve anında iptal edilebilen sk\_ anahtarlarıdır. |
-| Rate limit yok | **Yerleşik rate limit:** IP, proje, anahtar, kullanıcı ve endpoint düzeyinde kurallar paneldan ayarlanır. Redis gerekmez. |
-| Realtime ile veri sızıntısı riski | **Realtime RLS ile doğrulanır:** Değişiklik bildirimi yalnızca birincil anahtarı taşır; sunucu satırı her abonenin kendi yetkisiyle yeniden okur. Yetkisi olmayan hiçbir şey görmez. |
-| Self-host ağır | **Tek binary:** Auth, API, realtime, storage, panel aynı süreçte. Tek dış bağımlılık PostgreSQL. |
-| Self-host'ta tek proje | **Çoklu proje her yerde:** Bir Qala sunucusu sınırsız proje taşır; her proje ayrı PostgreSQL veritabanıdır. |
-| SMTP yoksa kayıt bozuk | **Geliştirici gelen kutusu:** SMTP tanımlı değilse e-postalar panelde görüntülenir. Prodüksiyon modunda SMTP zorunlu ve kurulumda kontrol edilir. |
-| PostgreSQL yok veya soyutlanmış | **Tam PostgreSQL:** Kullanıcı kendi tablolarını, fonksiyonlarını, eklentilerini kullanır; Qala yalnızca `auth`, `storage`, `qala` şemalarını yönetir. |
+| Tables are open by default, RLS can be forgotten | **Deny-by-default:** A new table is invisible in the API. Exposing a table requires choosing at least one policy (templates: "owner only", "everyone reads, owner writes", "signed-in users only"). Enabling RLS is automatic. |
+| Misconfiguration goes unnoticed | **Security auditor (linter):** Runs continuously in the console and the CLI. Warns about cases such as an exposed table without a policy, a SECURITY DEFINER function in an exposed schema, or a missing `search_path`; critical findings block publishing. |
+| Secret key leaks to the browser | **Key separation:** `pk_` (publishable) and `sk_` (secret) prefixes. An `sk_` key is rejected on requests that carry an `Origin` header (coming from a browser) and the event is written to the audit log. This is not a security guarantee but a brake on accidental leaks; the real protection is scoped (limited to tables and operations), short-lived and instantly revocable sk\_ keys. |
+| No rate limiting | **Built-in rate limiting:** Rules at IP, project, key, user and endpoint level are configured from the console. No Redis needed. |
+| Risk of data leaks through realtime | **Realtime is checked with RLS:** A change notification carries only the primary key; the server re-reads the row with each subscriber's own privileges. Nobody sees anything they are not allowed to see. |
+| Self-host is heavy | **Single binary:** Auth, API, realtime, storage and the console run in the same process. The only external dependency is PostgreSQL. |
+| Single project in self-host | **Multiple projects everywhere:** One Qala server hosts unlimited projects; each project is a separate PostgreSQL database. |
+| Signup is broken without SMTP | **Developer inbox:** If no SMTP is configured, emails are shown in the console. In production mode SMTP is required and checked during setup. |
+| No PostgreSQL, or PostgreSQL abstracted away | **Full PostgreSQL:** Users use their own tables, functions and extensions; Qala manages only the `auth`, `storage` and `qala` schemas. |
 
-Ek farklılaşma fırsatı: panel ve dokümantasyon Türkçe ve Azerbaycanca dahil çok dilli. Rakiplerin hiçbiri bu pazarı hedeflemiyor.
+Additional differentiation opportunity: the console and documentation are multilingual, including Turkish and Azerbaijani. None of the competitors targets this market.
 
-## Rust'ın gücü nerede kullanılıyor
+## Where Rust's strengths are used
 
-Her Rust özelliği somut bir güvenlik veya performans kazancına bağlanır; "Rust olduğu için" eklenen bir şey yok.
+Every Rust feature is tied to a concrete security or performance gain; nothing is added "because it is Rust".
 
-| Rust gücü | Tasarımdaki karşılığı | Kazanç |
+| Rust strength | Counterpart in the design | Gain |
 | --- | --- | --- |
-| Typestate (durum tipi) | `Request<Anon>` → `Request<Authed>` dönüşümü; veritabanı erişimi yalnızca doğrulanmış tipte mümkün | Kimlik doğrulamayı atlayan handler derlenmez |
-| Newtype | `ProjectId`, `UserId`, `ApiKeyId` ayrı tipler | Kullanıcı id'si yerine proje id'si geçirmek tip hatası |
-| Kurucusu gizli tip (`Ident`) | SQL tanımlayıcısı yalnızca şema önbelleğinden üretilebilir | SQL injection için yapısal koruma |
-| `secrecy` + `zeroize` | Anahtarlar ve token'lar `Secret<T>` içinde; log'a yazılamaz, bellekten silinir | Gizli bilgi sızıntısı zorlaşır |
-| sqlx derleme zamanı kontrolü | Meta DB ve sistem şemalarına giden sabit sorgular gerçek şemaya karşı derlenir | Kolon adı / tip hatası çalışmadan önce yakalanır |
-| Saf (IO'suz) ayrıştırıcı crate | Sorgu dili ayrıştırıcısı ayrı crate, ağ/DB bağımlılığı yok | cargo-fuzz ile milyonlarca rastgele girdiyle test |
-| GC'siz bellek yönetimi | Yanıt gövdesi Postgres'ten gelen JSON baytları olarak akışla iletilir | Düşük RAM, sabit gecikme |
-| pgrx | Postgres uzantısı Rust ile yazılır | Claim önbelleği ile hızlı RLS, SQL'den güvenlik denetimi |
-| wasmtime | Kullanıcı hook'ları WASM kum havuzunda | Herhangi bir dilde güvenli eklenti |
-| Cargo feature'ları | `realtime`, `storage`, `hooks`, `oauth` ayrı feature | İhtiyaç olmayan kod binary'ye girmez |
-| Tip paylaşımı (ts-rs) | API tipleri Rust'tan TypeScript'e üretilir | SDK ve panel sunucuyla hep uyumlu |
+| Typestate | `Request<Anon>` → `Request<Authed>` transition; database access is possible only with the authenticated type | A handler that skips authentication does not compile |
+| Newtype | `ProjectId`, `UserId`, `ApiKeyId` are distinct types | Passing a project id instead of a user id is a type error |
+| Type with a hidden constructor (`Ident`) | An SQL identifier can be produced only from the schema cache | Structural protection against SQL injection |
+| `secrecy` + `zeroize` | Keys and tokens live in `Secret<T>`; they cannot be logged and are wiped from memory | Leaking secrets becomes harder |
+| sqlx compile-time checks | Static queries to the meta DB and system schemas are compiled against the real schema | Column name / type errors are caught before running |
+| Pure (IO-free) parser crate | The query language parser is a separate crate with no network/DB dependency | Tested with millions of random inputs via cargo-fuzz |
+| Memory management without GC | The response body is streamed as JSON bytes coming from Postgres | Low RAM, stable latency |
+| pgrx | The Postgres extension is written in Rust | Fast RLS with a claim cache, security audit from SQL |
+| wasmtime | User hooks in a WASM sandbox | Safe plugins in any language |
+| Cargo features | `realtime`, `storage`, `hooks`, `oauth` are separate features | Unneeded code does not enter the binary |
+| Type sharing (ts-rs) | API types are generated from Rust to TypeScript | The SDK and the console always match the server |
 
-## Teknoloji ve lisanslar
+## Technology and licenses
 
-Tüm crate'ler MIT, Apache-2.0 veya benzeri izin verici lisanslı. OpenSSL yerine rustls kullanılır; C bağımlılığı olmadan musl ile tam statik binary üretilir.
+All crates are under MIT, Apache-2.0 or similar permissive licenses. rustls is used instead of OpenSSL; a fully static binary is built with musl without C dependencies.
 
-| Katman | Crate | Lisans | Not |
+| Layer | Crate | License | Note |
 | --- | --- | --- | --- |
 | Async runtime | tokio | MIT |  |
-| HTTP | axum + tower + tower-http | MIT | Middleware'ler `tower::Layer` olarak |
-| TLS | rustls | Apache-2.0 / MIT / ISC | OpenSSL yok |
-| Postgres | sqlx (postgres, runtime-tokio, rustls) | MIT / Apache-2.0 | Derleme zamanı kontrolü, `PgListener`, `QueryBuilder` |
-| Migration | `sqlx::migrate!` | MIT / Apache-2.0 | SQL dosyaları binary'ye gömülü |
-| Serileştirme | serde, serde\_json | MIT / Apache-2.0 |  |
-| İstek doğrulama | garde | MIT / Apache-2.0 | Sabit biçimli istek gövdeleri: `#[derive(Validate)]` + `serde(deny_unknown_fields)`, hata tek noktadan `ApiError`'a. Dinamik tablo satırları şema önbelleğiyle doğrulanır |
-| Şifre hash | argon2 (RustCrypto) | MIT / Apache-2.0 | Argon2id |
-| JWT | ring (JWS kompakt biçimi `qala-auth/jwt.rs`'de) | ISC / Apache-2.0 | Yalnızca EdDSA (Ed25519); bkz. D3 |
-| Gizli değerler | secrecy, zeroize | MIT / Apache-2.0 |  |
+| HTTP | axum + tower + tower-http | MIT | Middleware as `tower::Layer` |
+| TLS | rustls | Apache-2.0 / MIT / ISC | No OpenSSL |
+| Postgres | sqlx (postgres, runtime-tokio, rustls) | MIT / Apache-2.0 | Compile-time checks, `PgListener`, `QueryBuilder` |
+| Migration | `sqlx::migrate!` | MIT / Apache-2.0 | SQL files embedded in the binary |
+| Serialization | serde, serde\_json | MIT / Apache-2.0 |  |
+| Request validation | garde | MIT / Apache-2.0 | Fixed-shape request bodies: `#[derive(Validate)]` + `serde(deny_unknown_fields)`, errors mapped to `ApiError` in one place. Dynamic table rows are validated with the schema cache |
+| Password hashing | argon2 (RustCrypto) | MIT / Apache-2.0 | Argon2id |
+| JWT | ring (JWS compact format in `qala-auth/jwt.rs`) | ISC / Apache-2.0 | EdDSA (Ed25519) only; see D3 |
+| Secret values | secrecy, zeroize | MIT / Apache-2.0 |  |
 | OAuth | oauth2 | MIT / Apache-2.0 | PKCE |
-| Rate limit | governor | MIT | GCRA algoritmasının hazır uygulaması |
+| Rate limiting | governor | MIT | Ready-made implementation of the GCRA algorithm |
 | WebSocket | axum `ws` (tokio-tungstenite) | MIT |  |
-| Dosya depolama | object\_store | Apache-2.0 | Yerel disk, S3, R2, MinIO tek arayüzle |
-| E-posta | lettre | MIT |  |
-| WASM hook'ları | wasmtime | Apache-2.0 (LLVM istisnasıyla) | Fuel ve bellek limiti |
-| Postgres uzantısı | pgrx | MIT | Opsiyonel `qala` uzantısı |
-| Loglama | tracing, tracing-subscriber | MIT | JSON log, span'ler |
-| Metrik | metrics, metrics-exporter-prometheus | MIT | `/metrics` |
-| Ayar | figment | MIT / Apache-2.0 | env + TOML |
-| Hata tipleri | thiserror, anyhow | MIT / Apache-2.0 |  |
+| File storage | object\_store | Apache-2.0 | Local disk, S3, R2, MinIO behind one interface |
+| Email | lettre | MIT |  |
+| WASM hooks | wasmtime | Apache-2.0 (with LLVM exception) | Fuel and memory limits |
+| Postgres extension | pgrx | MIT | Optional `qala` extension |
+| Logging | tracing, tracing-subscriber | MIT | JSON logs, spans |
+| Metrics | metrics, metrics-exporter-prometheus | MIT | `/metrics` |
+| Configuration | figment | MIT / Apache-2.0 | env + TOML |
+| Error types | thiserror, anyhow | MIT / Apache-2.0 |  |
 | CLI | clap | MIT / Apache-2.0 |  |
-| TS tip üretimi | ts-rs | MIT | SDK ve panel tipleri |
-| Test | proptest, cargo-fuzz, testcontainers | MIT / Apache-2.0 |  |
+| TS type generation | ts-rs | MIT | SDK and console types |
+| Testing | proptest, cargo-fuzz, testcontainers | MIT / Apache-2.0 |  |
 
-Panel **Svelte 5 + Vite** ile ayrı bir uygulama olarak yazılır. Leptos ile tamamen Rust bir panel mümkün ama WASM paketi daha büyük olur ve geliştirme yavaşlar; tip paylaşımı ts-rs ile zaten sağlanıyor.
+The console is written as a separate application with **Svelte 5 + Vite**. A fully Rust console with Leptos is possible, but the WASM bundle would be larger and development slower; type sharing is already covered by ts-rs.
 
-Sürüm sabitlemeleri "v2.3" bölümündedir. Qala'nın kendi lisansı için öneri: **Apache-2.0** (patent koruması içerir) veya MIT.
+Version pins are in the "v2.3" section. Suggested license for Qala itself: **Apache-2.0** (includes patent protection) or MIT.
 
-## Mimari
+## Architecture
 
 
-Her istek önce aynı güvenlik zincirinden geçer, sonra ilgili modüle gider. Modüller veritabanına yalnızca `ScopedTx` üzerinden, dış hizmetlere ise yalnızca adaptör trait'leri üzerinden ulaşır. İki kapı da tip sistemiyle zorlanır; bir modülün ham bağlantı veya sağlayıcıya özel istemci kullanması mümkün değildir.
+Every request first passes through the same security chain, then goes to the relevant module. Modules reach the database only through `ScopedTx` and external services only through adapter traits. Both gates are enforced by the type system; a module cannot use a raw connection or a provider-specific client.
 
-## Cargo workspace yapısı
+## Cargo workspace layout
 
-Proje tek bir Cargo workspace içinde küçük crate'lere bölünür. Amaç iki yönlü: derleyici bağımlılık yönünü zorlar (örneğin `qala-query` asla veritabanına erişemez) ve değişmeyen crate'ler yeniden derlenmez.
+The project is split into small crates inside a single Cargo workspace. The goal is twofold: the compiler enforces the direction of dependencies (for example `qala-query` can never access the database), and crates that do not change are not recompiled.
 
 ```text
 qala/
-├── Cargo.toml                     # [workspace], ortak bağımlılık sürümleri, feature'lar
+├── Cargo.toml                     # [workspace], shared dependency versions, features
 ├── crates/
-│   ├── qala-types/                # newtype'lar, Ident, RoleName, VerifiedClaims, Secret sarıcıları,
-│   │                              # ApiError + SQLSTATE eşlemesi; ts-rs ile TS tipleri; IO yok
-│   ├── qala-query/                # SAF: gramer tabanlı ayrıştırıcı -> AST -> parametreli SQL
-│   │   └── fuzz/                  # cargo-fuzz hedefleri
-│   ├── qala-db/                   # sqlx: meta DB, TenantPool + global bağlantı bütçesi, ScopedTx,
-│   │                              # şema önbelleği (sürüm sayacı + TTL)
-│   ├── qala-settings/             # tipli ayar tanımları, JSON Schema, kapsam çözümleme, güvenlik tabanları
-│   ├── qala-tenant/               # rol + DB provisioning adımları, tenant migration runner
-│   ├── qala-jobs/                 # outbox (pending_ops), SKIP LOCKED işçileri, lider kilidi, uzlaştırıcı
-│   ├── qala-housekeeping/         # partition oluşturma, DETACH/DROP, retention politikaları
-│   ├── qala-auth/                 # argon2 + semafor, JWT/JWKS (iss/aud/kid/tv), refresh + tolerans, OTP, OAuth
-│   ├── qala-ratelimit/            # governor (yerel GCRA), kota kiralama, RateStore trait'i
-│   ├── qala-realtime/             # ticket, LISTEN refcount, gruplu okuma, change_log, geri basınç
-│   ├── qala-storage/              # object_store, kota, GC, işleme hattı, imzalı URL
-│   ├── qala-egress/               # webhook / OAuth / eklenti fetch için SSRF korumalı HTTP istemcisi
-│   ├── qala-hooks/                # wasmtime host'u, eklenti manifesti, fuel/bellek limitleri
-│   ├── qala-cron/                 # zamanlayıcı ve kullanıcı kuyrukları (qala-jobs üzerine)
-│   ├── qala-mcp/                  # AI ajanları için MCP sunucusu
-│   ├── qala-messaging/            # e-posta, SMS, push adaptörleri
+│   ├── qala-types/                # newtypes, Ident, RoleName, VerifiedClaims, Secret wrappers,
+│   │                              # ApiError + SQLSTATE mapping; TS types via ts-rs; no IO
+│   ├── qala-query/                # PURE: grammar-based parser -> AST -> parameterized SQL
+│   │   └── fuzz/                  # cargo-fuzz targets
+│   ├── qala-db/                   # sqlx: meta DB, TenantPool + global connection budget, ScopedTx,
+│   │                              # schema cache (version counter + TTL)
+│   ├── qala-settings/             # typed setting definitions, JSON Schema, scope resolution, security floors
+│   ├── qala-tenant/               # role + DB provisioning steps, tenant migration runner
+│   ├── qala-jobs/                 # outbox (pending_ops), SKIP LOCKED workers, leader lock, reconciler
+│   ├── qala-housekeeping/         # partition creation, DETACH/DROP, retention policies
+│   ├── qala-auth/                 # argon2 + semaphore, JWT/JWKS (iss/aud/kid/tv), refresh + grace, OTP, OAuth
+│   ├── qala-ratelimit/            # governor (local GCRA), quota leasing, RateStore trait
+│   ├── qala-realtime/             # ticket, LISTEN refcount, batched reads, change_log, backpressure
+│   ├── qala-storage/              # object_store, quota, GC, processing pipeline, signed URLs
+│   ├── qala-egress/               # SSRF-protected HTTP client for webhook / OAuth / plugin fetch
+│   ├── qala-hooks/                # wasmtime host, plugin manifest, fuel/memory limits
+│   ├── qala-cron/                 # scheduler and user queues (on top of qala-jobs)
+│   ├── qala-mcp/                  # MCP server for AI agents
+│   ├── qala-messaging/            # email, SMS, push adapters
 │   ├── qala-attest/               # Play Integrity, App Attest
-│   ├── qala-teams/                # takımlar, üyelikler, davetler
-│   ├── qala-fieldcrypto/          # Encrypted<T>, kör indeks, anahtar rotasyonu
-│   ├── qala-firewall/             # IP / CIDR / ülke kuralları
+│   ├── qala-teams/                # teams, memberships, invitations
+│   ├── qala-fieldcrypto/          # Encrypted<T>, blind index, key rotation
+│   ├── qala-firewall/             # IP / CIDR / country rules
 │   ├── qala-backup/               # backup / restore / update
-│   ├── qala-forms/                # herkese açık formlar, gönderimler, spam kutusu
-│   ├── qala-abuse/                # bot koruması: ChallengeToken, PoW, honeypot, risk skoru, CaptchaVerifier
-│   ├── qala-mail/                 # lettre + geliştirici gelen kutusu
-│   ├── qala-policy/               # RLS şablonları (FORCE + WITH CHECK), kolon yetkileri, linter
-│   ├── qala-doctor/               # preflight, küme sağlığı, meta <-> pg_database <-> blob uzlaştırma
-│   ├── qala-server/               # axum router, tower katmanları, handler'lar, admin API, graceful shutdown
+│   ├── qala-forms/                # public forms, submissions, spam box
+│   ├── qala-abuse/                # bot protection: ChallengeToken, PoW, honeypot, risk score, CaptchaVerifier
+│   ├── qala-mail/                 # lettre + developer inbox
+│   ├── qala-policy/               # RLS templates (FORCE + WITH CHECK), column privileges, linter
+│   ├── qala-doctor/               # preflight, cluster health, meta <-> pg_database <-> blob reconciliation
+│   ├── qala-server/               # axum router, tower layers, handlers, admin API, graceful shutdown
 │   └── qala-cli/                  # clap: serve, migrate, project, keys, admin, gen types, doctor
-├── pg-extension/                  # pgrx crate'i: `qala` Postgres uzantısı (ayrı derlenir, opsiyonel)
-├── hook-sdk/rust/                 # WASM eklentisi yazmak için SDK + örnekler
-├── migrations/{meta,tenant}/      # versiyonlu SQL migration'ları (expand/contract, N-1 uyumlu)
-├── console/                       # Qala Console: ayrı Svelte uygulaması, yalnızca Management API'yi kullanır
-├── sdk/js/                        # @qala/js; tipleri qala-types'tan üretilir
+├── pg-extension/                  # pgrx crate: `qala` Postgres extension (built separately, optional)
+├── hook-sdk/rust/                 # SDK + examples for writing WASM plugins
+├── migrations/{meta,tenant}/      # versioned SQL migrations (expand/contract, N-1 compatible)
+├── console/                       # Qala Console: separate Svelte app, uses only the Management API
+├── sdk/js/                        # @qala/js; types generated from qala-types
 ├── deploy/                        # Dockerfile (scratch + musl), compose, systemd, Caddyfile
-├── docs/                          # kullanıcı dokümantasyonu + tehdit modeli + runbook'lar
-├── tests/                         # PG 19 testleri, RLS test matrisi, crash-injection, N-1 upgrade
-├── deny.toml                      # cargo-deny: lisans ve güvenlik politikası
-└── .sqlx/                         # çevrimdışı derleme için sqlx sorgu önbelleği
+├── docs/                          # user documentation + threat model + runbooks
+├── tests/                         # PG 19 tests, RLS test matrix, crash injection, N-1 upgrade
+├── deny.toml                      # cargo-deny: license and security policy
+└── .sqlx/                         # sqlx query cache for offline builds
 ```
 
-Bağımlılık yönü tek taraflıdır: `qala-types` ← `qala-query` ← `qala-db` ← diğer modüller ← `qala-server` ← `qala-cli`. Modüller birbirini import etmez; ortak ihtiyaçlar `qala-types` veya `qala-db` üzerinden gelir.
+Dependencies point one way: `qala-types` ← `qala-query` ← `qala-db` ← other modules ← `qala-server` ← `qala-cli`. Modules do not import each other; shared needs come through `qala-types` or `qala-db`.
 
-Feature örnekleri: `cargo build --release --no-default-features --features auth,rest` yalnızca auth ve REST API'yi içeren en küçük binary'yi üretir.
+Feature example: `cargo build --release --no-default-features --features auth,rest` produces the smallest binary containing only auth and the REST API.
 
-## Tip sistemiyle güvenlik
+## Security through the type system
 
-Supabase'deki sızıntıların kökü "bir adımı unutmak". Bu varyantta en kritik beş kural unutulamaz, çünkü unutulduğunda kod derlenmez.
+The root of the Supabase leaks is "forgetting a step". In this variant the five most critical rules cannot be forgotten, because the code does not compile when they are.
 
-### 1. Veritabanına tek kapı: `ScopedTx`
+### 1. A single gate to the database: `ScopedTx`
 
-Tenant havuzu dışarıya ham bağlantı vermez. Sorgu çalıştırmanın tek yolu, isteğin bağlamından açılan ve rolü ile claim'leri her zaman ayarlayan bir transaction'dır.
+The tenant pool never hands out raw connections. The only way to run a query is a transaction opened from the request context that always sets the role and the claims.
 
 ```rust
 pub struct Anon;
 pub struct Authed { pub user: UserId, pub claims: VerifiedClaims }
-pub struct Service { pub key: ScopedKey }        // yalnızca doğrulanmış, kapsamlı sk_ anahtarından
+pub struct Service { pub key: ScopedKey }        // only from a verified, scoped sk_ key
 
 pub trait RoleState { fn role<'r>(&self, roles: &'r ProjectRoles) -> &'r RoleName; fn claims_json(&self) -> Option<String>; }
 
 pub struct Ctx<S: RoleState> { pub project: ProjectId, pub state: S }
 
 impl TenantPool {
-    // `acquire()` public değil. Tek kapı bu:
+    // `acquire()` is not public. This is the only gate:
     pub async fn begin<S: RoleState>(&self, ctx: &Ctx<S>) -> Result<ScopedTx<'_>, DbError> {
-        let permit = self.budget.acquire_timeout(Duration::from_millis(250)).await?; // yoksa 503
+        let permit = self.budget.acquire_timeout(Duration::from_millis(250)).await?; // otherwise 503
         // BEGIN;
         // SET LOCAL ROLE <p_<id>_anon | _user | _service>;
         // SELECT set_config('request.jwt.claims', $1, true);
         // SET LOCAL search_path = public, auth, storage;
         // SET LOCAL statement_timeout = '8s'; SET LOCAL lock_timeout = '2s';
-        // ScopedTx { tx, _permit: permit }  -> drop edilince izin bütçeye döner
+        // ScopedTx { tx, _permit: permit }  -> the permit returns to the budget on drop
     }
 }
 
-// Oturum gerektiren handler imzası bunu açıkça ister.
-// Oturumsuz istekte axum extractor 401 döner; handler hiç çalışmaz.
+// A handler that requires a session asks for it explicitly in its signature.
+// On a request without a session the axum extractor returns 401; the handler never runs.
 async fn update_profile(ctx: Ctx<Authed>, State(app): State<App>, Json(body): Json<ProfilePatch>) -> ApiResult<Json<User>> { ... }
 ```
 
-Commit edilmeden düşürülen `ScopedTx` otomatik rollback yapar; havuza dönen bağlantının rolü ve claim'leri boş olduğu entegrasyon testiyle doğrulanır.
+A `ScopedTx` dropped without a commit rolls back automatically; an integration test verifies that a connection returned to the pool has an empty role and empty claims.
 
-### 2. SQL tanımlayıcıları: `Ident`
+### 2. SQL identifiers: `Ident`
 
-`Ident` tipinin alanı gizlidir ve dışarıdan kurulamaz. Kullanıcının URL'de yazdığı bir adı `Ident`'e çevirmenin tek yolu şema önbelleğinde aramaktır. SQL üretici yalnızca `Ident` kabul eder.
+The field of the `Ident` type is private and cannot be constructed from outside. The only way to turn a name the user wrote in the URL into an `Ident` is to look it up in the schema cache. The SQL builder accepts only `Ident`.
 
 ```rust
-pub struct Ident(Box<str>);                        // alan private, `From<&str>` yok
+pub struct Ident(Box<str>);                        // private field, no `From<&str>`
 
 impl SchemaCache {
-    pub fn table(&self, raw: &str) -> Option<TableRef<'_>> { ... }   // yalnızca açılmış tablolar
+    pub fn table(&self, raw: &str) -> Option<TableRef<'_>> { ... }   // exposed tables only
 }
 impl TableRef<'_> {
     pub fn column(&self, raw: &str) -> Option<&Ident> { ... }
 }
 
-// Ayrıştırıcı ham adlarla çalışır, çözümleyici bunları Ident'e çevirir:
+// The parser works with raw names, the resolver turns them into Ident:
 // parse(url) -> Query<RawName>  --resolve(&cache)-->  Query<Ident>  --build()-->  (sql, params)
 ```
 
-Sonuç: kullanıcı girdisinin SQL metnine tanımlayıcı olarak girmesi için kodda bilinçli olarak bu kuralı delen bir satır yazılması gerekir; kod incelemesinde hemen görülür.
+Result: for user input to enter SQL text as an identifier, someone has to deliberately write a line that breaks this rule; it stands out immediately in code review.
 
-### 3. Gizli değerler: `Secret<T>`
+### 3. Secret values: `Secret<T>`
 
-API anahtarları, refresh token'lar, imza anahtarları ve SMTP şifresi `secrecy::SecretString` içinde taşınır. `Debug` çıktısı `[REDACTED]` yazar, `Serialize` uygulanmaz, bellekten düşerken `zeroize` ile silinir. Veritabanına yazılabilen tek şey `TokenHash([u8; 32])` tipidir; ham tokenı kaydetmeye çalışan kod derlenmez.
+API keys, refresh tokens, signing keys and the SMTP password are carried inside `secrecy::SecretString`. `Debug` output prints `[REDACTED]`, `Serialize` is not implemented, and the value is wiped with `zeroize` when dropped. The only thing that can be written to the database is the `TokenHash([u8; 32])` type; code that tries to store a raw token does not compile.
 
-### 4. Newtype'lar ve hata tipleri
+### 4. Newtypes and error types
 
-- `ProjectId`, `UserId`, `SessionId`, `ApiKeyId` ayrı tiplerdir; birbirinin yerine geçirilemez.
-- `ApiError` tek bir enum'dur ve `IntoResponse` uygular. İç hata ayrıntıları (SQL hatası, dosya yolu) yalnızca log'a gider; istemci `code` ve `request_id` görür.
+- `ProjectId`, `UserId`, `SessionId`, `ApiKeyId` are distinct types; they cannot be swapped for one another.
+- `ApiError` is a single enum and implements `IntoResponse`. Internal error details (SQL error, file path) go only to the log; the client sees `code` and `request_id`.
 
-### 5. Proje bağlamı: `ProjectRoles` ve `VerifiedClaims`
+### 5. Project context: `ProjectRoles` and `VerifiedClaims`
 
-v2'deki iki kritik kural da tipe bağlıdır: rol adları elle yazılamaz ve bir projenin token'ı başka projede kullanılamaz.
+Both critical rules from v2 are tied to types: role names cannot be written by hand, and one project's token cannot be used in another project.
 
 ```rust
-pub struct RoleName(Box<str>);                     // kurucusu gizli
+pub struct RoleName(Box<str>);                     // hidden constructor
 
 pub struct ProjectRoles { login: RoleName, anon: RoleName, user: RoleName, service: RoleName,
-                          sql: RoleName }  // ayrı login: serbest SQL
-// owner alanı yok: API yolu migration rolüne hiçbir şekilde ulaşamaz
+                          sql: RoleName }  // separate login: free SQL
+// no owner field: the API path can never reach the migration role
 
 impl ProjectRoles {
     pub fn for_project(id: ProjectId) -> Self { /* p_<id>_login, p_<id>_anon, ... */ }
@@ -290,437 +290,437 @@ impl ProjectRoles {
 pub struct VerifiedClaims { project: ProjectId, sub: UserId, tv: u32, kid: KeyId, exp: UnixTime }
 
 impl JwtVerifier {
-    // Tek kurucu. Yalnızca EdDSA, kid zorunlu, iss ve aud isteğin projesine eşit olmalı.
+    // The only constructor. EdDSA only, kid required, iss and aud must equal the request's project.
     pub fn verify(&self, token: &str, expected: ProjectId) -> Result<VerifiedClaims, AuthError> { ... }
 }
 ```
 
-`Ctx<Authed>` yalnızca `VerifiedClaims`'ten kurulabildiği için proje eşleşmesi tek bir yerde, her istekte kontrol edilir. `role` claim'i hiçbir tipte yer almaz; rol, anahtar türünden ve oturumdan türetilir.
+Because `Ctx<Authed>` can only be built from `VerifiedClaims`, the project match is checked in one place, on every request. No type carries a `role` claim; the role is derived from the key type and the session.
 
-## Modüller
+## Modules
 
-Her modül ayrı crate'tir, hepsi aynı süreçte çalışır ve veritabanına yalnızca `ScopedTx` üzerinden ulaşır.
+Each module is a separate crate; all of them run in the same process and reach the database only through `ScopedTx`.
 
 ### Auth
 
-- **Şifre:** Argon2id (m=19 MiB, t=2, p=1) `spawn_blocking` üzerinde. Semafor izni RAM'e göre hesaplanır (`izin = RAM / (2 × 19 MiB)`); fazlası kısa kuyrukta bekler veya 429 alır. Hash'ten önce IP ve e-posta rate limit; olmayan kullanıcıda sahte hash; uzunluk ve içerik kuralları aşağıdaki parola politikasında.
-- **Access token:** 15 dk, yalnızca EdDSA, `kid` zorunlu, `iss = https://<host>/p/<id>`, `aud = <project_id>`, proje bazlı JWKS. Açık anahtarlar `ArcSwap` ile tutulur; rotasyonda eski `kid` en az access token ömrü kadar geçerli kalır.
-- **Oturum iptali:** JWT'de `tv`. Şifre değişimi, ban ve "tüm oturumlardan çık" bunu artırır; Qala'nın kendi uçları bellekteki sürümle karşılaştırır. Harici JWKS doğrulamasındaki 15 dk pencere kabul edilmiş risktir.
-- **Refresh token:** yalnızca hash saklanır, her kullanımda döner. Aile `FOR UPDATE` ile kilitlenir; eski token tolerans penceresi (varsayılan 30 sn) içinde tekrar gelirse aynı yeni çift döner, pencere dışında tekrar kullanım aileyi iptal eder.
-- **Çerez modu:** `__Host-qala_sess_<pid>`, Secure, `Path=/`, `Domain` yok; durum değiştiren isteklerde CSRF token veya `Sec-Fetch-Site` kontrolü.
-- **E-posta, OTP, OAuth:** e-posta `citext` + unique; e-posta değişiminde iki adrese de doğrulama; tek kullanımlık kodlar atomik tüketilir (`UPDATE ... WHERE used_at IS NULL RETURNING`); magic link'in son adımı POST (e-posta güvenlik tarayıcıları linke GET atıp token'ı yakamaz); OAuth hesap bağlama yalnızca doğrulanmış e-postayla, PKCE + state + nonce, redirect izin listesi.
-- **Admin:** varsayılan şifre yok (`qala admin create`), admin MFA zorunlu.
+- **Password:** Argon2id (m=19 MiB, t=2, p=1) on `spawn_blocking`. Semaphore permits are computed from RAM (`permits = RAM / (2 × 19 MiB)`); the excess waits in a short queue or gets 429. IP and email rate limits before hashing; a dummy hash for a nonexistent user; length and content rules are in the password policy below.
+- **Access token:** 15 min, EdDSA only, `kid` required, `iss = https://<host>/p/<id>`, `aud = <project_id>`, per-project JWKS. Public keys are held with `ArcSwap`; on rotation the old `kid` stays valid for at least the access token lifetime.
+- **Session revocation:** `tv` in the JWT. A password change, a ban and "sign out of all sessions" increment it; Qala's own endpoints compare it with the in-memory version. The 15 min window in external JWKS verification is an accepted risk.
+- **Refresh token:** only the hash is stored, it rotates on every use. The family is locked with `FOR UPDATE`; if the old token comes again within the grace window (default 30 s) the same new pair is returned, and reuse outside the window revokes the family.
+- **Cookie mode:** `__Host-qala_sess_<pid>`, Secure, `Path=/`, no `Domain`; CSRF token or `Sec-Fetch-Site` check on state-changing requests.
+- **Email, OTP, OAuth:** email is `citext` + unique; on email change both addresses are verified; one-time codes are consumed atomically (`UPDATE ... WHERE used_at IS NULL RETURNING`); the last step of a magic link is a POST (email security scanners that GET the link cannot burn the token); OAuth account linking only with a verified email, PKCE + state + nonce, redirect allowlist.
+- **Admin:** no default password (`qala admin create`), admin MFA is required.
 
-#### Parola politikası
+#### Password policy
 
-Qala, [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b/authenticators) (Temmuz 2025) parola kurallarını izler: uzunluk ve kara liste kontrolü zorunlu, büyük harf / rakam / sembol karışımı zorunlu değil. Kurallar son kullanıcı hesaplarına ve panel admin hesaplarına aynı şekilde uygulanır.
+Qala follows the password rules of [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b/authenticators) (July 2025): length and blocklist checks are required, an uppercase / digit / symbol mix is not. The rules apply equally to end-user accounts and console admin accounts.
 
-| Kural | Qala'nın uygulaması | Gerekçe |
+| Rule | Qala's implementation | Rationale |
 | --- | --- | --- |
-| Minimum uzunluk | Varsayılan **15 karakter**. Proje 8-64 arası ayarlayabilir; 15'in altı yalnızca proje tüm kullanıcılara MFA'yı zorunlu kılıyorsa kabul edilir. Panel admin hesapları: varsayılan 15 + zorunlu MFA | NIST: tek faktörde en az 15, MFA ile en az 8 |
-| Maksimum uzunluk | **128 karakter** ve en fazla 1 KB (UTF-8); ayarlanabilir, taban en az 64 | NIST en az 64'e izin verilmesini ister; üst sınır Argon2 üzerinden kaynak tüketme saldırısını önler |
-| Karakter türü zorunluluğu | **Yok** (varsayılan); açılması güvenlik tabanı aşımı sayılır | NIST yasaklar; zorunluluk kullanıcıyı `Parola1!` gibi tahmin edilebilir kalıplara iter |
-| İzin verilen karakterler | Tüm yazdırılabilir ASCII, boşluk ve Unicode (ə, ı, ş, ğ, emoji dahil); parola cümleleri desteklenir | Uzun ve akılda kalıcı parola, yerel dil |
-| Reddedilen karakterler | Kontrol karakterleri (null bayt, satır sonu, sekme) | Görünmez ve tutarsız davranır |
-| Uzunluk sayımı ve normalizasyon | Unicode kod noktası başına 1 karakter; hash'ten önce NFC normalizasyonu | Farklı klavye ve cihazlarda aynı parola aynı sonucu verir |
-| Kara liste (zorunlu) | Binary'ye gömülü yaygın parola listesi (yaklaşık 100.000, SecLists kaynaklı) + bağlama özel kelimeler: proje adı, site alan adı, kullanıcının e-posta adı, "qala". Parola bütün olarak karşılaştırılır. Proje listeyi genişletebilir | NIST zorunlu kılar |
-| Sızdırılmış parola kontrolü | Opsiyonel, varsayılan kapalı: Have I Been Pwned k-anonymity (yalnızca SHA-1 hash'inin ilk 5 karakteri gönderilir) | Gerçek saldırılarda kullanılan parolaları yakalar |
-| Süreli değişim | **Yok**; değişim yalnızca sızıntı kanıtında zorlanır | NIST yasaklar |
-| İpucu ve güvenlik sorusu | **Yok** | NIST yasaklar |
+| Minimum length | Default **15 characters**. A project can set 8-64; below 15 is accepted only if the project requires MFA for all users. Console admin accounts: default 15 + required MFA | NIST: at least 15 with a single factor, at least 8 with MFA |
+| Maximum length | **128 characters** and at most 1 KB (UTF-8); configurable, floor of at least 64 | NIST requires allowing at least 64; the upper bound prevents resource exhaustion attacks through Argon2 |
+| Character class requirement | **None** (default); enabling it counts as breaching a security floor | NIST forbids it; the requirement pushes users toward predictable patterns such as `Password1!` |
+| Allowed characters | All printable ASCII, space and Unicode (including ə, ı, ş, ğ, emoji); passphrases are supported | Long and memorable passwords, local language |
+| Rejected characters | Control characters (null byte, line break, tab) | Invisible and behave inconsistently |
+| Length counting and normalization | 1 character per Unicode code point; NFC normalization before hashing | The same password gives the same result on different keyboards and devices |
+| Blocklist (required) | A list of common passwords embedded in the binary (about 100,000, sourced from SecLists) + context-specific words: project name, site domain, the user's email name, "qala". The password is compared as a whole. The project can extend the list | Required by NIST |
+| Breached password check | Optional, off by default: Have I Been Pwned k-anonymity (only the first 5 characters of the SHA-1 hash are sent) | Catches passwords used in real attacks |
+| Periodic change | **None**; a change is forced only on evidence of a leak | NIST forbids it |
+| Hints and security questions | **None** | NIST forbids them |
 
-- **Arayüz (SDK bileşenleri ve panel):** yapıştırma ve parola yöneticileri desteklenir; göster / gizle düğmesi var. Güç göstergesi (zxcvbn-ts) yalnızca rehberdir; reddetme kararını uzunluk ve kara liste verir. Hata mesajları açıktır: "En az 15 karakter olmalı", "Bu parola çok yaygın, başka bir tane seçin".
-- **Parola değiştirme:** mevcut parola istenir; başarılı değişim `tv`'yi artırır, diğer oturumları kapatır ve kullanıcıya bildirim e-postası gider.
-- **Parola sıfırlama:** 32 bayt rastgele token, 30 dk geçerli, tek kullanımlık, veritabanında yalnızca hash'i; sıfırlama sonrası tüm oturumlar kapanır.
-- **Başarısız denemeler:** IP + e-posta rate limit ve artan gecikme. Aynı hesapta art arda 100 başarısız denemede parola ile giriş kilitlenir (NIST üst sınırı); kilit e-postadaki bağlantıyla açılır. Kilit yalnızca parola girişini etkiler; bir saldırganın başkasının hesabını tamamen kullanılamaz hale getirmesi engellenir.
-- **Saklama:** Argon2id (m=19 MiB, t=2, p=1) + opsiyonel pepper (ana anahtardan türetilen gizli değerle HMAC). Pepper açıkken yalnızca veritabanı sızarsa hash'ler çevrimdışı denenemez.
+- **UI (SDK components and console):** pasting and password managers are supported; there is a show / hide button. The strength meter (zxcvbn-ts) is guidance only; the rejection decision is made by length and the blocklist. Error messages are clear: "Must be at least 15 characters", "This password is too common, choose another one".
+- **Password change:** the current password is required; a successful change increments `tv`, closes other sessions and sends the user a notification email.
+- **Password reset:** 32-byte random token, valid for 30 min, single use, only its hash in the database; all sessions are closed after a reset.
+- **Failed attempts:** IP + email rate limit and increasing delay. After 100 consecutive failed attempts on the same account, password sign-in is locked (the NIST upper bound); the lock is lifted with the link in an email. The lock affects only password sign-in; this prevents an attacker from making someone else's account completely unusable.
+- **Storage:** Argon2id (m=19 MiB, t=2, p=1) + optional pepper (HMAC with a secret derived from the master key). With the pepper on, if only the database leaks, the hashes cannot be attacked offline.
 
-**Rust'ta uygulama:** parola çıplak `String` olarak dolaşmaz. Tek kurucu politikayı uygular ve hatayı tip olarak döndürür; hash fonksiyonu yalnızca `Password` kabul eder, yani doğrulanmamış bir parolanın hash'lenmesi derlenmez.
+**Implementation in Rust:** a password never travels as a bare `String`. The only constructor applies the policy and returns the error as a type; the hash function accepts only `Password`, so hashing an unvalidated password does not compile.
 
 ```rust
-pub struct Password(SecretString);                 // Debug: [REDACTED], Serialize yok, drop'ta zeroize
+pub struct Password(SecretString);                 // Debug: [REDACTED], no Serialize, zeroize on drop
 
 pub enum PasswordError { TooShort { min: u8 }, TooLong, ControlChar, Blocklisted, Breached }
 
 impl Password {
     pub fn parse(raw: SecretString, policy: &PasswordPolicy, ctx: &BlocklistCtx) -> Result<Self, PasswordError> {
-        // 1) NFC (unicode-normalization)  2) kod noktası sayımı  3) kontrol karakteri
-        // 4) gömülü liste + bağlam kelimeleri  5) opsiyonel HIBP
+        // 1) NFC (unicode-normalization)  2) code point count  3) control characters
+        // 4) embedded list + context words  5) optional HIBP
     }
 }
 
-pub async fn hash(pw: &Password, pepper: Option<&Pepper>) -> PasswordHash { ... }  // semafor + spawn_blocking
+pub async fn hash(pw: &Password, pepper: Option<&Pepper>) -> PasswordHash { ... }  // semaphore + spawn_blocking
 ```
 
-Kara liste derleme anında bir `fst` kümesine (MIT / Unlicense) dönüştürülüp binary'ye gömülür; 100.000 parola sıkıştırılmış olarak birkaç yüz KB tutar ve ek bellek ayırmadan sorgulanır.
+At build time the blocklist is converted into an `fst` set (MIT / Unlicense) and embedded in the binary; 100,000 passwords take a few hundred KB compressed and are queried without extra allocation.
 
 ### Data API
 
-- **Tablo açma:** `ENABLE` + `FORCE ROW LEVEL SECURITY`; şablonlar `USING` ve açık `WITH CHECK` üretir; `auth.uid()` her zaman `(SELECT auth.uid())` olarak sarılır.
-- **Tek veritabanı kapısı:** sorgular yalnızca `ScopedTx` ile çalışır; havuza dönen kirli bağlantı imha edilir.
-- **Kolon yetkileri:** işlem × kolon matrisi; hassas işaretli kolonlar `INSERT` / `UPDATE` yetkisine girmez.
-- **Kaçış yolları kapalı:** view yalnızca `security_invoker = true` ise; materialized view açılamaz; partition'larda yalnızca üst tablo; RPC izin listesiyle, `SECURITY DEFINER` fonksiyonlarda sabit `search_path`.
-- **Filtresiz yazma engeli:** filtresiz `PATCH` / `DELETE` reddedilir (`?confirm=all` hariç), etkilenen satır sayısına üst sınır.
-- **Sıfır kopya JSON:** sorgu `SELECT coalesce(json_agg(_q), '[]')::text FROM (<sorgu>) _q` ile sarılır; Rust baytları ayrıştırmadan iletir. CSV dışa aktarmada `COPY ... TO STDOUT` akışı doğrudan HTTP gövdesine bağlanır.
-- **Sorgu sınırları:** embed derinliği 3, join 5, satır 1.000, gövde 1 MB, süre 8 sn; keyset pagination; toplu insert 65.535 parametre sınırına göre parçalanır; `ETag` / `If-Match`; `Idempotency-Key`.
-- **Hata eşlemesi:** SQLSTATE → HTTP tablosu `qala-types` içinde tek bir `match` (örneğin `22P02` → 400, `23505` → 409, `57014` → 504); RLS altındaki unique ihlalleri genel mesaja indirgenir.
-- **Şema önbelleği:** event trigger NOTIFY + `qala.schema_version` sayacı + 60 sn TTL; managed profilde yalnızca sayaç sorgulama. sqlx'in hazır sorgu önbelleği DDL sonrası `0A000` verirse temizlenir ve istek bir kez tekrarlanır.
-- `qala-query` ayrıştırıcısı IO'suz; fuzz ve property testleri burada yoğunlaşır.
+- **Exposing a table:** `ENABLE` + `FORCE ROW LEVEL SECURITY`; templates generate `USING` and an explicit `WITH CHECK`; `auth.uid()` is always wrapped as `(SELECT auth.uid())`.
+- **Single database gate:** queries run only through `ScopedTx`; a dirty connection returned to the pool is destroyed.
+- **Column privileges:** operation × column matrix; columns marked sensitive are not included in `INSERT` / `UPDATE` privileges.
+- **Escape hatches closed:** views only if `security_invoker = true`; materialized views cannot be exposed; for partitions only the parent table; RPC through an allowlist, fixed `search_path` in `SECURITY DEFINER` functions.
+- **Unfiltered write block:** unfiltered `PATCH` / `DELETE` is rejected (except with `?confirm=all`), with an upper bound on the number of affected rows.
+- **Zero-copy JSON:** the query is wrapped as `SELECT coalesce(json_agg(_q), '[]')::text FROM (<query>) _q`; Rust forwards the bytes without parsing. For CSV export the `COPY ... TO STDOUT` stream is connected directly to the HTTP body.
+- **Query limits:** embed depth 3, joins 5, rows 1,000, body 1 MB, time 8 s; keyset pagination; bulk inserts are split by the 65,535 parameter limit; `ETag` / `If-Match`; `Idempotency-Key`.
+- **Error mapping:** the SQLSTATE → HTTP table is a single `match` in `qala-types` (for example `22P02` → 400, `23505` → 409, `57014` → 504); unique violations under RLS are reduced to a generic message.
+- **Schema cache:** event trigger NOTIFY + `qala.schema_version` counter + 60 s TTL; in the managed profile only the counter is polled. If sqlx's prepared statement cache returns `0A000` after DDL, it is cleared and the request is retried once.
+- The `qala-query` parser is IO-free; fuzz and property tests are concentrated here.
 
 ### Rate limiting
 
-- **Birinci hat yerel GCRA:** `governor` crate'inin anahtar bazlı limiter'ı; anahtar başına tek bir 64 bit durum, süresi dolanlar periyodik temizlenir. Tek düğümde veritabanına hiç dokunmaz.
-- **Çok düğüm:** `RateStore` trait'inin Postgres uygulaması `UNLOGGED` tablodan limitin yaklaşık %10'u kadar kota kiralar; global ve IP limitleri 16 satıra bölünür. Uzantı kuruluysa paylaşımlı bellek uygulaması (Faz 6).
-- **Saat ve IP:** yerelde monotonik saat (`Instant`), paylaşılan depoda veritabanı saati; `X-Forwarded-For` yalnızca güvenilir proxy'lerden, IPv6 /64 gruplama.
-- Kural motoru bir `tower::Layer`; kural katmanları ve `RateLimit-*` başlıkları değişmedi.
+- **Local GCRA as the first line:** the keyed limiter of the `governor` crate; a single 64-bit state per key, expired entries are cleaned up periodically. On a single node it never touches the database.
+- **Multiple nodes:** the Postgres implementation of the `RateStore` trait leases quota from an `UNLOGGED` table, about 10% of the limit at a time; global and IP limits are split across 16 rows. If the extension is installed, a shared memory implementation (Phase 6).
+- **Clock and IP:** a monotonic clock (`Instant`) locally, the database clock in the shared store; `X-Forwarded-For` only from trusted proxies, IPv6 /64 grouping.
+- The rule engine is a `tower::Layer`; rule layers and the `RateLimit-*` headers did not change.
 
 ### Realtime
 
-- **Bağlantı:** `POST /v1/realtime/ticket` → 30 sn geçerli, tek kullanımlık, projeye bağlı ticket (32 rastgele bayt, yalnızca hash'i saklanır); WebSocket URL'inde bu kullanılır.
-- **LISTEN refcount:** `PgListener` yalnızca aktif abonesi olan projede açılır, son abone gidince 30 sn sonra kapanır; ayrı ve sert `listen_budget`.
-- **Gruplu okuma:** bildirim yalnızca birincil anahtarı taşır; aboneler yetki parmak izine göre gruplanır, grup başına tek okuma (`pk = ANY($1)`), olaylar 20-50 ms birleştirilir.
-- **DELETE:** trigger eski satırı `qala.change_log`'a yazar; yetki bu kopya üzerinden değerlendirilir. Aynı tablo webhook kaynağı ve devam noktasıdır.
-- **Geri basınç:** abone başına sınırlı kuyruk (`tokio::sync::mpsc` kapasitesi); dolunca olaylar atılır ve resync sinyali gider. Teslim garantisi: en fazla bir kez + resync.
-- **NOTIFY kuyruğu:** `pg_notification_queue_usage()` izlenir ve alarm kurulur; dolarsa kümedeki yazmalar hata alır. LISTEN bağlantısı uzun transaction'da tutulmaz.
-- **Çok düğüm:** veri değişiklikleri NOTIFY ile zaten tüm düğümlere ulaşır; presence ve broadcast için `UNLOGGED` tablo + heartbeat (Valkey opsiyonel).
-- **Yetki değişimi:** token WebSocket üzerinden yenilenir; politika değişince veya kullanıcı banlanınca abonelik düşer.
+- **Connection:** `POST /v1/realtime/ticket` → a ticket valid for 30 s, single use, bound to the project (32 random bytes, only its hash is stored); it is used in the WebSocket URL.
+- **LISTEN refcount:** `PgListener` is opened only for a project with active subscribers and closed 30 s after the last subscriber leaves; a separate, hard `listen_budget`.
+- **Batched reads:** a notification carries only the primary key; subscribers are grouped by privilege fingerprint, one read per group (`pk = ANY($1)`), events are coalesced over 20-50 ms.
+- **DELETE:** a trigger writes the old row to `qala.change_log`; privileges are evaluated against this copy. The same table is the webhook source and the resume point.
+- **Backpressure:** a bounded queue per subscriber (`tokio::sync::mpsc` capacity); when it fills, events are dropped and a resync signal is sent. Delivery guarantee: at most once + resync.
+- **NOTIFY queue:** `pg_notification_queue_usage()` is monitored with an alert; if it fills, writes in the cluster fail. The LISTEN connection is not held in a long transaction.
+- **Multiple nodes:** data changes already reach all nodes via NOTIFY; for presence and broadcast an `UNLOGGED` table + heartbeat (Valkey optional).
+- **Privilege change:** the token is refreshed over the WebSocket; the subscription drops when a policy changes or the user is banned.
 
 ### Storage
 
-- Yükleme: bekleyen satır → akışlı yazma (dosya belleğe alınmaz) → tamamlama; kota aynı transaction'da atomik düşülür.
-- Yetim dosya temizliği ve S3 multipart lifecycle kuralı; proje silinince bloblar outbox ile temizlenir.
-- Ağ hataları: tekrar deneme `object_store`'un kendi `RetryConfig`'i ile, zaman aşımı istemci ayarlarıyla yapılır; `StorageBackend`'e ayrı `tower` katmanı sarılmaz. Süre sınırı uzun akışlı yükleme ve indirmeleri kesmemelidir; varsayılanlar kod yazılırken doğrulanır.
-- Yerel disk yalnızca tek düğüm; çok düğümde S3 uyumlu depo zorunlu.
-- Public bucket'lar ayrı, çerezsiz alan adından; `nosniff`; SVG ve HTML `attachment` olarak.
-- Yol kontrolü (`../`, null bayt, unicode normalizasyonu); private nesnelerde `Cache-Control: no-store`; imzalı URL ile indirmede yetki yeniden kontrol edilir; imzalar HMAC-SHA256.
-- Dosya işleme hattı ve adaptörler "Entegrasyonlar ve eklenti sistemi" bölümünde.
+- Upload: pending row → streamed write (the file is not buffered in memory) → completion; quota is deducted atomically in the same transaction.
+- Orphan file cleanup and an S3 multipart lifecycle rule; when a project is deleted its blobs are cleaned up through the outbox.
+- Network errors: retries use `object_store`'s own `RetryConfig`, timeouts use the client settings; no separate `tower` layer is wrapped around `StorageBackend`. The time limit must not cut long streamed uploads and downloads; the defaults are verified while writing the code.
+- Local disk only for a single node; with multiple nodes an S3-compatible store is required.
+- Public buckets on a separate, cookieless domain; `nosniff`; SVG and HTML as `attachment`.
+- Path checks (`../`, null byte, unicode normalization); `Cache-Control: no-store` on private objects; privileges are checked again on download via signed URL; signatures are HMAC-SHA256.
+- The file processing pipeline and adapters are in the "Integrations and plugin system" section.
 
-### WASM eklentileri
+### WASM plugins
 
-- **Olaylar:** `before_signup`, `after_signup`, `before_insert:<tablo>`, `before_update:<tablo>`, özel endpoint'ler (`/v1/fn/{ad}`) ve dosya işleme adımları.
-- **Limitler:** çağrı başına fuel, en fazla 16 MB bellek (manifestte artırılabilir), epoch kesmesiyle süre sınırı.
-- **Yetki modeli:** yalnızca manifestte izin verilen host fonksiyonları: `qala.query()` (çağıranın `Ctx`'i ve RLS'si ile), `qala.fetch()` (yalnızca izinli alan adlarına ve `qala-egress` SSRF korumasından geçerek), `qala.log()`.
-- **`qala.query()` ham SQL kabul etmez** (karar): Data API sorgu dilini ve gövdesini alır; `qala-query` ayrıştırır, adlar şema önbelleğinden `Ident`'e çevrilir ve parametreli SQL üretilir. Fonksiyon çağrısı yalnızca `/v1/rpc` izin listesi ve kurallarıyla yapılır. Hiçbir host fonksiyonu SQL metni almaz: `ScopedTx` içinde tek bir salt okunur ifade bile `set_config('role', ...)` ile `service` rolüne çıkabilir.
-- wasmtime havuzlu bellek ayırıcısı ve önceden derlenmiş modüller; `hooks` feature kapalıyken wasmtime binary'ye girmez.
+- **Events:** `before_signup`, `after_signup`, `before_insert:<table>`, `before_update:<table>`, custom endpoints (`/v1/fn/{name}`) and file processing steps.
+- **Limits:** fuel per call, at most 16 MB of memory (can be raised in the manifest), time limit via epoch interruption.
+- **Permission model:** only host functions allowed in the manifest: `qala.query()` (with the caller's `Ctx` and RLS), `qala.fetch()` (only to allowed domains and through the `qala-egress` SSRF protection), `qala.log()`.
+- **`qala.query()` does not accept raw SQL** (decision): it takes the Data API query language and body; `qala-query` parses it, names are turned into `Ident` from the schema cache and parameterized SQL is generated. Function calls go only through the `/v1/rpc` allowlist and its rules. No host function takes SQL text: inside a `ScopedTx`, even a single read-only statement can escalate to the `service` role with `set_config('role', ...)`.
+- wasmtime pooling allocator and precompiled modules; with the `hooks` feature off, wasmtime does not enter the binary.
 
-#### Kum havuzu sertleştirmesi (karar: deny-by-default)
+#### Sandbox hardening (decision: deny-by-default)
 
-- **Core eklentilere WASI bağlanmaz.** `Linker` boş başlar; yalnızca manifestte izin verilen host fonksiyonları `func_wrap` ile eklenir. Dosya sistemi, ortam değişkeni, argüman, stdio ve soket erişimi yoktur. Tanımsız import isteyen modül yüklenmez. Hook SDK'nın hedefi bu yüzden `wasm32-unknown-unknown`'dır.
-- **WASI gerekirse** (Y26 component yolu): bağlam boş `WasiCtxBuilder::new()` ile kurulur; `inherit_*`, `preopened_dir`, `env` / `args`, TCP / UDP ve ad çözümleme açılmaz. Bunlardan birini açmak ayrı bir tasarım kararı ve manifest izni ister.
-- **Her `Store` için limit zorunlu:** fuel, epoch süresi ve bellek. Değerler manifestten gelir, sunucudaki üst sınırı aşamaz.
-- **Kullanılmayan özellikler kapalı:** SIMD ve relaxed SIMD. Reference types **açık kalır**: Rust 1.82 ve sonrası wasm hedeflerinde varsayılan olarak üretir; kapatmak bu derleyiciyle yazılan eklentileri bozabilir.
+- **No WASI is linked to core plugins.** The `Linker` starts empty; only host functions allowed in the manifest are added with `func_wrap`. There is no access to the file system, environment variables, arguments, stdio or sockets. A module that requests an undefined import is not loaded. This is why the Hook SDK targets `wasm32-unknown-unknown`.
+- **If WASI is needed** (the Y26 component path): the context is built with an empty `WasiCtxBuilder::new()`; `inherit_*`, `preopened_dir`, `env` / `args`, TCP / UDP and name resolution are not enabled. Enabling any of them requires a separate design decision and a manifest permission.
+- **Limits are required for every `Store`:** fuel, epoch time and memory. Values come from the manifest and cannot exceed the server's upper bound.
+- **Unused features are off:** SIMD and relaxed SIMD. Reference types **stay on**: Rust 1.82 and later emit them by default on wasm targets; turning them off could break plugins built with that compiler.
 
 ```rust
 let mut config = Config::new();
 config.consume_fuel(true);
-config.epoch_interruption(true);                  // ayrı bir görev engine.increment_epoch() çağırır
+config.epoch_interruption(true);                  // a separate task calls engine.increment_epoch()
 config.wasm_simd(false);
 config.wasm_relaxed_simd(false);
 
-// Her çağrıda:
+// On every call:
 // limits = StoreLimitsBuilder::new().memory_size(max_memory).memories(1).instances(1)
 //              .trap_on_grow_failure(true).build();
 store.limiter(|s| &mut s.limits);
-store.set_fuel(max_fuel)?;                        // ayarlanmazsa 0: hemen trap
-store.set_epoch_deadline(deadline_ticks);         // ayarlanmazsa hemen trap
+store.set_fuel(max_fuel)?;                        // 0 if not set: immediate trap
+store.set_epoch_deadline(deadline_ticks);         // immediate trap if not set
 ```
 
-Kum havuzu bu ayarlara ek olarak sürüm sabitlemesine (D5) dayanır: fuel ve epoch, derleyici hatasından doğan kaçışları durdurmaz. Güvenilmeyen çok kiracılı kurulumlar için süreç izolasyonu Y27'dedir.
+In addition to these settings the sandbox relies on version pinning (D5): fuel and epoch do not stop escapes caused by compiler bugs. Process isolation for untrusted multi-tenant deployments is in Y27.
 
-### `qala` Postgres uzantısı (pgrx, opsiyonel)
+### `qala` Postgres extension (pgrx, optional)
 
-- **Hızlı RLS yardımcıları:** `auth.uid()` ve `auth.claims()` claim JSON'unu transaction başına bir kez ayrıştırır.
-- **SQL'den güvenlik denetimi:** `SELECT * FROM qala.lint();` panel ile aynı kuralları (FORCE RLS, WITH CHECK, security\_invoker, kolon yetkileri) çalıştırır.
-- **Kabul edilmiş riskin kapatılması (v0.2 sonrası):** `request.jwt.claims` ayarı SQL ile değiştirilebilir. Uzantı, Qala'nın imzaladığı claim'leri doğrulayarak bu riski kapatabilir; Uzantısız kurulumda bu ancak daha yavaş bir SQL fonksiyonuyla mümkündür.
-- **SQL içinden rate limit (Faz 6):** `qala.check_rate(key, rate, burst)`.
-- **Geri dönüş:** uzantı kurulamıyorsa (çoğu yönetilen Postgres) aynı adlı saf SQL fonksiyonları kurulur; davranış aynı, yalnızca daha yavaş.
+- **Fast RLS helpers:** `auth.uid()` and `auth.claims()` parse the claim JSON once per transaction.
+- **Security audit from SQL:** `SELECT * FROM qala.lint();` runs the same rules as the console (FORCE RLS, WITH CHECK, security\_invoker, column privileges).
+- **Closing an accepted risk (after v0.2):** the `request.jwt.claims` setting can be changed with SQL. The extension can close this risk by verifying claims signed by Qala; without the extension this is only possible with a slower SQL function.
+- **Rate limiting from inside SQL (Phase 6):** `qala.check_rate(key, rate, burst)`.
+- **Fallback:** if the extension cannot be installed (most managed Postgres), pure SQL functions with the same names are installed; the behaviour is the same, only slower.
 
-### Qala Console, SDK ve CLI
+### Qala Console, SDK and CLI
 
-- Yönetim arayüzü ayrı bir uygulamadır (Qala Console) ve Qala'ya yalnızca Management API üzerinden bağlanır; ayrıntılar "Ayarlar ve Management API" bölümünde. SQL konsolu salt okunurdur, ayrı `p_<id>_sql` bağlantısıyla çalışır ("Serbest SQL yolu"); tehlikeli komutlar kapalı, her sorgu audit'e.
-- SQL konsolunda `COPY ... PROGRAM`, `dblink` ve güvensiz PL dilleri kapalıdır.
-- Konsol içeriği: projeler, tablo editörü, kullanıcılar, politika oluşturucu, kolon yetkileri, tüm ayarlar, API anahtarları, gelen kutusu, `qala doctor` raporu. Dil: Türkçe, Azerbaycanca, İngilizce.
-- API tipleri `qala-types` içinde; `ts-rs` SDK ve konsol için TypeScript tiplerini üretir. SDK token yenilemeyi, realtime ticket'ını ve resync'i kendisi yönetir.
+- The management UI is a separate application (Qala Console) and connects to Qala only through the Management API; details are in the "Settings and the Management API" section. The SQL console is read-only and runs over the separate `p_<id>_sql` connection ("Free SQL path"); dangerous commands are disabled, every query goes to the audit log.
+- `COPY ... PROGRAM`, `dblink` and untrusted PL languages are disabled in the SQL console.
+- Console contents: projects, table editor, users, policy builder, column privileges, all settings, API keys, inbox, the `qala doctor` report. Languages: Turkish, Azerbaijani, English.
+- API types live in `qala-types`; `ts-rs` generates TypeScript types for the SDK and the console. The SDK handles token refresh, the realtime ticket and resync itself.
 - CLI: `qala serve`, `qala migrate`, `qala project create`, `qala keys create`, `qala admin create`, `qala settings pull / diff / push`, `qala gen types`, `qala doctor`.
 
-## Bot koruması ve herkese açık formlar
+## Bot protection and public forms
 
-İletişim formu gibi oturumsuz yazma noktaları için katmanlı bir bot koruması var; varsayılan olarak üçüncü bir hizmete bağlı değildir. Aynı koruma kayıt, şifre sıfırlama, magic link ve herkese açık tablolara yazma için de kullanılır. Crate'ler: `qala-abuse` ve `qala-forms`.
+Sessionless write endpoints such as a contact form have layered bot protection; by default it does not depend on a third-party service. The same protection is used for signup, password reset, magic links and writes to public tables. Crates: `qala-abuse` and `qala-forms`.
 
-### Forms modülü
+### Forms module
 
-- **Form tanımı panelde:** alanlar ve doğrulama kuralları, hedef (`qala.form_submissions` veya kullanıcının tablosu), bildirim (e-posta, webhook), izinli origin'ler.
-- **Uç noktalar:** `GET /v1/forms/{form}/challenge` (imzalı token + PoW görevi), `POST /v1/forms/{form}` (gönderim).
-- **Siteye bağlama:** `qala.forms.submit('iletisim', { ad, eposta, mesaj })` veya SDK'sız sade HTML formları için `qala-forms.js` betik.
-- **Saklama ve bildirim:** partition'lı tablo, 90 gün; panelde gelen kutusu ve spam kutusu; bildirimler outbox ile, başlık enjeksiyonuna karşı temizlenmiş `Reply-To` ve konu.
+- **Form definition in the console:** fields and validation rules, target (`qala.form_submissions` or the user's table), notification (email, webhook), allowed origins.
+- **Endpoints:** `GET /v1/forms/{form}/challenge` (signed token + PoW task), `POST /v1/forms/{form}` (submission).
+- **Connecting a site:** `qala.forms.submit('contact', { name, email, message })` or the `qala-forms.js` script for plain HTML forms without the SDK.
+- **Storage and notification:** partitioned table, 90 days; inbox and spam box in the console; notifications through the outbox, with `Reply-To` and subject sanitized against header injection.
 
-### Katmanlı bot koruması
+### Layered bot protection
 
-| Katman | Nasıl çalışır | Neyi durdurur |
+| Layer | How it works | What it stops |
 | --- | --- | --- |
-| 1. İmzalı form token'ı | HMAC imzalı {form, zaman, nonce}; 3 sn'den hızlı gönderim reddedilir, 2 saatten eski token geçersiz, nonce tek kullanımlık | Basit betikler, tekrar gönderim |
-| 2. Honeypot alanı | Görünmez alan doluysa spam kutusuna | Körlemesine dolduran botlar |
-| 3. Proof-of-work (ALTCHA uyumlu) | Tarayıcı Web Worker'da SHA-256 görevi çözer; zorluk risk skoruna göre artar; çerez ve üçüncü taraf yok | Toplu gönderimi pahalılaştırır |
-| 4. Rate limit | IP, form ve e-posta başına GCRA (`governor`) | Sel saldırıları |
-| 5. İçerik kontrolleri | Bağlantı sayısı sınırı, engelli kelimeler, tek kullanımlık e-posta alan adları, tekrar eden içerik hash'i | Spam içerik |
-| 6. Opsiyonel CAPTCHA | `CaptchaVerifier` trait'i: Cloudflare Turnstile, hCaptcha, reCAPTCHA adaptörleri; doğrulama `qala-egress` üzerinden | Yüksek riskli trafikte ek kanıt |
+| 1. Signed form token | HMAC-signed {form, time, nonce}; submissions faster than 3 s are rejected, tokens older than 2 hours are invalid, the nonce is single use | Simple scripts, replayed submissions |
+| 2. Honeypot field | If the invisible field is filled, the submission goes to the spam box | Bots that fill everything blindly |
+| 3. Proof-of-work (ALTCHA compatible) | The browser solves a SHA-256 task in a Web Worker; difficulty grows with the risk score; no cookies and no third party | Makes bulk submission expensive |
+| 4. Rate limit | GCRA (`governor`) per IP, form and email | Flood attacks |
+| 5. Content checks | Link count limit, blocked words, disposable email domains, hash of repeated content | Spam content |
+| 6. Optional CAPTCHA | `CaptchaVerifier` trait: Cloudflare Turnstile, hCaptcha, reCAPTCHA adapters; verification through `qala-egress` | Extra proof for high-risk traffic |
 
-- **Risk skoru:** sinyaller birleşip karar verir: kabul, daha zor PoW, CAPTCHA, spam kutusu veya ret. Şüpheli gönderim silinmez, spam kutusunda bekler.
-- **Varsayılan:** katman 1-5 açık, CAPTCHA kapalı; veri üçüncü tarafa gitmez. JavaScript'siz gönderim daha sıkı limitle kabul edilir ve spam kutusuna düşer. IP'ler günlük tuzla hash'lenir.
+- **Risk score:** signals are combined into a decision: accept, harder PoW, CAPTCHA, spam box or reject. A suspicious submission is not deleted; it waits in the spam box.
+- **Default:** layers 1-5 on, CAPTCHA off; no data goes to a third party. Submissions without JavaScript are accepted with a stricter limit and land in the spam box. IPs are hashed with a daily salt.
 
-### Rust'a özgü uygulama
+### Rust-specific implementation
 
-- `ChallengeToken` tipi yalnızca doğrulayıcı tarafından kurulabilir; korumalı uçların handler'ı parametre olarak `Verified<ChallengeToken>` ister. Herkese açık yazma uçları yalnızca `public_write()` router yardımcısıyla kaydedilir; bu yardımcı yalnızca bu parametreyi alan handler'ı kabul eder, korumasız handler verilirse kod derlenmez.
-- HMAC ve PoW karşılaştırmaları sabit zamanlı (`subtle` crate'i); PoW doğrulaması `sha2` ile tek hash, sunucuya maliyeti mikro saniyeler mertebesinde.
-- Kullanıcıya özel spam kuralları WASM eklentisi olarak yazılabilir (yeni eklenti türü: `abuse-check`); eklenti yalnızca bir risk puanı döndürür, kararı çekirdek verir.
+- The `ChallengeToken` type can only be constructed by the verifier; handlers of protected endpoints take `Verified<ChallengeToken>` as a parameter. Public write endpoints are registered only through the `public_write()` router helper; this helper accepts only handlers that take this parameter, so passing an unprotected handler does not compile.
+- HMAC and PoW comparisons are constant time (the `subtle` crate); PoW verification is a single hash with `sha2`, costing the server on the order of microseconds.
+- User-specific spam rules can be written as a WASM plugin (new plugin type: `abuse-check`); the plugin only returns a risk score, the core makes the decision.
 
-### Aynı korumayı kullanan diğer noktalar
+### Other places that use the same protection
 
-- **Kayıt, şifre sıfırlama, magic link, anonim giriş:** imzalı token + PoW + rate limit + tek kullanımlık e-posta kontrolü; aynı adrese saatte en fazla 3 doğrulama / sıfırlama e-postası.
-- **Hesap tespiti:** kayıt ve sıfırlama yanıtları kullanıcı var olsun ya da olmasın aynı.
-- **Kimlik bilgisi doldurma:** IP + e-posta rate limit; isteğe bağlı sızdırılmış şifre kontrolü (Have I Been Pwned k-anonymity; varsayılan kapalı).
-- **Herkese açık tabloya yazma ve dosya yükleme:** tabloya veya bucket'a "bot koruması gerekli" işareti; istek geçerli challenge token'ı ister.
-- **Panelde "Kötüye kullanım" ekranı:** engellenen istekler, spam oranı, katman bazlı istatistik.
+- **Signup, password reset, magic link, anonymous sign-in:** signed token + PoW + rate limit + disposable email check; at most 3 verification / reset emails per hour to the same address.
+- **Account enumeration:** signup and reset responses are the same whether or not the user exists.
+- **Credential stuffing:** IP + email rate limit; optional breached password check (Have I Been Pwned k-anonymity; off by default).
+- **Writes to public tables and file uploads:** a "bot protection required" flag on the table or bucket; the request needs a valid challenge token.
+- **"Abuse" screen in the console:** blocked requests, spam rate, per-layer statistics.
 
-## Ek özellikler (v2.1)
+## Additional features (v2.1)
 
-Rakip araştırmasından sonra eklenen on bir özellik. İlk beşi v0.1'e girer; diğerleri v0.2'nin kapsamıdır. Fazlara dağılımı Yol haritası bölümündeki tabloda.
+Eleven features added after the competitor research. The first five go into v0.1; the others are the scope of v0.2. Their distribution across phases is in the table in the Roadmap section.
 
-### 1. Passkey (WebAuthn) ile parolasız giriş
+### 1. Passwordless sign-in with passkeys (WebAuthn)
 
-- Passkey kaydı ve girişi; kullanıcı adı girmeden giriş (discoverable credential). Parola isteğe bağlıdır: hesap yalnızca passkey ile de oluşturulabilir.
-- Passkey oltalamaya (phishing) dayanıklı olduğu için MFA olarak da sayılır.
-- Tablo `auth.webauthn_credentials`: credential id, açık anahtar, imza sayacı, transport'lar, AAGUID, kullanıcının verdiği ad, son kullanım.
-- RP ID projenin alan adıdır; birden fazla origin izin listesiyle desteklenir.
-- Hesap kurtarma: e-posta doğrulaması + ikinci passkey eklemeye yönlendirme; panelde kullanıcının passkey'lerini listeleme ve iptal.
-- SDK conditional UI'ı destekler (`autocomplete="username webauthn"`), Faz 4.
-- Kütüphane: webauthn-rs (MPL-2.0, `deny.toml`'da izinli).
+- Passkey registration and sign-in; sign-in without entering a username (discoverable credential). A password is optional: an account can also be created with a passkey only.
+- Because passkeys are phishing resistant, they also count as MFA.
+- Table `auth.webauthn_credentials`: credential id, public key, signature counter, transports, AAGUID, user-given name, last use.
+- The RP ID is the project's domain; multiple origins are supported through an allowlist.
+- Account recovery: email verification + prompting to add a second passkey; listing and revoking a user's passkeys in the console.
+- The SDK supports conditional UI (`autocomplete="username webauthn"`), Phase 4.
+- Library: webauthn-rs (MPL-2.0, allowed in `deny.toml`).
 
-### 2. Apple ve Google ile yerel (native) giriş
+### 2. Native sign-in with Apple and Google
 
-- Mobil uygulama, cihazdaki Apple / Google girişinden aldığı kimlik token'ını gönderir: `POST /v1/auth/token?grant_type=id_token` (sağlayıcı, token, nonce). Tarayıcı yönlendirmesi yok.
-- Sunucu token'ı sağlayıcının JWKS'i ile doğrular: imza, `iss`, `aud` (uygulamanın client id'si), `exp`, `nonce`.
-- Apple e-postayı yalnızca ilk girişte verir; o anda saklanır. "E-postamı gizle" relay adresleri desteklenir.
-- Hesap bağlama kuralı OAuth ile aynı: yalnızca doğrulanmış e-postayla.
+- The mobile app sends the identity token it got from the on-device Apple / Google sign-in: `POST /v1/auth/token?grant_type=id_token` (provider, token, nonce). No browser redirect.
+- The server verifies the token with the provider's JWKS: signature, `iss`, `aud` (the app's client id), `exp`, `nonce`.
+- Apple provides the email only on the first sign-in; it is stored at that moment. "Hide my email" relay addresses are supported.
+- The account linking rule is the same as OAuth: only with a verified email.
 
-### 3. Zamanlanmış işler (cron) ve kuyruklar
+### 3. Scheduled jobs (cron) and queues
 
-- **Cron:** `qala.cron_jobs` (ad, cron ifadesi, zaman dilimi, hedef, açık / kapalı) ve partition'lı `qala.job_runs` (14 gün). Hedef bir SQL fonksiyonu, webhook veya WASM eklentisi olabilir. En kısa aralık 1 dakika.
-- **Zamanlayıcı Qala'nın içinde:** lider kilidiyle çok düğümde tek kez çalışır. pg\_cron gerektirmediği için uzantı kurdurmayan yönetilen Postgres'te de çalışır.
-- **Kuyruklar:** `send`, `read` (görünürlük süresiyle), `delete`, `archive`; `FOR UPDATE SKIP LOCKED`, tekrar deneme sayısı, dead-letter. Erişim RLS ile. SDK: `qala.queue('emails').send({...})`. pgmq kuruluysa opsiyonel adaptör olarak kullanılabilir.
-- Altyapı Faz 0'daki outbox ve işçi crate'inin (`qala-jobs`) kullanıcıya açılmış hâlidir; yeni bir motor yazılmaz.
-- Panelde iş listesi, son çalışmalar, hata logları ve "şimdi çalıştır" düğmesi.
+- **Cron:** `qala.cron_jobs` (name, cron expression, time zone, target, on / off) and the partitioned `qala.job_runs` (14 days). The target can be an SQL function, a webhook or a WASM plugin. The shortest interval is 1 minute.
+- **The scheduler lives inside Qala:** with a leader lock it runs once across multiple nodes. Since it does not need pg\_cron, it also works on managed Postgres that does not allow installing extensions.
+- **Queues:** `send`, `read` (with a visibility timeout), `delete`, `archive`; `FOR UPDATE SKIP LOCKED`, retry count, dead-letter. Access through RLS. SDK: `qala.queue('emails').send({...})`. If pgmq is installed, it can be used as an optional adapter.
+- The infrastructure is the Phase 0 outbox and worker crate (`qala-jobs`) exposed to users; no new engine is written.
+- Job list, recent runs, error logs and a "run now" button in the console.
 
-### 4. AI ajanları için MCP sunucusu
+### 4. MCP server for AI agents
 
-- Binary'ye gömülü `/mcp` ucu (Streamable HTTP). Claude, Cursor gibi araçlar projeye bağlanıp şema tasarlayabilir.
-- **Okuma araçları (varsayılan):** tablo ve kolon listesi, politika okuma, ayrı `p_<id>_sql` bağlantısıyla salt okunur SQL (5 sn sınır; "Serbest SQL yolu"), `qala doctor` raporu, log arama, doküman arama.
-- **Yazma araçları (ayrı kapsam):** migration uygulama, tablo açma, politika oluşturma. Prodüksiyon projelerinde varsayılan kapalı; açıksa her yazma panelde onay ister.
-- **Kimlik:** proje bazlı, kapsamlı (`mcp:read` / `mcp:write`) ve kısa ömürlü yönetim token'ı; her çağrı audit'e yazılır.
-- **Prompt injection'a karşı:** tablo içerikleri araç çıktısında "veri" olarak işaretlenir; satır sayısı ve çıktı boyutu sınırlıdır.
+- A `/mcp` endpoint embedded in the binary (Streamable HTTP). Tools such as Claude and Cursor can connect to a project and design schemas.
+- **Read tools (default):** table and column lists, reading policies, read-only SQL over the separate `p_<id>_sql` connection (5 s limit; "Free SQL path"), the `qala doctor` report, log search, documentation search.
+- **Write tools (separate scope):** applying migrations, exposing tables, creating policies. Off by default on production projects; when on, every write requires approval in the console.
+- **Identity:** a per-project, scoped (`mcp:read` / `mcp:write`) and short-lived management token; every call is written to the audit log.
+- **Against prompt injection:** table contents are marked as "data" in tool output; the number of rows and the output size are limited.
 
-### 5. Zamanlanmış yedekleme ve kendini güncelleme
+### 5. Scheduled backups and self-update
 
-- **`qala backup`:** proje başına `pg_dump` (custom format) + storage manifest, zstd ile sıkıştırılır, age ile şifrelenir, S3 uyumlu depoya veya diske yazılır. Zamanlama cron modülünden; rotasyon varsayılanı 7 günlük + 4 haftalık + 12 aylık. Geri yükleme `qala restore`.
-- Küçük kurulumlar için yeterlidir; büyük kurulumlarda PITR önerisi geçerliliğini korur.
-- **`qala update`:** yeni sürümü indirir, imzasını doğrular, önce yedek alır, migration uyumunu kontrol eder, sonra yeniden başlatır. Önceki binary geri dönüş için saklanır. Docker kurulumunda kapalıdır (imaj güncellenir).
+- **`qala backup`:** per project `pg_dump` (custom format) + storage manifest, compressed with zstd, encrypted with age, written to an S3-compatible store or disk. Scheduling comes from the cron module; the default rotation is 7 daily + 4 weekly + 12 monthly. Restore with `qala restore`.
+- Enough for small deployments; for large deployments the PITR recommendation still stands.
+- **`qala update`:** downloads the new version, verifies its signature, takes a backup first, checks migration compatibility, then restarts. The previous binary is kept for rollback. Disabled in Docker deployments (the image is updated instead).
 
-### 6. Mesajlaşma: e-posta, SMS, push
+### 6. Messaging: email, SMS, push
 
-- `Messenger` adaptörleri: e-posta (SMTP + HTTP API'li sağlayıcılar), SMS (Azerbaycan ve Türkiye'deki yerel sağlayıcılar + global sağlayıcılar), push (FCM HTTP v1, APNs), opsiyonel WhatsApp Business.
-- Konu (topic) ve abone modeli; cihaz token kaydı (`messaging.devices`); çok dilli şablonlar (tr, az, en); zamanlanmış gönderim (cron); teslim durumu ve tekrar deneme (outbox).
-- **SMS dolandırıcılığına karşı (SMS pumping):** ülke izin listesi, numara ve IP başına limit, proje başına günlük SMS kotası, bot koruması zorunlu.
-- Numara öneki / aralık engelleme listesi panelde. Opsiyonel sağlayıcı dolandırıcılık sinyali varsayılan kapalıdır (numaralar üçüncü tarafa gider); tek başına ret nedeni değil, risk skoruna girdidir.
-- Auth'a bağlantı: SMS ve WhatsApp ile tek kullanımlık kod (giriş veya MFA).
+- `Messenger` adapters: email (SMTP + providers with an HTTP API), SMS (local providers in Azerbaijan and Turkey + global providers), push (FCM HTTP v1, APNs), optional WhatsApp Business.
+- Topic and subscriber model; device token registration (`messaging.devices`); multilingual templates (tr, az, en); scheduled sending (cron); delivery status and retries (outbox).
+- **Against SMS fraud (SMS pumping):** country allowlist, limits per number and IP, daily SMS quota per project, bot protection required.
+- Number prefix / range blocklist in the console. The optional provider fraud signal is off by default (numbers go to a third party); on its own it is not a reason to reject, it is an input to the risk score.
+- Link to auth: one-time codes via SMS and WhatsApp (sign-in or MFA).
 
-### 7. Mobil uygulama doğrulaması (attestation)
+### 7. Mobile app attestation
 
-- `AttestationVerifier` adaptörleri: Android Play Integrity, iOS App Attest / DeviceCheck. Web'de bunun yerine bot koruması kullanılır.
-- Akış: mobil SDK doğrulama alır → `POST /v1/attest` → Qala kısa ömürlü (1 saat) bir uygulama token'ı verir → istekler bu token'ı taşır.
-- Proje ayarı: önce **izleme modu** (yalnızca loglar), trafik incelendikten sonra **zorunlu mod**. Geliştirme ve CI için debug token'ları.
-- Play Integrity: SDK, standard request ve remediation dialog kodlarını destekler; minimum Android API 23 SDK dokümanında belirtilir.
-- Tüm kötüye kullanımı durdurmaz; rate limit ve RLS'nin yerine geçmez, üstüne eklenir.
+- `AttestationVerifier` adapters: Android Play Integrity, iOS App Attest / DeviceCheck. On the web, bot protection is used instead.
+- Flow: the mobile SDK gets an attestation → `POST /v1/attest` → Qala issues a short-lived (1 hour) app token → requests carry this token.
+- Project setting: first **monitor mode** (logs only), then **enforce mode** after the traffic has been reviewed. Debug tokens for development and CI.
+- Play Integrity: the SDK supports standard requests and remediation dialog codes; the minimum Android API 23 is stated in the SDK documentation.
+- It does not stop all abuse; it does not replace rate limiting and RLS, it is added on top of them.
 
-### 8. Takımlar ve organizasyonlar
+### 8. Teams and organizations
 
-- Tablolar: `auth.teams`, `auth.team_members` (rol), `auth.invitations` (hash'li token, e-posta, süre).
-- Roller: owner, admin, member, viewer + projeye özel roller. Son owner silinemez; sahiplik devri var.
-- Üyelik JWT'ye konmaz (token şişer ve bayatlar). Bunun yerine politika yardımcıları: `auth.is_member(team_id)`, `auth.has_role(team_id, 'admin')`; `STABLE` ve sorgu başına bir kez çalışacak şekilde sarılır.
-- Hazır politika şablonu: "takım üyeleri okur, adminler yazar". Davet e-postası mesajlaşma modülüyle gider.
+- Tables: `auth.teams`, `auth.team_members` (role), `auth.invitations` (hashed token, email, expiry).
+- Roles: owner, admin, member, viewer + project-specific roles. The last owner cannot be removed; ownership can be transferred.
+- Membership is not put into the JWT (the token would bloat and go stale). Instead there are policy helpers: `auth.is_member(team_id)`, `auth.has_role(team_id, 'admin')`; marked `STABLE` and wrapped so they run once per query.
+- Ready-made policy template: "team members read, admins write". Invitation emails go through the messaging module.
 
-### 9. Şifreli kolonlar
+### 9. Encrypted columns
 
-- Panelde kolon "şifreli" işaretlenir (örneğin kimlik numarası, telefon). Değer AES-256-GCM ile proje veri anahtarıyla şifrelenip `bytea` olarak saklanır; veri anahtarı ana anahtarla sarılıdır.
-- API yalnızca yetkili role çözülmüş değeri döndürür. Veritabanı dökümü sızsa bile bu kolonlar okunamaz.
-- Eşitlik araması için opsiyonel "kör indeks" kolonu (HMAC). Sıralama ve aralık sorgusu desteklenmez; bu sınır panelde açıkça yazılır.
-- Her şifreli değer sürüm / algoritma baytı ve anahtar kimliği taşır; ileride algoritma değişimi mümkündür, şimdilik ikinci algoritma yoktur.
-- Rastgele nonce'lu AES-GCM'de anahtar başına şifreleme sayısı sınırlıdır (NIST SP 800-38D: 2³²); sayaç tutulur ve sınıra yaklaşmadan anahtar döndürülür.
-- Anahtar rotasyonu: yeni veri anahtarı + arka planda yeniden şifreleme işi. KVKK için kullanıcı başına anahtar silme (crypto-shredding) ileride bu altyapı üzerine kurulur.
+- A column is marked "encrypted" in the console (for example an ID number or phone number). The value is encrypted with AES-256-GCM using the project data key and stored as `bytea`; the data key is wrapped with the master key.
+- The API returns the decrypted value only to an authorized role. Even if a database dump leaks, these columns cannot be read.
+- An optional "blind index" column (HMAC) for equality search. Sorting and range queries are not supported; this limit is stated clearly in the console.
+- Each encrypted value carries a version / algorithm byte and a key id; changing the algorithm later is possible, but for now there is no second algorithm.
+- With random-nonce AES-GCM, the number of encryptions per key is limited (NIST SP 800-38D: 2³²); a counter is kept and the key is rotated before the limit is approached.
+- Key rotation: new data key + a background re-encryption job. Per-user key deletion (crypto-shredding) for KVKK will later be built on this infrastructure.
 
-### 10. Güvenlik duvarı kuralları
+### 10. Firewall rules
 
-- Proje başına IP / CIDR izin ve engel listeleri; ilk kontrol olarak, rate limit'ten önce, bellekte çalışır.
-- Ülke bazlı kurallar için opsiyonel DB-IP Lite veritabanı (CC BY 4.0).
-- DB-IP Lite `.mmdb` dosyası `maxminddb` crate'i ile okunur; atıf (CC BY 4.0) gösterilir, dosya `qala-housekeeping` ile aylık güncellenir (indirme `qala-egress` üzerinden). CIDR ve prefix ağacı crate'i kod yazılırken seçilir.
-- Hazır şablonlar: "yönetim paneli yalnızca ofis IP'sinden", "kayıt yalnızca seçili ülkelerden", "bu IP aralığını engelle".
+- Per-project IP / CIDR allow and block lists; the first check, before rate limiting, running in memory.
+- Optional DB-IP Lite database (CC BY 4.0) for country-based rules.
+- The DB-IP Lite `.mmdb` file is read with the `maxminddb` crate; attribution (CC BY 4.0) is shown, and the file is updated monthly by `qala-housekeeping` (downloaded through `qala-egress`). The CIDR and prefix tree crate is chosen while writing the code.
+- Ready-made templates: "admin console only from the office IP", "signup only from selected countries", "block this IP range".
 
-### 11. Geliştirici deneyimi
+### 11. Developer experience
 
-- **OpenAPI 3.1:** şemadan otomatik `/v1/openapi.json`; panelde API gezgini.
-- **`qala db pull / diff / push`:** şemayı SQL migration dosyalarına çeker, fark üretir, yıkıcı değişiklikte onay ister.
-- **Önizleme kopyası (branch):** `qala project branch`; yalnızca şema veya şema + veri; süre dolunca otomatik silinir.
-- **İçe aktarma:** `qala import supabase | pocketbase`. Kullanıcıların bcrypt hash'leri korunur ve ilk girişte Argon2id'ye yeniden hash'lenir; tablolar ve storage taşınır.
+- **OpenAPI 3.1:** `/v1/openapi.json` generated automatically from the schema; an API explorer in the console.
+- **`qala db pull / diff / push`:** pulls the schema into SQL migration files, produces a diff, asks for confirmation on destructive changes.
+- **Preview copy (branch):** `qala project branch`; schema only or schema + data; deleted automatically when it expires.
+- **Import:** `qala import supabase | pocketbase`. Users' bcrypt hashes are preserved and rehashed with Argon2id on first sign-in; tables and storage are migrated.
 
-### Rust'ta uygulama
+### Implementation in Rust
 
-| # | Özellik | Rust'ta uygulama |
+| # | Feature | Implementation in Rust |
 | --- | --- | --- |
-| 1 | Passkey (WebAuthn) | webauthn-rs (MPL-2.0, `deny.toml`'da izinli); kayıt ve doğrulama durumu tipli (`PasskeyRegistration` / `PasskeyAuthentication`) |
-| 2 | Apple / Google yerel giriş | Sağlayıcı JWKS'i `ArcSwap` önbelleğinde; `VerifiedIdToken` yalnızca doğrulayıcıdan çıkar |
-| 3 | Cron ve kuyruklar | `qala-jobs` üzerine `qala-cron`; zamanlayıcı tokio görevi, lider kilidiyle tek düğümde |
-| 4 | MCP sunucusu | Resmi Rust MCP SDK'sı; SQL aracı `SandboxTx` ile `p_<id>_sql` bağlantısında çalışır |
-| 5 | Yedekleme ve güncelleme | age crate (MIT / Apache-2.0); Docker kurulumunda `update` kapalı |
-| 6 | Mesajlaşma | `Messenger` trait'i, adaptörler ayrı feature (`sms`, `push`) |
-| 7 | Mobil attestation | `AttestationVerifier` trait'i; `Ctx` içinde opsiyonel `AttestedApp` |
-| 8 | Takımlar | Roller `TeamRole` enum'u; pgrx uzantısı kuruluysa üyelik kontrolü transaction başına önbelleklenir |
-| 9 | Şifreli kolonlar | aes-gcm crate (RustCrypto); değer `Encrypted<T>` tipinde taşınır, çözme yalnızca `DecryptCapability` olan rolle mümkün; düz metnin yanlışlıkla serileştirilmesi derlenmez |
-| 10 | Güvenlik duvarı | Bellekte prefix ağacı; ilk `tower::Layer` |
-| 11 | Geliştirici deneyimi | OpenAPI şeması `qala-types` tiplerinden üretilir; parola doğrulayıcı bcrypt'i yalnızca okuma için kabul eder |
+| 1 | Passkey (WebAuthn) | webauthn-rs (MPL-2.0, allowed in `deny.toml`); registration and verification state is typed (`PasskeyRegistration` / `PasskeyAuthentication`) |
+| 2 | Native Apple / Google sign-in | Provider JWKS in an `ArcSwap` cache; `VerifiedIdToken` comes only out of the verifier |
+| 3 | Cron and queues | `qala-cron` on top of `qala-jobs`; the scheduler is a tokio task, on a single node via the leader lock |
+| 4 | MCP server | The official Rust MCP SDK; the SQL tool runs with `SandboxTx` on the `p_<id>_sql` connection |
+| 5 | Backup and update | age crate (MIT / Apache-2.0); `update` disabled in Docker deployments |
+| 6 | Messaging | `Messenger` trait, adapters as separate features (`sms`, `push`) |
+| 7 | Mobile attestation | `AttestationVerifier` trait; optional `AttestedApp` inside `Ctx` |
+| 8 | Teams | Roles as the `TeamRole` enum; if the pgrx extension is installed, the membership check is cached per transaction |
+| 9 | Encrypted columns | aes-gcm crate (RustCrypto); the value is carried as the `Encrypted<T>` type, decryption only possible with a role holding `DecryptCapability`; accidentally serializing plaintext does not compile |
+| 10 | Firewall | In-memory prefix tree; the first `tower::Layer` |
+| 11 | Developer experience | The OpenAPI schema is generated from `qala-types` types; the password verifier accepts bcrypt only for reading |
 
-## Ayarlar ve Management API (v2.2)
+## Settings and the Management API (v2.2)
 
-Qala'daki her davranış bir ayardır ve tümü, Qala'ya bağlanan ayrı bir arayüz olan **Qala Console** üzerinden değiştirilir. Qala binary'si arayüz içermez; yalnızca API sunar.
+Every behaviour in Qala is a setting, and all of them are changed through **Qala Console**, a separate UI that connects to Qala. The Qala binary contains no UI; it only serves an API.
 
-### Mimari
+### Architecture
 
-- **Management API (`/admin/v1/...`):** konsolun yaptığı her şey bir API çağrısıdır. Aynı API'yi CLI, MCP sunucusu ve ileride bir Terraform sağlayıcısı kullanır; konsolun özel bir arka kapısı yoktur.
-- **Qala Console:** ayrı bir Svelte uygulaması. Statik dosya olarak herhangi bir yerde, Qala'dan farklı bir alan adında barındırılır. Tek konsoldan birden fazla Qala sunucusu yönetilebilir.
-- **Kimlik:** admin oturumu (Argon2id + zorunlu MFA, passkey önerilir) veya kapsamlı yönetim token'ı (alan × okuma / yazma, proje bazlı, süreli). Konsolun origin'i sunucu ayarında izin listesindedir; çerez `__Host-` önekli ve CSRF korumalı.
-- **Yönetim rolleri:** sunucu sahibi, proje admin'i, proje geliştiricisi (ayarları okur, şemayı değiştirir), salt okunur. Her ayar alanı rol bazlı kilitlenebilir.
+- **Management API (`/admin/v1/...`):** everything the console does is an API call. The CLI, the MCP server and, later, a Terraform provider use the same API; the console has no special back door.
+- **Qala Console:** a separate Svelte application. It is hosted as static files anywhere, on a different domain from Qala. A single console can manage multiple Qala servers.
+- **Identity:** an admin session (Argon2id + required MFA, passkey recommended) or a scoped management token (area × read / write, per project, time-limited). The console's origin is on an allowlist in the server settings; the cookie has the `__Host-` prefix and is CSRF-protected.
+- **Management roles:** server owner, project admin, project developer (reads settings, changes the schema), read-only. Every settings area can be locked per role.
 
-### Ayar modeli
+### Settings model
 
-- **Tipli kayıt defteri (registry):** her ayar kodda bir kez tanımlanır: anahtar (`auth.password.min_length`), tip, varsayılan, izinli aralık, kapsam, uygulanma biçimi (anında / yeniden başlatma), güvenlik sınıfı, açıklama (tr / az / en).
-- **Konsol formları otomatik:** `GET /admin/v1/settings/schema` kayıt defterini JSON Schema olarak döndürür; konsol formları bundan üretir. Sunucuya yeni bir ayar eklendiğinde konsolu değiştirmek gerekmez.
-- **Kapsam hiyerarşisi:** sunucu → proje → kaynak (tablo, bucket, form, endpoint). Alt kapsam üsttekini ezer; konsol her değerin nereden geldiğini gösterir.
-- **Saklama:** meta veritabanında `settings` (kapsam, anahtar, değer, sürüm) ve `settings_history` (kim, ne zaman, eski ve yeni değer, gerekçe).
-- **Değişiklik akışı:** doğrulama → sürüm kontrolü (`If-Match`; iki admin birbirinin değişikliğini ezmez) → yazma → NOTIFY → tüm düğümler bellek snapshot'ını yeniler → audit. Ayarların çoğu yeniden başlatma olmadan anında etkili olur.
-- **Önizleme ve geri alma:** kaydetmeden önce etkisi gösterilir; her ayar geçmişteki bir sürüme tek adımda döndürülebilir.
-- **Ayarlar kod olarak:** `qala settings pull / diff / push` ile YAML; geliştirme ortamından prodüksiyona kopyalama.
-- **Gizli değerler** (SMTP şifresi, OAuth secret, S3 anahtarı): yalnızca yazılabilir, zarf şifreli saklanır; konsolda yalnızca "ayarlı" ve son 4 karakter görünür.
-- **Önyükleme ayarları** (veritabanı adresi, ana anahtar, port): veritabanından önce gerektiği için yalnızca ortam değişkeni veya dosyadan okunur; konsolda salt okunur görünür.
+- **Typed registry:** every setting is defined once in code: key (`auth.password.min_length`), type, default, allowed range, scope, how it applies (immediately / restart), security class, description (tr / az / en).
+- **Console forms are automatic:** `GET /admin/v1/settings/schema` returns the registry as JSON Schema; the console generates its forms from it. Adding a new setting to the server requires no console change.
+- **Scope hierarchy:** server → project → resource (table, bucket, form, endpoint). A lower scope overrides the upper one; the console shows where each value comes from.
+- **Storage:** `settings` (scope, key, value, version) and `settings_history` (who, when, old and new value, reason) in the meta database.
+- **Change flow:** validation → version check (`If-Match`; two admins do not overwrite each other's changes) → write → NOTIFY → all nodes refresh their in-memory snapshot → audit. Most settings take effect immediately without a restart.
+- **Preview and rollback:** the effect is shown before saving; every setting can be reverted to a past version in one step.
+- **Settings as code:** YAML via `qala settings pull / diff / push`; copying from a development environment to production.
+- **Secret values** (SMTP password, OAuth secret, S3 key): write-only, stored with envelope encryption; the console shows only "set" and the last 4 characters.
+- **Bootstrap settings** (database address, master key, port): needed before the database, so they are read only from environment variables or a file; they appear read-only in the console.
 
-### Rust'ta uygulama
+### Implementation in Rust
 
-Ayarlar metin anahtarlarla değil, tipli yapılarla tanımlanır. JSON Schema, sınırlar ve güvenlik tabanları aynı tanımdan üretilir; konsol formları `GET /admin/v1/settings/schema` çıktısından otomatik oluşur.
+Settings are defined with typed structs, not string keys. JSON Schema, bounds and security floors are generated from the same definition; console forms are built automatically from the output of `GET /admin/v1/settings/schema`.
 
 ```rust
-#[derive(Settings, Serialize, Deserialize, JsonSchema)]   // schemars (MIT) ile JSON Schema
+#[derive(Settings, Serialize, Deserialize, JsonSchema)]   // JSON Schema via schemars (MIT)
 pub struct PasswordSettings {
     #[setting(default = 15, range = 8..=64, floor = 15, floor_with_mfa = 8, scope = "project")]
     pub min_length: u8,
     #[setting(default = 128, range = 64..=1024, floor_min = 64)]
     pub max_length: u16,
-    #[setting(default = false, unsafe_if = true)]          // açmak güvenlik tabanı aşımı
+    #[setting(default = false, unsafe_if = true)]          // enabling it breaches a security floor
     pub require_char_classes: bool,
 }
 
-// Okuma kilitsizdir: modüller ArcSwap<Settings> üzerinden tipli değer alır.
+// Reads are lock-free: modules get typed values through ArcSwap<Settings>.
 let min = settings.load().project(pid).password.min_length;
 ```
 
-- Kullanım yerlerinde metin anahtar olmadığı için yanlış yazılmış bir ayar adı derlenmez.
-- Güvenlik tabanı aşımı ayrı bir tipten geçer: `UnsafeOverride` yalnızca MFA ile yeniden doğrulanmış bir admin oturumu ve yazılı gerekçeyle kurulabilir.
-- Bir ayarın adı migration yazılmadan değiştirilirse ayar test paketi başarısız olur.
+- Since there are no string keys at the call sites, a misspelled setting name does not compile.
+- Breaching a security floor goes through a separate type: `UnsafeOverride` can only be constructed with an admin session re-authenticated with MFA and a written reason.
+- If a setting is renamed without a migration, the settings test suite fails.
 
-### Güvenlik tabanları
+### Security floors
 
-Tüm ayarlar değiştirilebilir. Güvenliği düşüren yöndeki ayarların bir taban değeri vardır; tabanın altına inmek mümkündür ama bilinçli bir adım ister: MFA ile yeniden doğrulama ve yazılı gerekçe. Sonrasında konsolda kalıcı kırmızı uyarı görünür, `qala doctor` WARN verir, değişiklik audit'e yazılır ve sunucu sahibine e-posta gider.
+All settings can be changed. Settings that lower security have a floor value; going below the floor is possible but takes a deliberate step: re-authentication with MFA and a written reason. Afterwards a persistent red warning appears in the console, `qala doctor` reports WARN, the change is written to the audit log and an email goes to the server owner.
 
-| Ayar | Varsayılan | Güvenlik tabanı |
+| Setting | Default | Security floor |
 | --- | --- | --- |
-| Parola minimum uzunluğu | 15 | 15; MFA zorunluysa 8 |
-| Parola maksimum uzunluğu | 128 | En az 64 |
-| Karakter türü zorunluluğu | Kapalı | Açmak taban aşımıdır (NIST'e aykırı) |
-| Admin hesaplarında MFA | Zorunlu | Kapatmak taban aşımıdır |
-| Access token süresi | 15 dk | En fazla 60 dk |
-| Refresh tolerans penceresi | 30 sn | En fazla 60 sn |
-| Argon2id bellek parametresi | 19 MiB | En az 19 MiB |
-| Ardışık başarısız deneme kilidi | 100 | En fazla 100 (NIST üst sınırı) |
-| Herkese açık formlarda bot koruması | Katman 1-5 açık | En az imzalı token + rate limit |
-| `statement_timeout` | 8 sn | En fazla 60 sn |
-| Audit saklama süresi | 90 gün | En az 30 gün |
+| Minimum password length | 15 | 15; 8 if MFA is required |
+| Maximum password length | 128 | At least 64 |
+| Character class requirement | Off | Enabling it breaches the floor (contrary to NIST) |
+| MFA on admin accounts | Required | Disabling it breaches the floor |
+| Access token lifetime | 15 min | At most 60 min |
+| Refresh grace window | 30 s | At most 60 s |
+| Argon2id memory parameter | 19 MiB | At least 19 MiB |
+| Consecutive failed attempt lock | 100 | At most 100 (NIST upper bound) |
+| Bot protection on public forms | Layers 1-5 on | At least signed token + rate limit |
+| `statement_timeout` | 8 s | At most 60 s |
+| Audit retention | 90 days | At least 30 days |
 
-### Ayar olmayan kurallar (mimari değişmezler)
+### Rules that are not settings (architectural invariants)
 
-Bunlar bir değer değil, kodun yapısıdır. Bir ayarla kapatılabilselerdi tasarımın güvenlik iddiası geçersiz olurdu; bu yüzden konsolda görünmezler:
+These are not values but the structure of the code. If they could be turned off with a setting, the design's security claim would be void; that is why they do not appear in the console:
 
-- veritabanına yalnızca tek kapıdan (`ScopedTx`) erişim;
-- açılan tabloda `FORCE ROW LEVEL SECURITY`;
-- yalnızca parametreli SQL;
-- `role` claim'inin istemciden kabul edilmemesi;
-- parolaların ve token'ların yalnızca hash olarak saklanması;
-- proje önekli roller ve `REVOKE CONNECT FROM PUBLIC`;
-- HS256 (paylaşılan gizli anahtarlı JWT) sunulmaz.
+- database access only through a single gate (`ScopedTx`);
+- `FORCE ROW LEVEL SECURITY` on exposed tables;
+- parameterized SQL only;
+- the `role` claim is never accepted from the client;
+- passwords and tokens are stored only as hashes;
+- project-prefixed roles and `REVOKE CONNECT FROM PUBLIC`;
+- HS256 (JWT with a shared secret) is not offered.
 
-Bu kurallar tiplerle zorlandığı için bir ayarla kapatılmaları zaten mümkün değildir.
+Since these rules are enforced with types, turning them off with a setting is not possible anyway.
 
-### Ayar kataloğu (özet)
+### Settings catalog (summary)
 
-| Alan | Örnek ayarlar |
+| Area | Example settings |
 | --- | --- |
-| Auth | Kayıt açık / kapalı, e-posta doğrulama zorunluluğu, access ve refresh süreleri, tolerans penceresi, anonim giriş, OAuth sağlayıcıları, passkey RP ayarları |
-| JWT | İmza algoritması (EdDSA veya ES256), anahtar rotasyon periyodu, **harici JWT sağlayıcıları** (Clerk, Auth0, Keycloak, Firebase: JWKS adresi, beklenen `iss` ve `aud`, kullanıcı kimliği claim'i; bu token'lar doğrulanıp `auth.uid()`'e bağlanır) |
-| Parola | Minimum / maksimum uzunluk, kara liste ekleri, HIBP, kilit eşiği, Argon2 parametreleri, pepper |
-| MFA | Zorunluluk (herkes, adminler, rol bazlı), izinli yöntemler |
-| Data API | Satır, gövde ve süre limitleri, embed derinliği, `int8` biçimi, filtresiz yazma onayı |
-| Rate limit | Tüm kurallar (IP, proje, anahtar, kullanıcı, endpoint), güvenilir proxy listesi |
-| Bot koruması | Katmanlar, PoW zorluğu, CAPTCHA sağlayıcısı, içerik kuralları |
-| Realtime | Ticket süresi, abone kuyruk boyutu, listen bütçesi |
-| Storage | Backend'ler, kotalar, bucket işleme hatları, imzalı URL süresi |
-| Bağlantılar | Global bütçe, proje başına üst sınır, boşta kapanma süresi |
-| Saklama süreleri | Audit, webhook teslimleri, `change_log`, form gönderimleri, `job_runs` |
-| Diğerleri | Mesajlaşma, cron, yedekleme, güvenlik duvarı, CORS, e-posta şablonları, dil |
+| Auth | Signup on / off, required email verification, access and refresh lifetimes, grace window, anonymous sign-in, OAuth providers, passkey RP settings |
+| JWT | Signing algorithm (EdDSA or ES256), key rotation period, **external JWT providers** (Clerk, Auth0, Keycloak, Firebase: JWKS URL, expected `iss` and `aud`, user id claim; these tokens are verified and bound to `auth.uid()`) |
+| Password | Minimum / maximum length, blocklist additions, HIBP, lock threshold, Argon2 parameters, pepper |
+| MFA | Requirement (everyone, admins, per role), allowed methods |
+| Data API | Row, body and time limits, embed depth, `int8` format, unfiltered write confirmation |
+| Rate limit | All rules (IP, project, key, user, endpoint), trusted proxy list |
+| Bot protection | Layers, PoW difficulty, CAPTCHA provider, content rules |
+| Realtime | Ticket lifetime, subscriber queue size, listen budget |
+| Storage | Backends, quotas, bucket processing pipelines, signed URL lifetime |
+| Connections | Global budget, per-project upper bound, idle close timeout |
+| Retention periods | Audit, webhook deliveries, `change_log`, form submissions, `job_runs` |
+| Other | Messaging, cron, backups, firewall, CORS, email templates, language |
 
-## Entegrasyonlar ve eklenti sistemi
+## Integrations and plugin system
 
-Depolama, sıkıştırma, görsel işleme, virüs taraması, e-posta gibi her dış yetenek bir **adaptör** olarak takılır. Çekirdek kod hiçbir sağlayıcıyı doğrudan bilmez; yalnızca trait'leri bilir.
+Every external capability, such as storage, compression, image processing, virus scanning or email, plugs in as an **adapter**. The core code knows no provider directly; it knows only traits.
 
-### Üç bağlanma yolu
+### Three ways to connect
 
-| Yol | Nasıl eklenir | Ne için uygun | Güvenlik |
+| Path | How it is added | What it suits | Security |
 | --- | --- | --- | --- |
-| Yerleşik adaptör | Rust trait uygulaması, Cargo feature ile derlenir; panelde ayarla seçilir | S3, SMTP, zstd, görsel işleme gibi yaygın ihtiyaçlar | Kod Qala'nın kendisi, en hızlı yol |
-| WASM eklentisi | `.wasm` dosyası + `qala-plugin.toml` manifesti; panelden veya `qala plugin add` ile yüklenir, yeniden derleme yok | Özel dönüşümler: filigran, özel sıkıştırma, içerik doğrulama | Kum havuzu; yalnızca manifestte izin verilen yetenekler |
-| Harici işçi | Postgres iş kuyruğunu dinleyen ayrı bir süreç, her dilde yazılabilir | Ağır işler: video dönüştürme (ffmpeg), OCR, PDF üretme | Ayrı süreç; yalnızca kendi iş tablosuna erişir |
+| Built-in adapter | Rust trait implementation, compiled behind a Cargo feature; selected by a setting in the console | Common needs such as S3, SMTP, zstd, image processing | The code is Qala itself, the fastest path |
+| WASM plugin | `.wasm` file + `qala-plugin.toml` manifest; installed from the console or with `qala plugin add`, no recompilation | Custom transformations: watermarking, custom compression, content validation | Sandbox; only the capabilities allowed in the manifest |
+| External worker | A separate process listening to the Postgres job queue, can be written in any language | Heavy jobs: video transcoding (ffmpeg), OCR, PDF generation | Separate process; accesses only its own job table |
 
-### Adaptör noktaları
+### Adapter points
 
-| Nokta (trait) | Hazır uygulamalar | Crate |
+| Point (trait) | Ready-made implementations | Crate |
 | --- | --- | --- |
-| `StorageBackend` | Yerel disk, AWS S3, Cloudflare R2, MinIO, Google Cloud Storage, Azure Blob | object\_store |
+| `StorageBackend` | Local disk, AWS S3, Cloudflare R2, MinIO, Google Cloud Storage, Azure Blob | object\_store |
 | `Compressor` | zstd, brotli, gzip | zstd, brotli, flate2 |
-| `FileProcessor` | Görsel yeniden boyutlandırma ve WebP/AVIF dönüşümü, EXIF temizleme, küçük resim | image |
-| `ContentInspector` | MIME tespiti (dosya içeriğinden), boyut ve uzantı kuralları | infer |
-| `VirusScanner` | ClamAV (`clamd` TCP protokolü) | küçük yerleşik istemci |
-| `Mailer` | SMTP, HTTP tabanlı e-posta API'leri | lettre, reqwest |
-| `RateStore` | Bellek, Postgres, Valkey | governor, sqlx |
+| `FileProcessor` | Image resizing and WebP/AVIF conversion, EXIF stripping, thumbnails | image |
+| `ContentInspector` | MIME detection (from file content), size and extension rules | infer |
+| `VirusScanner` | ClamAV (`clamd` TCP protocol) | small built-in client |
+| `Mailer` | SMTP, HTTP-based email APIs | lettre, reqwest |
+| `RateStore` | Memory, Postgres, Valkey | governor, sqlx |
 | `JobQueue` | Postgres (`FOR UPDATE SKIP LOCKED`) | sqlx |
 | `TelemetryExporter` | Prometheus, OpenTelemetry | metrics, opentelemetry |
 
-Her proje kendi adaptörlerini seçebilir: blog projesi dosyalarını yerel diskte, mağaza projesi R2'de tutabilir.
+Each project can choose its own adapters: a blog project can keep its files on local disk, a shop project on R2.
 
-### Dosya işleme hattı (bucket başına)
+### File processing pipeline (per bucket)
 
-Her bucket için panelde sıralı bir hat tanımlanır. Hat akış üzerinde çalışır; dosya tamamen belleğe alınmaz.
+An ordered pipeline is defined for each bucket in the console. The pipeline works on a stream; the file is never fully buffered in memory.
 
-1. **Denetim:** boyut sınırı, gerçek MIME tipinin içerikten tespiti, izinli türler.
-2. **Tarama (opsiyonel):** ClamAV; virüslü dosya reddedilir ve audit log'a düşer.
-3. **Dönüşüm:** görsel boyutlandırma, format dönüşümü, EXIF temizleme veya bir WASM eklentisi.
-4. **Sıkıştırma:** yalnızca sıkıştırılabilir türlerde (metin, JSON, CSV, SVG). Zaten sıkıştırılmış türler (JPEG, PNG, MP4, ZIP) atlanır.
-5. **Yazma:** seçili `StorageBackend`'e.
-6. **Arka plan işleri:** küçük resim, video dönüşümü gibi uzun işler kuyruğa atılır; yükleme hemen döner, iş bitince realtime olayı ve webhook gönderilir.
+1. **Inspection:** size limit, detection of the real MIME type from content, allowed types.
+2. **Scanning (optional):** ClamAV; an infected file is rejected and written to the audit log.
+3. **Transformation:** image resizing, format conversion, EXIF stripping or a WASM plugin.
+4. **Compression:** only for compressible types (text, JSON, CSV, SVG). Already compressed types (JPEG, PNG, MP4, ZIP) are skipped.
+5. **Write:** to the selected `StorageBackend`.
+6. **Background jobs:** long jobs such as thumbnails or video transcoding are queued; the upload returns immediately, and a realtime event and webhook are sent when the job finishes.
 
-Örnek bucket ayarı:
+Example bucket configuration:
 
 ```toml
 [buckets.avatars]
@@ -735,16 +735,16 @@ backend   = "local"
 pipeline  = ["compress:zstd"]
 ```
 
-### Teslim taraflı özellikler
+### Delivery-side features
 
-- **HTTP sıkıştırma:** tüm API yanıtları `tower-http` CompressionLayer ile istemcinin desteklediği biçimde (zstd, br, gzip) sıkıştırılır.
-- **Sıkıştırılmış saklanan dosyalar:** istemci destekliyorsa olduğu gibi `Content-Encoding` ile gönderilir, desteklemiyorsa akış sırasında açılır.
-- **Anında görsel varyantı:** `/v1/storage/render/{bucket}/{yol}?preset=thumb`. Yalnızca tanımlı preset'ler kabul edilir (keyfi boyut DoS'a açık olur); üretilen varyant önbelleğe yazılır.
-- **Toplu indirme:** bir klasör, belleğe alınmadan akışlı ZIP olarak indirilebilir.
+- **HTTP compression:** all API responses are compressed with the `tower-http` CompressionLayer in a format the client supports (zstd, br, gzip).
+- **Files stored compressed:** sent as is with `Content-Encoding` if the client supports it, otherwise decompressed on the fly.
+- **On-the-fly image variants:** `/v1/storage/render/{bucket}/{path}?preset=thumb`. Only defined presets are accepted (arbitrary sizes would open a DoS vector); the generated variant is written to the cache.
+- **Bulk download:** a folder can be downloaded as a streamed ZIP without buffering it in memory.
 
-Güvenlik notları: adaptörlerin, webhook'ların ve eklentilerin tüm dış istekleri `qala-egress` istemcisinden geçer (özel, loopback ve link-local adresler reddedilir, DNS sonucu sabitlenir, her yönlendirmede yeniden kontrol edilir). Yerel disk adaptörü yalnızca tek düğümlü kurulumda kullanılabilir. Public bucket'lar API'den ayrı, çerezsiz bir alan adından sunulur.
+Security notes: all outbound requests of adapters, webhooks and plugins go through the `qala-egress` client (private, loopback and link-local addresses are rejected, the DNS result is pinned, and every redirect is checked again). The local disk adapter can be used only in single-node deployments. Public buckets are served from a separate, cookieless domain apart from the API.
 
-### Rust'ta adaptör sözleşmesi
+### Adapter contract in Rust
 
 ```rust
 #[async_trait]
@@ -763,9 +763,9 @@ pub trait FileProcessor: Send + Sync {
 }
 ```
 
-Yeni bir sağlayıcı eklemek = bu trait'lerden birini uygulayan küçük bir crate yazmak ve bir feature ile kayıt etmek. Çekirdekte tek satır değişmez.
+Adding a new provider = writing a small crate that implements one of these traits and registering it behind a feature. Not a single line changes in the core.
 
-### WASM eklenti manifesti
+### WASM plugin manifest
 
 ```toml
 # qala-plugin.toml
@@ -775,85 +775,85 @@ kind        = "file-processor"          # file-processor | hook | endpoint
 accepts     = ["image/*"]
 
 [permissions]
-storage     = ["read:assets"]           # yalnızca 'assets' bucket'ını okuyabilir
-net         = []                        # ağ erişimi yok
+storage     = ["read:assets"]           # can only read the 'assets' bucket
+net         = []                        # no network access
 max_memory  = "32MB"
 max_fuel    = 500_000_000
 ```
 
-Panel, eklenti yüklenirken izinleri kullanıcıya gösterir ve onay ister. Manifestte olmayan bir yeteneği çağıran eklenti hata alır.
+When a plugin is installed, the console shows its permissions to the user and asks for approval. A plugin that calls a capability not in its manifest gets an error.
 
-## API uç noktaları
+## API endpoints
 
-Proje iki şekilde adreslenir: alt alan adı (`blog.api.ornek.com/v1/...`) veya yol (`api.ornek.com/p/blog/v1/...`). HTTP isteklerinde `apikey` başlığı, oturum varsa `Authorization: Bearer <jwt>` gönderilir. WebSocket bağlantısı başlık taşıyamadığı için tek kullanımlık ticket kullanır.
+A project is addressed in two ways: by subdomain (`blog.api.example.com/v1/...`) or by path (`api.example.com/p/blog/v1/...`). HTTP requests send the `apikey` header and, if there is a session, `Authorization: Bearer <jwt>`. Since a WebSocket connection cannot carry headers, it uses a one-time ticket.
 
-| Yöntem | Yol | İşlev |
+| Method | Path | Function |
 | --- | --- | --- |
-| POST | `/v1/auth/signup` | Kayıt |
-| POST | `/v1/auth/token?grant_type=password` | Giriş |
-| POST | `/v1/auth/token?grant_type=refresh_token` | Token yenileme (30 sn tolerans penceresiyle) |
-| POST | `/v1/auth/logout` | Oturumu veya tüm oturumları kapatma (`tv` artırılır) |
-| GET / PATCH | `/v1/auth/user` | Mevcut kullanıcıyı okuma / güncelleme |
-| POST | `/v1/auth/recover`, `/v1/auth/verify` | Şifre sıfırlama, e-posta doğrulama (son adım POST) |
-| GET | `/v1/auth/oauth/{provider}` | OAuth başlatma ve geri dönüş |
-| GET | `/p/{id}/.well-known/jwks.json` | Proje bazlı açık anahtarlar |
-| GET / POST / PATCH / DELETE | `/v1/rest/{tablo}` | Veri CRUD (filtresiz PATCH / DELETE reddedilir) |
-| POST | `/v1/rpc/{fonksiyon}` | İzin listesindeki Postgres fonksiyonları |
-| PUT / GET / DELETE | `/v1/storage/{bucket}/{yol}` | Dosya yükleme, indirme, silme |
-| POST | `/v1/storage/sign/{bucket}/{yol}` | İmzalı URL üretme |
-| POST | `/v1/realtime/ticket` | 30 sn geçerli WebSocket ticket'ı |
-| GET (WS) | `/v1/realtime?ticket=...` | WebSocket bağlantısı |
-| GET | `/v1/meta/capabilities` | Sunucunun sürümü ve açık özellikleri (SDK uyumu için) |
-| — | `/admin/v1/...` | Management API: projeler, ayarlar, kullanıcılar (Qala Console, CLI ve MCP bunu kullanır) |
-| GET | `/health`, `/ready` | Canlılık; hazır olma (meta erişilebilir, migration tamam) |
-| GET | `/metrics` | Prometheus; yalnızca iç port veya token ile |
+| POST | `/v1/auth/signup` | Signup |
+| POST | `/v1/auth/token?grant_type=password` | Sign-in |
+| POST | `/v1/auth/token?grant_type=refresh_token` | Token refresh (with a 30 s grace window) |
+| POST | `/v1/auth/logout` | Close the session or all sessions (`tv` is incremented) |
+| GET / PATCH | `/v1/auth/user` | Read / update the current user |
+| POST | `/v1/auth/recover`, `/v1/auth/verify` | Password reset, email verification (last step is a POST) |
+| GET | `/v1/auth/oauth/{provider}` | OAuth start and callback |
+| GET | `/p/{id}/.well-known/jwks.json` | Per-project public keys |
+| GET / POST / PATCH / DELETE | `/v1/rest/{table}` | Data CRUD (unfiltered PATCH / DELETE is rejected) |
+| POST | `/v1/rpc/{function}` | Allowlisted Postgres functions |
+| PUT / GET / DELETE | `/v1/storage/{bucket}/{path}` | File upload, download, delete |
+| POST | `/v1/storage/sign/{bucket}/{path}` | Generate a signed URL |
+| POST | `/v1/realtime/ticket` | WebSocket ticket valid for 30 s |
+| GET (WS) | `/v1/realtime?ticket=...` | WebSocket connection |
+| GET | `/v1/meta/capabilities` | The server's version and enabled features (for SDK compatibility) |
+| — | `/admin/v1/...` | Management API: projects, settings, users (used by Qala Console, the CLI and MCP) |
+| GET | `/health`, `/ready` | Liveness; readiness (meta reachable, migrations done) |
+| GET | `/metrics` | Prometheus; only on the internal port or with a token |
 
-Hata biçimi her yerde aynı: `{"error": {"code": "rate_limited", "message": "...", "request_id": "..."}}`.
+The error format is the same everywhere: `{"error": {"code": "rate_limited", "message": "...", "request_id": "..."}}`.
 
-## Güvenlik ilkeleri
+## Security principles
 
-Tehdit modeli: proje yöneticisi kendi veritabanında yetkilidir; sunucuya (host) ve diğer projelere erişemez. Son kullanıcı yalnızca politikaların izin verdiği satır ve kolonlara erişir.
+Threat model: a project admin is privileged in their own database; they cannot access the server (host) or other projects. An end user accesses only the rows and columns the policies allow.
 
-1. **Deny-by-default:** açıkça açılmamış tablo, kolon, fonksiyon ve bucket'a erişim yok. Açılan tabloda `ENABLE` + `FORCE ROW LEVEL SECURITY` zorunlu.
-2. **Tek veritabanı kapısı (`ScopedTx`):** her sorgu rolü ve claim'leri ayarlanmış bir transaction içinde. CI testi: her istekten sonra bağlantıda `current_user = p_<id>_login` ve claim'ler boş. Tek istisna serbest SQL'dir: ayrı `p_<id>_sql` bağlantısı ve `SandboxTx` ("Serbest SQL yolu").
-3. **Proje izolasyonu:** proje önekli roller, `REVOKE CONNECT FROM PUBLIC`, JWT'de proje bazlı `iss` / `aud`. Veritabanının sahibi yönetim rolüdür; kullanıcı SQL'i yönetim bağlantısında çalışmaz.
-4. **Yalnızca parametreli SQL:** tanımlayıcılar şema önbelleğinden doğrulanıp tırnaklanır; değerler her zaman parametre.
-5. **Anahtar hijyeni:** anahtarlar ve refresh token'lar yalnızca hash olarak saklanır. `sk_` anahtarları kapsamlı (tablo, işlem, IP), kısa ömürlü ve anında iptal edilebilir. Tarayıcıdan gelen `sk_` isteğinin reddi (`Origin` / `Sec-Fetch-Site`) yalnızca kazara sızıntı frenidir, garanti değildir. İmza anahtarları ve rol şifreleri zarf şifrelemesiyle saklanır; ana anahtar rotasyonu ucuzdur, kaybı için kurtarma prosedürü yazılıdır.
-6. **Kaynak sınırları:** global bağlantı bütçesi, proje başına bağlantı limiti, `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, satır ve gövde limitleri. Bunlar etkiyi azaltır; aynı kümede tam kaynak izolasyonu garanti edilmez.
-7. **Dış istekler (SSRF):** webhook, OAuth ve eklentilerin dış istekleri tek bir korumalı istemciden geçer: özel, loopback ve link-local adresler reddedilir, DNS sonucu sabitlenir, her yönlendirmede yeniden kontrol edilir, süre ve boyut sınırı var.
-8. **Panel:** ayrı origin, sıkı CSP, zorunlu admin MFA, salt okunur SQL konsolu (`p_<id>_sql`).
-9. **Kabul edilmiş riskler (açıkça yazılı):** (a) harici JWKS doğrulamasında 15 dk iptal gecikmesi; (b) `request.jwt.claims` ayarı SQL ile değiştirilebilir, bu yüzden RPC yalnızca izin listesindeki ve dinamik SQL içermeyen fonksiyonlarla sınırlıdır. Düşman tenant modeli gerekirse imzalı claim'ler v0.2 sonrası eklenir.
-10. **Gözlem ve loglar:** e-posta, token ve sorgu değerleri loglarda maskelenir; `request_id` SQL'e `application_name` olarak taşınır; `/metrics` korumalı.
-11. **Geliştirme / prodüksiyon modu:** `QALA_ENV=production` iken HTTPS, SMTP, CORS listesi ve `sslmode=verify-full` zorunlu; eksikse sunucu başlamaz ve nedenini yazar.
+1. **Deny-by-default:** no access to tables, columns, functions and buckets that are not explicitly exposed. `ENABLE` + `FORCE ROW LEVEL SECURITY` is required on an exposed table.
+2. **Single database gate (`ScopedTx`):** every query runs inside a transaction with its role and claims set. CI test: after each request, the connection has `current_user = p_<id>_login` and empty claims. The only exception is free SQL: the separate `p_<id>_sql` connection and `SandboxTx` ("Free SQL path").
+3. **Project isolation:** project-prefixed roles, `REVOKE CONNECT FROM PUBLIC`, per-project `iss` / `aud` in the JWT. The database owner is the management role; user SQL does not run on the management connection.
+4. **Parameterized SQL only:** identifiers are validated against the schema cache and quoted; values are always parameters.
+5. **Key hygiene:** keys and refresh tokens are stored only as hashes. `sk_` keys are scoped (table, operation, IP), short-lived and instantly revocable. Rejecting `sk_` requests coming from a browser (`Origin` / `Sec-Fetch-Site`) is only a brake on accidental leaks, not a guarantee. Signing keys and role passwords are stored with envelope encryption; master key rotation is cheap, and a recovery procedure for losing it is written down.
+6. **Resource limits:** global connection budget, per-project connection limit, `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, row and body limits. These reduce impact; full resource isolation within the same cluster is not guaranteed.
+7. **Outbound requests (SSRF):** outbound requests from webhooks, OAuth and plugins go through a single protected client: private, loopback and link-local addresses are rejected, the DNS result is pinned, every redirect is checked again, and there are time and size limits.
+8. **Console:** separate origin, strict CSP, required admin MFA, read-only SQL console (`p_<id>_sql`).
+9. **Accepted risks (written down explicitly):** (a) a 15 min revocation delay in external JWKS verification; (b) the `request.jwt.claims` setting can be changed with SQL, so RPC is limited to allowlisted functions that contain no dynamic SQL. If a hostile tenant model is needed, signed claims will be added after v0.2.
+10. **Observability and logs:** email, token and query values are masked in logs; `request_id` is carried into SQL as `application_name`; `/metrics` is protected.
+11. **Development / production mode:** with `QALA_ENV=production`, HTTPS, SMTP, a CORS list and `sslmode=verify-full` are required; if any is missing the server does not start and states why.
 
-## Multi-tenancy ve veri modeli
+## Multi-tenancy and data model
 
-v2 kararı: proje başına ayrı veritabanı (`p_<id>`), proje önekli roller, outbox ile provisioning, global bağlantı bütçesi.
+v2 decision: a separate database per project (`p_<id>`), project-prefixed roles, provisioning through the outbox, a global connection budget.
 
-Neyin garanti edildiği: bir projenin login rolü başka projenin veritabanına bağlanamaz. Neyin garanti edilmediği: aynı kümedeki projeler CPU, disk, WAL ve autovacuum'u paylaşır; bu risk limitlerle azaltılır, sıfırlanmaz.
+What is guaranteed: one project's login role cannot connect to another project's database. What is not guaranteed: projects in the same cluster share CPU, disk, WAL and autovacuum; this risk is reduced with limits, not eliminated.
 
-### Rol modeli (örnek id = 42)
+### Role model (example id = 42)
 
-| Rol | Özellik | Görev |
+| Role | Attributes | Purpose |
 | --- | --- | --- |
-| `p_42_login` | LOGIN, NOINHERIT, CONNECTION LIMIT 10 | Proje havuzu yalnızca bu rolle bağlanır |
-| `p_42_anon` / `p_42_user` | NOLOGIN | `pk_` anahtarı / geçerli JWT |
-| `p_42_service` | NOLOGIN, BYPASSRLS (managed profilde politika tabanlı) | Kapsamlı `sk_` anahtarı |
-| `p_42_sql` | LOGIN, NOINHERIT, CONNECTION LIMIT 2; **hiçbir role üye değil** | Yalnızca serbest SQL: SQL konsolu ve MCP SQL aracı |
-| `p_42_owner` | NOLOGIN | Kullanıcı nesnelerinin sahibi (`public` ve kullanıcının şemaları); yalnızca `p_42_migrator`'a verilir. Veritabanının sahibi değildir |
-| `p_42_migrator` | LOGIN yalnızca migration süresince, NOINHERIT, CONNECTION LIMIT 1; tek üyeliği `p_42_owner` | Kullanıcı migration'ları ("Kullanıcı migration'ları") |
-| `p_42_system` | NOLOGIN; küme yetkisi yok, hiçbir login rolüne verilmez | `auth`, `storage`, `qala` şemalarının ve içindeki `SECURITY DEFINER` fonksiyonların sahibi |
+| `p_42_login` | LOGIN, NOINHERIT, CONNECTION LIMIT 10 | The project pool connects only with this role |
+| `p_42_anon` / `p_42_user` | NOLOGIN | `pk_` key / valid JWT |
+| `p_42_service` | NOLOGIN, BYPASSRLS (policy-based in the managed profile) | Scoped `sk_` key |
+| `p_42_sql` | LOGIN, NOINHERIT, CONNECTION LIMIT 2; **not a member of any role** | Free SQL only: the SQL console and the MCP SQL tool |
+| `p_42_owner` | NOLOGIN | Owner of user objects (`public` and the user's schemas); granted only to `p_42_migrator`. Not the owner of the database |
+| `p_42_migrator` | LOGIN only during a migration, NOINHERIT, CONNECTION LIMIT 1; its only membership is `p_42_owner` | User migrations ("User migrations") |
+| `p_42_system` | NOLOGIN; no cluster privileges, never granted to any login role | Owner of the `auth`, `storage` and `qala` schemas and the `SECURITY DEFINER` functions in them |
 
-`CONNECTION LIMIT` login rollerine konur. `NOLOGIN` rollere konan limit işlemez, çünkü bağlantı her zaman bir login rolüyle açılır.
+`CONNECTION LIMIT` goes on login roles. A limit on `NOLOGIN` roles has no effect, because a connection is always opened with a login role.
 
-### Provisioning SQL'i
+### Provisioning SQL
 
 ```sql
--- küme düzeyi (Qala yönetim bağlantısı: superuser değil; CREATEROLE + CREATEDB + BYPASSRLS)
--- küme kurulumunda bir kez, superuser ile:  GRANT pg_signal_backend TO <yönetim rolü>;
+-- cluster level (Qala management connection: not a superuser; CREATEROLE + CREATEDB + BYPASSRLS)
+-- once at cluster setup, as superuser:  GRANT pg_signal_backend TO <management role>;
 CREATE ROLE p_42_login    LOGIN   NOINHERIT CONNECTION LIMIT 10 PASSWORD :'pw';
-CREATE ROLE p_42_sql      LOGIN   NOINHERIT CONNECTION LIMIT 2  PASSWORD :'sql_pw';  -- hiçbir üyelik verilmez
-CREATE ROLE p_42_migrator NOLOGIN NOINHERIT CONNECTION LIMIT 1;                      -- LOGIN yalnızca migration süresince
+CREATE ROLE p_42_sql      LOGIN   NOINHERIT CONNECTION LIMIT 2  PASSWORD :'sql_pw';  -- no memberships granted
+CREATE ROLE p_42_migrator NOLOGIN NOINHERIT CONNECTION LIMIT 1;                      -- LOGIN only during a migration
 CREATE ROLE p_42_system   NOLOGIN;
 CREATE ROLE p_42_owner    NOLOGIN;
 CREATE ROLE p_42_anon     NOLOGIN;
@@ -863,17 +863,17 @@ GRANT p_42_anon, p_42_user, p_42_service TO p_42_login;
 GRANT p_42_owner TO p_42_migrator WITH INHERIT FALSE, SET TRUE;
 GRANT p_42_owner, p_42_system TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;
 
--- veritabanının sahibi yönetim rolüdür
+-- the database owner is the management role
 CREATE DATABASE p_42 TEMPLATE template0 ENCODING 'UTF8';
 REVOKE CONNECT, TEMP ON DATABASE p_42 FROM PUBLIC;
 GRANT  CONNECT ON DATABASE p_42 TO p_42_login, p_42_sql, p_42_migrator;
-GRANT  CREATE  ON DATABASE p_42 TO p_42_owner;        -- kullanıcı şemaları ve güvenilir eklentiler
+GRANT  CREATE  ON DATABASE p_42 TO p_42_owner;        -- user schemas and trusted extensions
 
--- p_42 içinde
+-- inside p_42
 \c p_42
 ALTER SCHEMA public OWNER TO p_42_owner;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
--- IN SCHEMA eklenmez: şema bazlı REVOKE, küresel PUBLIC EXECUTE varsayılanını kaldırmaz
+-- no IN SCHEMA: a per-schema REVOKE does not remove the global PUBLIC EXECUTE default
 ALTER DEFAULT PRIVILEGES FOR ROLE p_42_owner  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES FOR ROLE p_42_system REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
@@ -882,7 +882,7 @@ CREATE SCHEMA storage AUTHORIZATION p_42_system;
 CREATE SCHEMA qala    AUTHORIZATION p_42_system;
 GRANT USAGE ON SCHEMA auth TO p_42_owner, p_42_anon, p_42_user, p_42_service;
 
--- fail-closed yardımcı: claim yoksa NULL döner, politika reddeder
+-- fail-closed helper: returns NULL if there is no claim, the policy denies
 SET ROLE p_42_system;
 CREATE FUNCTION auth.uid() RETURNS uuid
 LANGUAGE sql STABLE PARALLEL SAFE
@@ -892,371 +892,371 @@ $$;
 GRANT EXECUTE ON FUNCTION auth.uid() TO p_42_owner, p_42_anon, p_42_user, p_42_service;
 RESET ROLE;
 
--- auth.users'ı oluşturan tenant migration'ı ayrıca verir:
+-- the tenant migration that creates auth.users also grants:
 --   GRANT REFERENCES (id) ON auth.users TO p_42_owner;
 ```
 
-Rol şifreleri meta veritabanında zarf şifrelemesiyle (proje başına veri anahtarı, ana anahtarla sarılı) saklanır.
+Role passwords are stored in the meta database with envelope encryption (a data key per project, wrapped with the master key).
 
-### Serbest SQL yolu (karar)
+### Free SQL path (decision)
 
-Serbest SQL, `SET ROLE` ile kısıtlanmış bir havuz bağlantısında **çalıştırılmaz**. PostgreSQL `SET ROLE` iznini o anki role göre değil [oturumu açan role göre](https://www.postgresql.org/docs/current/sql-set-role.html) denetler: `p_42_login` üzerinden açılan bağlantıda `anon`'a geçilmiş olsa bile `RESET ROLE` veya `set_config('role', 'p_42_service', true)` ile `BYPASSRLS` yetkili role çıkılabilir.
+Free SQL is **not run** on a pool connection restricted with `SET ROLE`. PostgreSQL checks `SET ROLE` permission not against the current role but [against the role that opened the session](https://www.postgresql.org/docs/current/sql-set-role.html): on a connection opened as `p_42_login`, even after switching to `anon`, one can escalate to the `BYPASSRLS` role with `RESET ROLE` or `set_config('role', 'p_42_service', true)`.
 
-- **Ayrı bağlantı:** `p_42_sql` ile açılır, `qala-db` içindeki ayrı `SandboxTx` tipiyle kullanılır, global bağlantı bütçesinden izin alır ve kullanım sonunda kapatılır.
-- **Sınırlar:** tek ifade (extended protocol), `BEGIN READ ONLY`, her zaman `ROLLBACK`, `statement_timeout` 5 sn ve istemci tarafında ayrıca süre sınırı, satır ve çıktı boyutu sınırı.
-- **Yetki:** varsayılan olarak hiçbir tabloya erişemez. Okuma için tablo / kolon bazında `SELECT` yetkisi ve role özel politika ayrıca verilir. `SECURITY DEFINER` fonksiyonlarda `EXECUTE` verilmez.
-- **Claim'e güvenilmez:** bu rolde `request.jwt.claims` yine değiştirilebilir. Politika şablonları rolleri açıkça yazar (`TO p_<id>_user` gibi), `PUBLIC` kullanmaz; linter, `p_<id>_sql`'e claim'e dayalı politikayla erişim veren her durumu kritik sayar.
-- **Sonuç:** SQL konsolu salt okunurdur; şema ve veri değişiklikleri konsolun diğer ekranlarından (Management API) veya migration ile yapılır.
-- Managed profilde rol, önceden oluşturulan rol havuzunun parçasıdır; proje silinince diğer rollerle birlikte silinir.
+- **Separate connection:** opened as `p_42_sql`, used through the separate `SandboxTx` type in `qala-db`, takes a permit from the global connection budget and is closed after use.
+- **Limits:** a single statement (extended protocol), `BEGIN READ ONLY`, always `ROLLBACK`, `statement_timeout` 5 s plus a separate client-side time limit, row and output size limits.
+- **Privileges:** by default it cannot access any table. For reads, `SELECT` privilege per table / column and a role-specific policy are granted separately. `EXECUTE` is not granted on `SECURITY DEFINER` functions.
+- **Claims are not trusted:** in this role `request.jwt.claims` can still be changed. Policy templates name roles explicitly (such as `TO p_<id>_user`) and do not use `PUBLIC`; the linter treats any case that gives `p_<id>_sql` access through a claim-based policy as critical.
+- **Result:** the SQL console is read-only; schema and data changes are made from the console's other screens (Management API) or through migrations.
+- In the managed profile the role is part of the pre-created role pool; it is deleted together with the other roles when the project is deleted.
 
-### Kullanıcı migration'ları (karar)
+### User migrations (decision)
 
-Kullanıcıdan gelen veya kullanıcı nesnelerine dokunan her DDL / DML bu yoldan çalışır: `qala db push`, konsolun tablo editörü ve politika oluşturucusu, MCP yazma araçları, Y33 `--apply` ve Qala'nın kullanıcı tablolarına eklediği nesneler (realtime trigger'ı, arama ve embedding kolonları, indeksler). **Yönetim bağlantısında `SET ROLE p_42_owner` ile çalıştırılmaz:** SQL `RESET ROLE` ile `CREATEROLE` + `CREATEDB` yetkili role dönebilir.
+Every DDL / DML that comes from the user or touches user objects runs through this path: `qala db push`, the console's table editor and policy builder, the MCP write tools, Y33 `--apply`, and objects Qala adds to user tables (realtime trigger, search and embedding columns, indexes). **It is not run with `SET ROLE p_42_owner` on the management connection:** the SQL could return to the role with `CREATEROLE` + `CREATEDB` via `RESET ROLE`.
 
-1. `qala_meta`'da proje kimliğiyle advisory lock alınır ("Migration kilidi"); aynı projede tek migration çalışır.
-2. Yönetim bağlantısı `ALTER ROLE p_42_migrator RESET ALL` çalıştırır, ardından rolü tek kullanımlık rastgele şifre ve kısa `VALID UNTIL` ile `LOGIN` yapar.
-3. Ayrı bir bağlantı `p_42_migrator` olarak açılır, `SET ROLE p_42_owner` yapılır ve SQL çalıştırılır. `RESET ROLE` yalnızca yetkisiz migrator rolüne döner.
-4. Bağlantı kapatılır ve rol `NOLOGIN` yapılır. Rol kendi şifresini değiştirebilir; `NOLOGIN` bu yolu da kapatır. Çökme sonrası uzlaştırıcı açık kalan rolü kapatır ve kalan oturumunu `pg_terminate_backend` ile sonlandırır; `NOLOGIN` açık oturumu kapatmaz.
+1. An advisory lock is taken in `qala_meta` with the project id ("Migration lock"); only one migration runs per project.
+2. The management connection runs `ALTER ROLE p_42_migrator RESET ALL`, then makes the role `LOGIN` with a one-time random password and a short `VALID UNTIL`.
+3. A separate connection is opened as `p_42_migrator`, `SET ROLE p_42_owner` is executed and the SQL runs. `RESET ROLE` only returns to the unprivileged migrator role.
+4. The connection is closed and the role is set to `NOLOGIN`. The role can change its own password; `NOLOGIN` closes that path too. After a crash, the reconciler closes a role left open and terminates its remaining session with `pg_terminate_backend`; `NOLOGIN` does not close an open session.
 
-- **Migration kilidi:** kilit proje veritabanında **alınmaz**. Advisory lock veritabanına özgüdür; `p_<id>` içinde kullanıcı rolleri de aynı anahtarı alıp migration'ları engelleyebilir. Kilit `qala_meta` bağlantısında oturum düzeyinde alınır, iş bitene kadar tutulur ve sistem runner'ı ile kullanıcı migration'ları aynı anahtarı kullanır. `qala_meta`'da `PUBLIC CONNECT` kapatılır.
-- **Güvenlik ağı:** commit'ten önce linter çalışır, kritik bulguda geri alınır. Ayrıca şema önbelleği, `FORCE ROW LEVEL SECURITY` olmayan açık tabloyu sunmaz (fail-closed); böylece transaction'ı kendisi bitiren SQL de tabloyu dışarı açamaz.
-- **Backfill:** `FORCE` altında tablo sahibi satır görmez. Veri değiştiren migration geçici politikayı aynı transaction içinde ekler ve kaldırır; owner'a kalıcı politika verilmez.
-- **Yönetim bağlantısı kuralı:** kullanıcı SQL'i veya kullanıcı fonksiyonu çalıştırmaz, kullanıcı nesnelerinde DDL / DML yapmaz, kullanıcı tablolarının referans verdiği satırları değiştirmez (cascade kullanıcı trigger'larını tetikler). `search_path = pg_catalog` ile ve şema nitelikli adlarla çalışır.
-- **Managed profil:** `CREATEROLE` yoksa rol açılıp kapatılamaz. Migrator `LOGIN` kalır, şifresi zarf şifreli saklanır, PostgreSQL portu kullanıcılara kapalı olmalıdır; `qala doctor` FALLBACK raporlar.
+- **Migration lock:** the lock is **not taken** in the project database. Advisory locks are per database; inside `p_<id>`, user roles could take the same key and block migrations. The lock is taken at session level on the `qala_meta` connection and held until the work finishes, and the system runner and user migrations use the same key. `PUBLIC CONNECT` is revoked on `qala_meta`.
+- **Safety net:** the linter runs before commit; on a critical finding the migration is rolled back. In addition, the schema cache does not serve an exposed table without `FORCE ROW LEVEL SECURITY` (fail-closed); so even SQL that ends the transaction itself cannot expose the table.
+- **Backfill:** under `FORCE` the table owner sees no rows. A data-changing migration adds and removes a temporary policy within the same transaction; the owner is never given a permanent policy.
+- **Management connection rule:** it does not run user SQL or user functions, does not perform DDL / DML on user objects, and does not change rows referenced by user tables (cascades fire user triggers). It runs with `search_path = pg_catalog` and schema-qualified names.
+- **Managed profile:** without `CREATEROLE` the role cannot be toggled. The migrator stays `LOGIN`, its password is stored with envelope encryption, and the PostgreSQL port must be closed to users; `qala doctor` reports FALLBACK.
 
-### Meta veritabanı (`qala_meta`)
+### Meta database (`qala_meta`)
 
-| Tablo | İçerik |
+| Table | Contents |
 | --- | --- |
-| `admins` | Panel yöneticileri (Argon2id hash, zorunlu MFA) |
-| `projects` | id, slug, `db_name = p_<id>`, durum (`provisioning`, `warming`, `active`, `deleting`, `deleted`), `schema_version` |
-| `api_keys` | proje, tür (`pk` / `sk`), kapsam (tablo, işlem, IP), önek, SHA-256 hash, son kullanım |
-| `project_settings` | JSONB ayarlar + sürüm sayısı (bellek snapshot'ı bu sürümle yenilenir) |
-| `signing_keys` | Proje başına Ed25519 anahtarları, `kid` ile, zarf şifreli |
-| `pending_ops` | Outbox: proje oluşturma/silme, webhook, e-posta, blob temizliği işleri |
-| `usage_daily` | Günlük sayaclar; bellekte toplanıp 5 sn'de bir artımlı yazılır |
+| `admins` | Console administrators (Argon2id hash, required MFA) |
+| `projects` | id, slug, `db_name = p_<id>`, status (`provisioning`, `warming`, `active`, `deleting`, `deleted`), `schema_version` |
+| `api_keys` | project, type (`pk` / `sk`), scope (table, operation, IP), prefix, SHA-256 hash, last use |
+| `project_settings` | JSONB settings + version number (the in-memory snapshot is refreshed by this version) |
+| `signing_keys` | Ed25519 keys per project, by `kid`, envelope-encrypted |
+| `pending_ops` | Outbox: project creation/deletion, webhook, email, blob cleanup jobs |
+| `usage_daily` | Daily counters; aggregated in memory and written incrementally every 5 s |
 
-### Her proje veritabanı
+### Each project database
 
-| Şema | İçerik |
+| Schema | Contents |
 | --- | --- |
-| `auth` | `users` (e-posta `citext` + unique), `identities`, `sessions`, `refresh_tokens`, `one_time_tokens`, `mfa_factors` |
+| `auth` | `users` (email `citext` + unique), `identities`, `sessions`, `refresh_tokens`, `one_time_tokens`, `mfa_factors` |
 | `storage` | `buckets`, `objects`, `quotas` |
-| `qala` | `exposed_tables`, `exposed_columns`, `change_log` (partition'lı), `audit_log` (partition'lı), `webhook_deliveries`, `schema_version` |
-| `public` | Kullanıcının kendi tabloları |
+| `qala` | `exposed_tables`, `exposed_columns`, `change_log` (partitioned), `audit_log` (partitioned), `webhook_deliveries`, `schema_version` |
+| `public` | The user's own tables |
 
-### Rust'ta havuz ve bütçe
+### Pool and budget in Rust
 
-| Konu | Uygulama |
+| Topic | Implementation |
 | --- | --- |
-| Global bütçe | `tokio::sync::Semaphore`; `global_budget = max_connections − ayrılmış − meta − listen_budget − işçiler`. İzin `ScopedTx` içinde taşınır, drop edilince geri döner |
-| Kabul sınırı | İzin 250 ms içinde alınamazsa `503 + Retry-After` |
-| Havuz kaydı | `DashMap<ProjectId, Arc<TenantPool>>`; ilk istekte tembel açılış (`OnceCell`), 5 dk boşta kapanış |
-| Açık bağlantı tavanı | Bütçe yalnızca eşzamanlı transaction sayar; boştaki bağlantılar 60 sn kalır. Kayıttaki havuz sayısı `max_pools` ile sınırlıdır (önerilen: bütçe / `max_connections_per_pool`): tavan doluyken yeni proje en eski boştaki havuzu kapatır, boşta havuz yoksa `503 + Retry-After` |
-| LISTEN | Ayrı semafor (`listen_budget`), proje başına refcount |
-| Silme | `deleting` durumu → tüm düğümlerde havuz kapatılır → `DROP DATABASE ... WITH (FORCE)` (açık oturum kaldıysa `pg_signal_backend` gerekir) → roller → blob temizliği (outbox adımları) |
-| Tavan | Tek kümede tahminen birkaç yüz proje; ötesi için kümeler arası yerleştirme v0.2 sonrası |
+| Global budget | `tokio::sync::Semaphore`; `global_budget = max_connections − reserved − meta − listen_budget − workers`. The permit is carried inside `ScopedTx` and returned on drop |
+| Admission limit | If a permit cannot be obtained within 250 ms, `503 + Retry-After` |
+| Pool registry | `DashMap<ProjectId, Arc<TenantPool>>`; lazy open on the first request (`OnceCell`), closed after 5 min idle |
+| Open connection ceiling | The budget counts only concurrent transactions; idle connections stay for 60 s. The number of pools in the registry is limited by `max_pools` (recommended: budget / `max_connections_per_pool`): when the ceiling is full, a new project closes the oldest idle pool, and if there is no idle pool, `503 + Retry-After` |
+| LISTEN | Separate semaphore (`listen_budget`), refcount per project |
+| Deletion | `deleting` status → pools are closed on all nodes → `DROP DATABASE ... WITH (FORCE)` (needs `pg_signal_backend` if an open session remains) → roles → blob cleanup (outbox steps) |
+| Ceiling | An estimated few hundred projects per cluster; beyond that, cross-cluster placement after v0.2 |
 
 ### Tenant migration runner
 
-- Meta'daki `schema_version` ile tenant karşılaştırılır; eksikler arka planda uygulanır, proje bu sırada `warming` (`503 + Retry-After`).
-- Bu runner yalnızca Qala'nın sistem şemalarını günceller (yönetim bağlantısı, `SET ROLE p_<id>_system`). Kullanıcı migration'ları ayrı yoldur ("Kullanıcı migration'ları").
-- `qala_meta`'da proje başına advisory lock ("Migration kilidi"), `lock_timeout` + tekrar deneme, expand/contract ve N-1 uyumu, `CREATE INDEX CONCURRENTLY` transaction dışında, ayrılmış ad çakışması kontrolü. İlk istekte satır içi migration yapılmaz; yarım kalan geçersiz index tespit edilip yeniden oluşturulur.
+- The tenant is compared with `schema_version` in meta; missing migrations are applied in the background, and the project is `warming` meanwhile (`503 + Retry-After`).
+- This runner only updates Qala's system schemas (management connection, `SET ROLE p_<id>_system`). User migrations are a separate path ("User migrations").
+- An advisory lock per project in `qala_meta` ("Migration lock"), `lock_timeout` + retries, expand/contract and N-1 compatibility, `CREATE INDEX CONCURRENTLY` outside a transaction, a reserved name collision check. No inline migration on the first request; a half-finished invalid index is detected and rebuilt.
 
-## Kalite: test, fuzzing, lisans denetimi
+## Quality: tests, fuzzing, license audit
 
-Her pull request aşağıdaki kontrollerden geçmeden birleştirilmez. v2'de eklenenler: RLS test matrisi, bağlantı hijyeni, crash-injection, sürüm uyumu ve Postgres sürüm matrisi.
+No pull request is merged without passing the checks below. Added in v2: the RLS test matrix, connection hygiene, crash injection, version compatibility and the Postgres version matrix.
 
-| Kontrol | Araç | Ne yakalar |
+| Check | Tool | What it catches |
 | --- | --- | --- |
-| Biçim ve lint | `cargo fmt --check`, `cargo clippy -D warnings` | Stil ve yaygın hata kalıpları |
-| Unsafe yasağı | `#![forbid(unsafe_code)]` (pgrx crate'i hariç) | Bellek güvenliğini delen kod |
-| Birim + property testleri | `cargo test`, proptest | Ayrıştırıcı ve SQL üreticinin her girdide parametreli SQL üretmesi |
-| Fuzzing | cargo-fuzz (`qala-query`, JWT, çerez) | Panik, sonsuz döngü, beklenmeyen kabul |
-| RLS test matrisi | Üretilmiş testler: şablon × işlem × aktör (anon, A, B, service) × nesne (tablo, view, partition, fonksiyon) × filtre | Kullanıcı A'nın B'nin verisine hiçbir yoldan erişememesi; view / partition / definer kaçışları |
-| Bağlantı hijyeni | Entegrasyon testi | Her istekten sonra `current_user = p_<id>_login`, claim'ler boş; `p_A_login` ile `p_B`'ye bağlanma reddedilir |
-| Serbest SQL kaçışı | Entegrasyon testi | `p_<id>_sql` bağlantısında `RESET ROLE`, `SET ROLE`, `set_config('role', ...)` ve yazma denemeleri yetki kazandırmaz |
-| Migration kaçışı | Entegrasyon testi | Migrator bağlantısında `RESET ROLE` sonrası da rol / veritabanı oluşturma, `ALTER DATABASE`, sistem şemalarına erişim ve başka role geçiş reddedilir; iş bitince rol bağlanamaz |
-| Silme ve migration kilidi | Entegrasyon testi | Açık proje oturumu varken veritabanı silinebilir; kalan migrator oturumu sonlandırılır; `p_<id>` içindeki kullanıcı kilidi migration'ı engellemez |
-| Eklenti sorgusu | Entegrasyon testi + RLS matrisi | `qala.query()` SQL metni kabul etmez; eklenti çağıranın yetkisini aşamaz |
-| Bağlantı kopması ve gecikme | Entegrasyon testi: bağlantıyı sonlandırma, ağ gecikmesi enjeksiyonu | Rollback ve yeniden deneme hataları (üründe `chaos` komutu yoktur) |
-| Crash-injection | Provisioning ve yükleme süreçleri rastgele noktada 100 kez öldürülür | Yetim veritabanı veya blob kalmaması |
-| Postgres matrisi | testcontainers ile PG 19; self-managed ve managed profil | Sürüm ve yetki farkları |
-| Sürüm uyumu | N-1 binary + N şema | Rolling deploy sırasında kırılma |
-| Yük testleri | 100 paralel giriş, 2 paralel refresh, 1.000 realtime abonesi, yavaş WS istemcisi | RAM tavanı, sebepsiz logout, fan-out maliyeti, bellek şişmesi |
-| Sorgu önbelleği | `cargo sqlx prepare --check` | `.sqlx/` önbelleğinin şemayla güncel olması |
-| Lisans ve güvenlik | `cargo deny check` (`deny.toml`) | İzinli olmayan lisans, bilinen açıklı crate sürümleri |
-| Tip uyumu | ts-rs çıktısının SDK'yla farkı | Sunucu ve SDK arasında tip kayması |
-| Performans | criterion benchmark'ları | Ayrıştırıcı, rate limiter ve JWT doğrulamada gerileme |
+| Format and lint | `cargo fmt --check`, `cargo clippy -D warnings` | Style and common error patterns |
+| Unsafe ban | `#![forbid(unsafe_code)]` (except the pgrx crate) | Code that breaks memory safety |
+| Unit + property tests | `cargo test`, proptest | The parser and SQL builder producing parameterized SQL for every input |
+| Fuzzing | cargo-fuzz (`qala-query`, JWT, cookies) | Panics, infinite loops, unexpected acceptance |
+| RLS test matrix | Generated tests: template × operation × actor (anon, A, B, service) × object (table, view, partition, function) × filter | User A cannot reach B's data by any path; view / partition / definer escapes |
+| Connection hygiene | Integration test | After each request `current_user = p_<id>_login`, empty claims; connecting to `p_B` as `p_A_login` is rejected |
+| Free SQL escape | Integration test | On the `p_<id>_sql` connection, `RESET ROLE`, `SET ROLE`, `set_config('role', ...)` and write attempts gain no privileges |
+| Migration escape | Integration test | On the migrator connection, even after `RESET ROLE`, creating roles / databases, `ALTER DATABASE`, accessing system schemas and switching to another role are rejected; after the work the role cannot connect |
+| Deletion and migration lock | Integration test | The database can be deleted while a project session is open; a leftover migrator session is terminated; a user lock inside `p_<id>` does not block migrations |
+| Plugin query | Integration test + RLS matrix | `qala.query()` does not accept SQL text; a plugin cannot exceed the caller's privileges |
+| Connection drops and latency | Integration test: terminating connections, injecting network latency | Rollback and retry errors (the product has no `chaos` command) |
+| Crash injection | Provisioning and upload processes are killed at a random point 100 times | No orphan databases or blobs left behind |
+| Postgres matrix | PG 19 with testcontainers; self-managed and managed profiles | Version and privilege differences |
+| Version compatibility | N-1 binary + N schema | Breakage during a rolling deploy |
+| Load tests | 100 parallel sign-ins, 2 parallel refreshes, 1,000 realtime subscribers, a slow WS client | RAM ceiling, unexplained logouts, fan-out cost, memory bloat |
+| Query cache | `cargo sqlx prepare --check` | The `.sqlx/` cache being up to date with the schema |
+| License and security | `cargo deny check` (`deny.toml`) | Disallowed licenses, crate versions with known vulnerabilities |
+| Type compatibility | Diff of ts-rs output against the SDK | Type drift between the server and the SDK |
+| Performance | criterion benchmarks | Regressions in the parser, rate limiter and JWT verification |
 
-`deny.toml` şu an MIT, MIT-0, Apache-2.0 (LLVM istisnası dahil), BSD-2/3, ISC, Unicode-3.0, Zlib ve CDLA-Permissive-2.0 lisanslarına izin verir; MPL-2.0 webauthn-rs eklendiğinde (Faz 4) listeye girer. Sürümler imzalı yayınlanır ve SBOM üretilir.
+`deny.toml` currently allows the MIT, MIT-0, Apache-2.0 (including the LLVM exception), BSD-2/3, ISC, Unicode-3.0, Zlib and CDLA-Permissive-2.0 licenses; MPL-2.0 joins the list when webauthn-rs is added (Phase 4). Releases are signed and an SBOM is produced.
 
-## Kalıcı mekanizmalar ve operasyon
+## Durable mechanisms and operations
 
-Aynı problemler (çift yazma, sıcak satır, şişen tablo, çok düğüm) mimarinin birçok yerinde tekrar ediyor. Her biri için tek bir mekanizma yazılır ve her yerde o kullanılır.
+The same problems (double writes, hot rows, bloating tables, multiple nodes) recur in many places in the architecture. A single mechanism is written for each and used everywhere.
 
-| Mekanizma | Çözdüğü problem | Kullanıldığı yerler | Crate |
+| Mechanism | Problem it solves | Where it is used | Crate |
 | --- | --- | --- | --- |
-| Outbox + işçi + uzlaştırıcı (`pending_ops`, `FOR UPDATE SKIP LOCKED`, lease, dead-letter) | Meta, tenant ve dosya deposu arasında ortak transaction yok | Proje oluşturma / silme, webhook, e-posta, blob temizliği, kota düzeltme | `qala-jobs` |
-| Deterministik adlar (`p_<id>`) + idempotent adımlar | Çökme sonrası tekrar çalıştırma | Provisioning, migration | `qala-tenant` |
-| Lider kilidi (`pg_try_advisory_lock`) | Çok düğümde zamanlanmış işin tek kez çalışması | Retention, GC, uzlaştırma | `qala-jobs` |
-| Partition + `DETACH` / `DROP` | `DELETE` ile temizlik şişme ve vacuum borcu üretir | `audit_log` 90 g, `webhook_deliveries` 14 g, `change_log` 2 g, `one_time_tokens` 1 g, `refresh_tokens` süre + 7 g | `qala-housekeeping` |
-| Bellek snapshot'ı + sürüm sayısı | Her istekte meta veritabanına gitmek | API anahtarları, ayarlar, imza anahtarları (meta geçici olarak ulaşılamazsa son geçerli ayarla hizmet sürer) | `qala-db` (`ArcSwap`) |
-| Bellekte toplama + artımlı toplu yazma (5 sn) | Sıcak satır ve kilit kuyruğu | `usage_daily`, istek sayacı | `qala-server` |
-| İstek loglarını Postgres'e yazmama | Log tablosunun disk tüketmesi | İstek logları stdout'a (Loki vb.), yalnızca güvenlik olayları `audit_log`'a | `qala-server` |
+| Outbox + worker + reconciler (`pending_ops`, `FOR UPDATE SKIP LOCKED`, lease, dead-letter) | No shared transaction between meta, tenant and the file store | Project creation / deletion, webhook, email, blob cleanup, quota correction | `qala-jobs` |
+| Deterministic names (`p_<id>`) + idempotent steps | Re-running after a crash | Provisioning, migration | `qala-tenant` |
+| Leader lock (`pg_try_advisory_lock`) | Running a scheduled job only once across multiple nodes | Retention, GC, reconciliation | `qala-jobs` |
+| Partition + `DETACH` / `DROP` | Cleanup with `DELETE` causes bloat and vacuum debt | `audit_log` 90 d, `webhook_deliveries` 14 d, `change_log` 2 d, `one_time_tokens` 1 d, `refresh_tokens` lifetime + 7 d | `qala-housekeeping` |
+| In-memory snapshot + version number | Going to the meta database on every request | API keys, settings, signing keys (if meta is temporarily unreachable, service continues with the last valid settings) | `qala-db` (`ArcSwap`) |
+| In-memory aggregation + incremental batched writes (5 s) | Hot rows and lock queues | `usage_daily`, request counter | `qala-server` |
+| Not writing request logs to Postgres | The log table consuming disk | Request logs to stdout (Loki etc.), only security events to `audit_log` | `qala-server` |
 
-### `qala doctor` ve kurulum profilleri
+### `qala doctor` and deployment profiles
 
-Yönetilen PostgreSQL hizmetleri (RDS, Cloud SQL, Azure) bazı yetkileri vermez. Qala iki profille çalışır ve eksik yetkide sessizce bozulmak yerine belgelenmiş bir geri dönüş yoluna geçer.
+Managed PostgreSQL services (RDS, Cloud SQL, Azure) do not grant some privileges. Qala runs with two profiles and, instead of silently breaking when a privilege is missing, switches to a documented fallback path.
 
-| Yetenek | Self-managed | Managed profilde geri dönüş |
+| Capability | Self-managed | Fallback in the managed profile |
 | --- | --- | --- |
-| Event trigger | Var | Şema önbelleği sürüm sayacı sorgulamasıyla yenilenir |
-| `BYPASSRLS` | Var | `p_<id>_service` için açık politikalar |
-| `pg_signal_backend` | Var | Verilebildiği doğrulanmadı; verilemiyorsa silme ve migrator temizliği tüm havuzlar kapanıp oturumlar bitene kadar bekler ve tekrar dener |
-| `CREATE ROLE` / `CREATE DATABASE` | Var | Önceden oluşturulmuş rol ve veritabanı havuzu |
-| Eklentiler | Kurulu olan her şey | Sağlayıcının izin verdiği alt küme |
+| Event trigger | Available | The schema cache is refreshed by polling the version counter |
+| `BYPASSRLS` | Available | Explicit policies for `p_<id>_service` |
+| `pg_signal_backend` | Available | Not verified whether it can be granted; if it cannot, deletion and migrator cleanup wait until all pools are closed and sessions end, then retry |
+| `CREATE ROLE` / `CREATE DATABASE` | Available | A pre-created pool of roles and databases |
+| Extensions | Everything installed | The subset the provider allows |
 
-`qala doctor` bunları ve sağlık durumunu kontrol eder; her madde için `OK / WARN / FALLBACK / FAIL` ve makine okunur JSON çıktı verir:
+`qala doctor` checks these and overall health; for each item it reports `OK / WARN / FALLBACK / FAIL` and machine-readable JSON output:
 
-- **Yetki ve eklentiler:** yukarıdaki tablo; `pg_available_extensions` ile izinli eklentiler. Panelden tek tıkla açılabilenler: `pg_trgm`, `citext`, `pgcrypto`, `uuid-ossp` ve sunucuda kuruluysa `vector` (pgvector).
-- **Kapasite:** `max_connections`, hesaplanan global bütçe, `listen_budget`, proje veritabanı sayısı.
-- **Küme sağlığı:** en eski `age(datfrozenxid)` değerleri (wraparound riski), NOTIFY kuyruk doluluk oranı, atıl replikasyon slotları, collation sürüm uyumsuzluğu, disk boş alanı, uzun süren transaction'lar.
-- **Uzlaştırma:** meta ↔ `pg_database` ↔ dosya deposu farkı; dead-letter iş sayısı.
-- pgrx uzantısı kuruluysa kontrollerin bir kısmı `qala.lint()` ile SQL'den de çalışır.
-- **Küme bağlantı yetkisi:** `postgres`, `template1` ve `qala_meta` veritabanlarında `PUBLIC CONNECT` açıksa WARN; proje rolleri varsayılan olarak bu veritabanlarına bağlanabilir. Kurulumda `REVOKE CONNECT ... FROM PUBLIC` önerilir.
-- **Oturum sonlandırma:** yönetim rolü `pg_signal_backend` üyesi değilse FALLBACK. Yetki olmadan, açık proje oturumu varken `DROP DATABASE ... WITH (FORCE)` başarısız olur. Üyelik, kümedeki superuser olmayan her oturumu sonlandırma yetkisi verir.
-- **PG 19 bakım kontrolleri:** bloat tahmini ve `REPACK (CONCURRENTLY)` önerisi, `pg_stat_autovacuum_scores` özeti, `pg_stat_lock` kilit dağılımı, MD5 parola kullanımı uyarısı.
+- **Privileges and extensions:** the table above; allowed extensions via `pg_available_extensions`. Those that can be enabled with one click from the console: `pg_trgm`, `citext`, `pgcrypto`, `uuid-ossp` and, if installed on the server, `vector` (pgvector).
+- **Capacity:** `max_connections`, the computed global budget, `listen_budget`, number of project databases.
+- **Cluster health:** the oldest `age(datfrozenxid)` values (wraparound risk), NOTIFY queue fill ratio, idle replication slots, collation version mismatches, free disk space, long-running transactions.
+- **Reconciliation:** differences between meta ↔ `pg_database` ↔ the file store; number of dead-letter jobs.
+- If the pgrx extension is installed, some of the checks also run from SQL via `qala.lint()`.
+- **Cluster connect privilege:** WARN if `PUBLIC CONNECT` is open on the `postgres`, `template1` and `qala_meta` databases; by default project roles can connect to these databases. `REVOKE CONNECT ... FROM PUBLIC` is recommended during setup.
+- **Session termination:** FALLBACK if the management role is not a member of `pg_signal_backend`. Without the privilege, `DROP DATABASE ... WITH (FORCE)` fails while a project session is open. The membership grants the right to terminate every non-superuser session in the cluster.
+- **PG 19 maintenance checks:** bloat estimate and a `REPACK (CONCURRENTLY)` recommendation, a `pg_stat_autovacuum_scores` summary, `pg_stat_lock` lock distribution, a warning about MD5 password use.
 
-### Yedekleme
+### Backups
 
-- Birincil: küme düzeyinde zaman noktasına geri dönüş (PITR, pgBackRest ile WAL arşivi).
-- İkincil: `qala project export` (şema + veri + storage manifest + şifreli anahtar paketi).
-- İmza anahtarları geri yüklenmezse tüm oturumlar geçersiz olur; bu runbook'ta açıkça yazılıdır.
-- Yılda en az bir geri yükleme tatbikatı; RPO ve RTO hedefleri sayıyla belirlenir.
+- Primary: cluster-level point-in-time recovery (PITR, WAL archiving with pgBackRest).
+- Secondary: `qala project export` (schema + data + storage manifest + encrypted key bundle).
+- If signing keys are not restored, all sessions become invalid; this is stated explicitly in the runbook.
+- At least one restore drill per year; RPO and RTO targets are set as numbers.
 
-### Çalıştırma ayrıntıları
+### Running details
 
-- `/health` ve `/ready` ayrı; Postgres hazır değilken uygulama çöküp yeniden başlamak yerine bekler.
-- Graceful shutdown: yeni istek alma durur, süren transaction'lar biter, WebSocket'ler kapatılır, havuzlar kapanır.
-- `scratch` + musl imajı; sürümler imzalı yayınlanır ve SBOM üretilir.
-- "Boşta < 25 MB" hedefinin ölçüm tanımı: 1 proje, 5 dk boşta, WebSocket yok, RSS. Ayrıca proje başına marjinal bellek maliyeti ölçülür; önbelleklerin boyut tavanı ve LRU'su vardır.
+- `/health` and `/ready` are separate; while Postgres is not ready, the app waits instead of crashing and restarting.
+- Graceful shutdown: accepting new requests stops, in-flight transactions finish, WebSockets are closed, pools are shut down.
+- `scratch` + musl image; releases are signed and an SBOM is produced.
+- How the "idle < 25 MB" target is measured: 1 project, 5 min idle, no WebSocket, RSS. The marginal memory cost per project is also measured; caches have a size ceiling and LRU.
 
-## v2.3: Qwen ve DeepSeek incelemesi
+## v2.3: Qwen and DeepSeek review
 
-İki inceleme (DeepSeek, 28 Kasım; Qwen, 29 Kasım 2026) bu bölüme işlendi. Çelişki olursa aşağıdaki sürüm tablosu ve plan tabloları geçerlidir; ayrıntı alt bölümleri bunlara göre uyarlanmıştır. Önceki turda kaynaklarından doğrulanan kritik iddialar: PostgreSQL 19 (19 Kasım 2026), Wasmtime CVE-2026-115889 / 115893 (CVSS 9.9, 19 Ekim 2026) ve rmcp CVE-2026-64684 (CVSS 6.8) gerçek. Plan tabloları yalnızca alınanları gösterir; v2'nin değişmezleri (tek binary, deny-by-default, `ScopedTx`, `Ident`, `Secret<T>`, `VerifiedClaims`, `qala-egress`) aynen korunur. `[K..]` atıfları doküman sonundaki Qwen kaynaklarıdır.
+Two reviews (DeepSeek, 28 November; Qwen, 29 November 2026) were incorporated into this section. In case of conflict, the version table and the plan tables below take precedence; the detailed subsections have been adapted to them. Critical claims verified against their sources in the previous round: PostgreSQL 19 (19 November 2026), Wasmtime CVE-2026-115889 / 115893 (CVSS 9.9, 19 October 2026) and rmcp CVE-2026-64684 (CVSS 6.8) are real. The plan tables show only what was adopted; the v2 invariants (single binary, deny-by-default, `ScopedTx`, `Ident`, `Secret<T>`, `VerifiedClaims`, `qala-egress`) are kept unchanged. `[K..]` references are the Qwen sources at the end of the document.
 
-### Sürüm sabitleme ve CI kuralları (ilk sprint)
+### Version pinning and CI rules (first sprint)
 
-| Bağımlılık | Karar | Gerekçe |
+| Dependency | Decision | Rationale |
 | --- | --- | --- |
-| `wasmtime` | LTS ≥ 48.0.7 (veya ≥ 50.0.0); `deny.toml` eski sürümleri yasaklar | Cranelift kaynaklı iki sandbox kaçışı; fuel/epoch bu hatalara karşı koruma sağlamaz |
-| `rmcp` | ≥ 2.1.0; istemci taşıması `qala-egress` üzerinden | Özel başlıklar cross-origin redirect'te sızıyordu (Qala çoğunlukla MCP sunucusu, etkisi sınırlı) |
-| TLS sağlayıcısı | `rustls` + `ring`, workspace genelinde `default-features = false`; CI: `cargo tree -i aws-lc-rs` boş olmalı | `aws-lc-rs` C/cmake ister, statik musl hedefini bozar |
-| `sqlx` | 0.9 serisi; runtime ve TLS feature'ları ayrı | Feature adları değişti; tam adlar kod yazılırken doğrulanır |
-| `jsonwebtoken` | 10.x, `rust_crypto` backend | Backend seçimi zorunlu; saf Rust Ed25519 musl ile uyumlu |
-| `pgrx` | 0.20.x | Nihai PG 19 desteği |
-| PostgreSQL sürümü | 19 (tek hedef; 19 öncesi desteklenmez) | PG 19 (19 Kasım 2026) temel sürüm: REPACK, ON CONFLICT DO SELECT ve WAIT FOR LSN çekirdekte; `qala doctor` PG 19'dan eski sürümde FAIL verir |
-| `axum` | 0.8 serisi | Kararlı hat [K36] |
-| `tower-http` | 0.6 serisi | axum 0.8.9 `^0.6.8` ister; 0.7 eklemek iki sürümü birlikte derletebilir |
-| Rust | edition 2024 | Yeni projede geçiş maliyeti yok |
+| `wasmtime` | LTS ≥ 48.0.7 (or ≥ 50.0.0); `deny.toml` bans older versions | Two sandbox escapes originating in Cranelift; fuel/epoch do not protect against these bugs |
+| `rmcp` | ≥ 2.1.0; client transport through `qala-egress` | Custom headers leaked on cross-origin redirects (Qala is mostly an MCP server, so the impact is limited) |
+| TLS provider | `rustls` + `ring`, `default-features = false` across the workspace; CI: `cargo tree -i aws-lc-rs` must be empty | `aws-lc-rs` needs C/cmake and breaks the static musl target |
+| `sqlx` | 0.9 series; runtime and TLS features are separate | Feature names changed; exact names are verified while writing the code |
+| `jsonwebtoken` | 10.x, `rust_crypto` backend | Backend choice is mandatory; pure Rust Ed25519 is compatible with musl |
+| `pgrx` | 0.20.x | Final PG 19 support |
+| PostgreSQL version | 19 (single target; nothing before 19 is supported) | PG 19 (19 November 2026) is the base version: REPACK, ON CONFLICT DO SELECT and WAIT FOR LSN in core; `qala doctor` reports FAIL on versions older than PG 19 |
+| `axum` | 0.8 series | Stable line [K36] |
+| `tower-http` | 0.6 series | axum 0.8.9 requires `^0.6.8`; adding 0.7 could compile two versions side by side |
+| Rust | edition 2024 | No migration cost for a new project |
 
-CI'a iki zorunlu kontrol eklenir: `cargo deny check advisories` (wasmtime ve rmcp için sıfır tolerans) ve ring disiplini kontrolü. Refresh token tolerans penceresinin varsayılanı 10 sn'den **30 sn**'ye çıkar (mobil paralel yenileme); güvenlik tabanı 60 sn olarak kalır.
+Two required checks are added to CI: `cargo deny check advisories` (zero tolerance for wasmtime and rmcp) and the ring discipline check. The default refresh token grace window goes from 10 s to **30 s** (parallel refresh on mobile); the security floor stays at 60 s.
 
-PG 19'a özel yollar (`COPY (FORMAT JSON)`, `ON CONFLICT DO SELECT`) artık temel sürümün parçasıdır: sürüm kapılı çift yol yoktur, tek kod yolu PG 19'dur. Etkisi: sıfır kopya JSON akışı, tek turlu upsert ve idempotency (Y16), bloat temizliği için \`REPACK (CONCURRENTLY)\` (qala-housekeeping), okuma replikası için \`WAIT FOR LSN\` (v0.3). Yönetilen Postgres hizmetlerinde PG 19 yaygınlaşana kadar kurulum Docker veya self-managed olarak önerilir.
+PG 19-specific paths (`COPY (FORMAT JSON)`, `ON CONFLICT DO SELECT`) are now part of the base version: there is no version-gated dual path, the single code path is PG 19. Effects: a zero-copy JSON stream, single round trip upsert and idempotency (Y16), \`REPACK (CONCURRENTLY)\` for bloat cleanup (qala-housekeeping), \`WAIT FOR LSN\` for read replicas (v0.3). Until PG 19 becomes common on managed Postgres services, Docker or self-managed deployment is recommended.
 
-### v0.1.1'e alınanlar
+### Adopted for v0.1.1
 
-| Kod | Özellik | Faz | Özet |
+| Code | Feature | Phase | Summary |
 | --- | --- | --- | --- |
-| Y2 | Proje geri dönüşüm kutusu | 0 | `soft_deleted` (varsayılan 7 gün, taban 1 gün) → `deleting`; soft-delete anında havuz kapanır, API 410 döner; `qala project restore <id>` ile geri alınır |
-| Y3 | Oturum ve cihaz yönetimi | 1 | `GET /v1/auth/sessions`, `DELETE /v1/auth/sessions/{id}`; iptal refresh ailesini kapatır ve `tv` artırır, tolerans penceresinde bile yenileme yapamaz |
-| FK | Yabancı anahtar lint kuralı | 2 | Referans bütünlüğü kontrolleri RLS'yi atlar; kullanıcı başkasının satır kimliğine FK vererek varlık yoklayabilir. `qala.lint()` ve `qala-policy` bileşik FK `(owner_id, id)` ister; RLS matrisine "A kullanıcısı B'nin satırına FK ile bağlanamaz" eklenir |
-| Y7 | Aggregate sorgular | 2 | `?select=amount.sum()&group_by=`; tablo başına `aggregates_enabled`, **varsayılan kapalı**; grup ≤ 1.000; kolon yetkisi matrisine tabi; fuzz hedefleri genişler |
-| Y8 | Tam metin arama yardımcıları | 2 | Panelde "arama kolonu" → `tsvector` + GIN şablonu; `?fts=` → parametreli `websearch_to_tsquery`; Türkçe `regconfig` |
-| Y13 | Taranabilir anahtar biçimi | 3 | `qala_sk_<v1>_<proje>_<rastgele>_<crc32>`: proje kimliği DB'ye gitmeden çözülür, yanlış projede anında ret; `qala secrets scan <dizin>` repo taraması; eski anahtarlar geçerli kalır |
-| Y14 | Anahtar yaşam döngüsü | 3 | `expires_at`, `last_used_at` (bellekte toplanır), rotasyonda ≤ 24 saatlik çakışma penceresi, IP/CIDR bağlama, anahtar başına rate limit |
-| Y15 | Kullanım ölçümü ve kotalar | 3 | `usage_daily` + saatlik rollup; `GET /admin/v1/usage`; yumuşak (uyarı) ve sert (429/507) kota; auth girişleri kota dışı |
-| Y16 | `Idempotency-Key` deposu | 3 | 24 saat retention, gövde parmak izi uyuşmazsa 422, tekrarda `Idempotent-Replay: true`; forms ve webhook tetiklerine de bağlanır |
-| Y11 | RLS politika simülatörü | 4 | `SimulationTx` tipinde `commit()` yok, Drop'ta rollback: simülatörden yazma derlenmez |
-| Y17 | MCP stateless hizalama | 4 | MCP 2026-07-28 hedefi (oturumsuz Streamable HTTP, çok düğümde yapışkan oturum gerekmez), RFC 9728 metadata, `readOnlyHint` / `destructiveHint`; Tasks extension uygulanmaz, uzun işler `qala-jobs` iş kimliğiyle |
-| Y18 | Güvenlik Merkezi + audit dışa aktarımı | 4 | `qala.lint()` bulguları, `UnsafeOverride` sicili, cihazlar, anahtar sağlığı; `GET /admin/v1/audit/export` akışlı JSON/CSV |
-| Y21 | Replay cursor | 5 | `change_log` üzerinde opak cursor `(partition_id, seq)`; `GET /v1/realtime/replay?since=`; RLS uygulanır; retention dışıysa `resync_required` |
-| Y25 | Realtime kanal yetkilendirmesi | 5 | Broadcast/presence kanalları `ScopedTx` ile denetlenir; presence yalnızca kendi `UserId`'si adına yazılabilir (tip düzeyinde) |
-| D12 | Storage tamamlamada koşullu yazma | 5 | Son adım `If-None-Match: *` / ETag `If-Match`; çökme sonrası çift blob oluşmaz; crash-injection'a "tamamlama anında öldürme" noktası eklenir |
-| — | Küçük eklemeler | 0–4 | `utoipa` ile `/v1/openapi.json` (tipler `qala-types`'tan); `tracing-opentelemetry` ile opsiyonel OTLP ihracatı (`otel` feature, her `ScopedTx` için span); ayrıştırıcıya "üretilen SQL'e hiçbir `RawName` girmez" property testi |
+| Y2 | Project recycle bin | 0 | `soft_deleted` (default 7 days, floor 1 day) → `deleting`; on soft delete the pool closes immediately and the API returns 410; undone with `qala project restore <id>` |
+| Y3 | Session and device management | 1 | `GET /v1/auth/sessions`, `DELETE /v1/auth/sessions/{id}`; revocation closes the refresh family and increments `tv`, it cannot refresh even within the grace window |
+| FK | Foreign key lint rule | 2 | Referential integrity checks bypass RLS; a user can probe for existence by pointing an FK at someone else's row id. `qala.lint()` and `qala-policy` require a composite FK `(owner_id, id)`; "user A cannot link to B's row with an FK" is added to the RLS matrix |
+| Y7 | Aggregate queries | 2 | `?select=amount.sum()&group_by=`; `aggregates_enabled` per table, **off by default**; groups ≤ 1,000; subject to the column privilege matrix; fuzz targets are extended |
+| Y8 | Full-text search helpers | 2 | "Search column" in the console → `tsvector` + GIN template; `?fts=` → parameterized `websearch_to_tsquery`; Turkish `regconfig` |
+| Y13 | Scannable key format | 3 | `qala_sk_<v1>_<project>_<random>_<crc32>`: the project id is resolved without going to the DB, immediate rejection on the wrong project; `qala secrets scan <dir>` repo scanning; old keys stay valid |
+| Y14 | Key lifecycle | 3 | `expires_at`, `last_used_at` (aggregated in memory), an overlap window of ≤ 24 hours on rotation, IP/CIDR binding, per-key rate limit |
+| Y15 | Usage metering and quotas | 3 | `usage_daily` + hourly rollup; `GET /admin/v1/usage`; soft (warning) and hard (429/507) quotas; auth sign-ins are outside quotas |
+| Y16 | `Idempotency-Key` store | 3 | 24 hour retention, 422 if the body fingerprint does not match, `Idempotent-Replay: true` on replay; also wired to forms and webhook triggers |
+| Y11 | RLS policy simulator | 4 | The `SimulationTx` type has no `commit()`, rollback on Drop: writing from the simulator does not compile |
+| Y17 | MCP stateless alignment | 4 | Target MCP 2026-07-28 (sessionless Streamable HTTP, no sticky sessions needed across multiple nodes), RFC 9728 metadata, `readOnlyHint` / `destructiveHint`; the Tasks extension is not implemented, long jobs use a `qala-jobs` job id |
+| Y18 | Security Center + audit export | 4 | `qala.lint()` findings, `UnsafeOverride` register, devices, key health; `GET /admin/v1/audit/export` streamed JSON/CSV |
+| Y21 | Replay cursor | 5 | Opaque cursor `(partition_id, seq)` on `change_log`; `GET /v1/realtime/replay?since=`; RLS applies; `resync_required` if outside retention |
+| Y25 | Realtime channel authorization | 5 | Broadcast/presence channels are checked through `ScopedTx`; presence can only be written on behalf of one's own `UserId` (at the type level) |
+| D12 | Conditional write on storage completion | 5 | The last step uses `If-None-Match: *` / ETag `If-Match`; no duplicate blob after a crash; a "kill at completion" point is added to crash injection |
+| — | Small additions | 0–4 | `/v1/openapi.json` via `utoipa` (types from `qala-types`); optional OTLP export via `tracing-opentelemetry` (`otel` feature, a span for every `ScopedTx`); a property test for the parser that "no `RawName` ever enters the generated SQL" |
 
-### v0.2'ye alınanlar
+### Adopted for v0.2
 
-| Kod | Özellik | Özet |
+| Code | Feature | Summary |
 | --- | --- | --- |
-| Y5 | Step-up doğrulama | JWT'ye `amr` ve `auth_time`; e-posta değiştirme, passkey ekleme, anahtar oluşturma, hesap silme taze doğrulama ister; `StepUp<T>` yalnızca doğrulayıcıdan kurulur |
-| Y6 | Genel OIDC köprüsü | Keycloak/Authentik/Zitadel için code + PKCE girişi; yalnızca doğrulanmış e-postayla hesap bağlama; istekler `qala-egress`'ten |
-| Y9 / Y10 | Vektör arama ve embedding hattı | pgvector ≥ 0.8; `ScopedTx` içinde `hnsw.iterative_scan = strict_order`: RLS filtresi adayları elerken bile k sonuç garantisi; embedding işleri outbox + `EmbeddingProvider` adaptörü, tüm istekler `qala-egress`'ten |
-| Y27 | Opsiyonel süreç izolasyonu | `hooks.isolation = "process"`: güvenilmeyen çok kiracılı kurulumlarda eklentiler seccomp'lu ayrı işçi süreçlerde çalışır; varsayılan `in-process` (boşta RAM hedefi korunur) |
-| Y28 | İmzalı eklentiler | `qala plugin add --verify` (sigstore); imzasız eklenti reddi politikası; güncellemede izin farkı için yeniden onay; SBOM |
-| Y29 | Webhooks v2 | Standard Webhooks başlıkları (`webhook-id`, `-timestamp`, `-signature`); `POST /admin/v1/webhooks/{id}/replay`; uç nokta başına devre kesici; teslimatlar `delivery_id` ile idempotent |
-| Y30 | Yedekleme v2 | PG 17+ artımlı yedek, `qala restore --as-project`, çeyreklik otomatik geri yükleme tatbikatı (RPO/RTO raporu) |
-| Y31 | Crypto-shredding + DSAR | Kullanıcı başına DEK; `qala user forget` DEK'i imha eder (step-up zorunlu); `POST /v1/auth/user/export` asenkron iş, imzalı URL; KVKK/GDPR için |
-| Y32 | Anonimleştirilmiş branch/export | `qala project branch --anonymize`; deterministik maskeleme; branch TTL |
-| Y19 | Forms v2 | İmzalı bildirim webhook'ları (Y29), dosya alanı (storage hattı + karantina) |
-| Y22–Y24 | SSE yedek taşıması, tus kesintili yükleme, presigned doğrudan yükleme | WS'nin geçmediği ağlar, büyük dosyalar, Qala bant genişliği tasarrufu |
+| Y5 | Step-up authentication | `amr` and `auth_time` in the JWT; changing email, adding a passkey, creating a key and deleting an account require fresh authentication; `StepUp<T>` is constructed only by the verifier |
+| Y6 | Generic OIDC bridge | Code + PKCE sign-in for Keycloak/Authentik/Zitadel; account linking only with a verified email; requests go through `qala-egress` |
+| Y9 / Y10 | Vector search and embedding pipeline | pgvector ≥ 0.8; `hnsw.iterative_scan = strict_order` inside `ScopedTx`: k results guaranteed even while the RLS filter eliminates candidates; embedding jobs via the outbox + an `EmbeddingProvider` adapter, all requests through `qala-egress` |
+| Y27 | Optional process isolation | `hooks.isolation = "process"`: in untrusted multi-tenant deployments plugins run in separate worker processes with seccomp; default is `in-process` (the idle RAM target is preserved) |
+| Y28 | Signed plugins | `qala plugin add --verify` (sigstore); a policy to reject unsigned plugins; re-approval for permission changes on update; SBOM |
+| Y29 | Webhooks v2 | Standard Webhooks headers (`webhook-id`, `-timestamp`, `-signature`); `POST /admin/v1/webhooks/{id}/replay`; a circuit breaker per endpoint; deliveries are idempotent by `delivery_id` |
+| Y30 | Backups v2 | PG 17+ incremental backups, `qala restore --as-project`, quarterly automatic restore drill (RPO/RTO report) |
+| Y31 | Crypto-shredding + DSAR | A DEK per user; `qala user forget` destroys the DEK (step-up required); `POST /v1/auth/user/export` as an async job, signed URL; for KVKK/GDPR |
+| Y32 | Anonymized branch/export | `qala project branch --anonymize`; deterministic masking; branch TTL |
+| Y19 | Forms v2 | Signed notification webhooks (Y29), file field (storage pipeline + quarantine) |
+| Y22–Y24 | SSE fallback transport, tus resumable uploads, presigned direct uploads | Networks where WS does not get through, large files, saving Qala bandwidth |
 
-### Sonraya bırakılanlar ve alınmayanlar
+### Deferred and rejected
 
-- **v0.3 veya sonrası:** adaptif kabul kontrolü (Y1, önce sabit eşiğin yetersizliği ölçülmeli), DBSC (Y4, yalnız Chrome'da ve yeni), indeks danışmanı (Y12), Terraform sağlayıcısı (Y20), Component Model eklentileri (Y26, WASI 0.3 genç), sıfır kesinti migration planlayıcısı (Y33), okuma replikaları (Y34), offline senkronizasyon araştırması (Y35).
-- **v0.3 veya sonrası (ek):** uygulama içi bildirim merkezi (kullanıcı tablosu + realtime ile bugün de kurulabilir); kullanıcı tabloları için retention ve arşivleme (veri sildiği için ayrı tasarım ister: varsayılan kapalı, arşiv doğrulanmadan `DROP` yok).
-- **Alınmayanlar:** `fastauth` / `rullst-auth` (genç crate'leri auth yoluna sokmak tasarıma ters); `casbin` / `oso` ile RLS üretimi (RLS tek doğruluk kaynağı kalmalı); `DashMap` ile düğümler arası rate limit durumu (süreç içidir, paylaşım `RateStore` ile Postgres'ten); GraphQL, SAML, Valkey, Citus, io\_uring (gerekçeler v2'de ve önceki turda aynı).
+- **v0.3 or later:** adaptive admission control (Y1; first measure whether the fixed threshold is inadequate), DBSC (Y4, Chrome only and new), index advisor (Y12), Terraform provider (Y20), Component Model plugins (Y26, WASI 0.3 is young), zero-downtime migration planner (Y33), read replicas (Y34), offline sync research (Y35).
+- **v0.3 or later (additional):** in-app notification center (can already be built today with a user table + realtime); retention and archiving for user tables (needs a separate design because it deletes data: off by default, no `DROP` until the archive is verified).
+- **Rejected:** `fastauth` / `rullst-auth` (putting young crates on the auth path goes against the design); RLS generation with `casbin` / `oso` (RLS must stay the single source of truth); cross-node rate limit state with `DashMap` (it is in-process; sharing goes through Postgres via `RateStore`); GraphQL, SAML, Valkey, Citus, io\_uring (same reasons as in v2 and the previous round).
 
-### Araştırmanın en kritik bulguları
+### Most critical findings of the research
 
-1. **PostgreSQL 19 çıktı (19 Kasım 2026).** `COPY (FORMAT JSON, FORCE_ARRAY)` sıfır kopya JSON yolunu basitleştirir; `REPACK (CONCURRENTLY)` bloat temizliğini çekirdeğe taşır; `WAIT FOR LSN` okuma replikası kararını (v2'de ertelenmişti) somutlaştırır; `INSERT ... ON CONFLICT DO SELECT` upsert ve idempotency'yi tek turda çözer; LISTEN/NOTIFY çok kanallı ölçeklenmesi iyileşir. (Karar: tek hedef PG 19.) [K1, K2, K5, K35]
-2. **Wasmtime'da iki kritik sandbox kaçışı (CVE-2026-115889, CVE-2026-115893; CVSS 9.9, Ekim 2026).** Cranelift kaynaklı; 36.0.19 / 48.0.7 / 49.0.4 / 50.0.0 ile kapatıldı. `qala-hooks` LTS hattına (≥48.0.7) sabitlenmeli, `cargo-deny` eski sürümleri yasaklamalı; güvenilmeyen çok kiracılı kurulumlar için opsiyonel süreç izolasyonu eklenmelidir (Y27). [K10, K11]
-3. **Resmi Rust MCP SDK'sında (rmcp) CVE-2026-64684:** yönlendirmedede özel başlıkların yeni origin'e sızması; 2.1.0'da düzeltildi. Ayrıca **MCP 2026-07-28 spesifikasyonu stateless çekirdeğe geçti** — Qala'nın çok düğümlü mimarisi için ideal; `qala-mcp` bu sürümü hedeflemelidir (Y17). [K14, K15, K17]
-4. **Sürüm kaymaları:** sqlx 0.9.1 (feature adları değişti, TLS sağlayıcısı seçimi ayrıldı), jsonwebtoken 10.x (kripto backend'i zorunlu seçim), rustls'in varsayılan `aws-lc-rs` sağlayıcısı cmake/C gerektirir — **"C bağımlılığı olmadan musl statik binary" hedefi için `ring` sağlayıcısı açıkça sabitlenmelidir**. [K7, K8, K9]
-5. **DBSC (Device Bound Session Credentials) Chrome 146 ile gönderildi (Nisan 2026).** Çerez modundaki oturumları cihaz anahtarına bağlayarak infostealer çerez hırsızlığını etkisiz kılar; Qala'nın çerez moduna opsiyonel DBSC desteği eklenmelidir (Y4). [K21]
+1. **PostgreSQL 19 is out (19 November 2026).** `COPY (FORMAT JSON, FORCE_ARRAY)` simplifies the zero-copy JSON path; `REPACK (CONCURRENTLY)` moves bloat cleanup into core; `WAIT FOR LSN` makes the read replica decision (deferred in v2) concrete; `INSERT ... ON CONFLICT DO SELECT` handles upsert and idempotency in a single round trip; multi-channel scaling of LISTEN/NOTIFY improves. (Decision: single target PG 19.) [K1, K2, K5, K35]
+2. **Two critical sandbox escapes in Wasmtime (CVE-2026-115889, CVE-2026-115893; CVSS 9.9, October 2026).** Originating in Cranelift; fixed in 36.0.19 / 48.0.7 / 49.0.4 / 50.0.0. `qala-hooks` should be pinned to the LTS line (≥48.0.7), `cargo-deny` should ban older versions, and optional process isolation should be added for untrusted multi-tenant deployments (Y27). [K10, K11]
+3. **CVE-2026-64684 in the official Rust MCP SDK (rmcp):** custom headers leaked to the new origin on redirects; fixed in 2.1.0. In addition, **the MCP 2026-07-28 specification moved to a stateless core**, which is ideal for Qala's multi-node architecture; `qala-mcp` should target this version (Y17). [K14, K15, K17]
+4. **Version drift:** sqlx 0.9.1 (feature names changed, TLS provider selection split out), jsonwebtoken 10.x (crypto backend is a mandatory choice), rustls's default `aws-lc-rs` provider needs cmake/C. **For the "static musl binary without C dependencies" goal, the `ring` provider must be pinned explicitly**. [K7, K8, K9]
+5. **DBSC (Device Bound Session Credentials) shipped with Chrome 146 (April 2026).** By binding cookie-mode sessions to a device key it neutralizes infostealer cookie theft; optional DBSC support should be added to Qala's cookie mode (Y4). [K21]
 
-### Faz 0 — Temel
+### Phase 0: Foundation
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-**PostgreSQL 19 (19 Kasım 2026)** — provisioning, bakım ve doctor'ı doğrudan etkiler: [K1, K2]
+**PostgreSQL 19 (19 November 2026)** directly affects provisioning, maintenance and doctor: [K1, K2]
 
-- `REPACK` / `REPACK (CONCURRENTLY)`: `VACUUM FULL`/`CLUSTER`'ın kilitleyen bloat temizliğini okuma/yazma engellemeden yapar; `pg_repack` uzantısına gerek kalmaz.
-- Autovacuum: paralel indeks vacuum'u (`autovacuum_max_parallel_workers`), öncelik puanlaması, okuma sırasında visibility-map işaretleme; yeni `pg_stat_autovacuum_scores`, `pg_stat_lock`, `pg_stat_recovery` görünümleri.
-- `EXPLAIN (ANALYZE, IO, WAL)` ve `auto_explain.log_io`: PG 18 AIO etkinliğinin gözlemlenebilirliği.
-- JIT artık varsayılan kapalı; LZ4 destekli derlemelerde TOAST varsayılanı `lz4`; `md5` kimlik doğrulaması başarılı olduktan sonra uyarı verir (PG 18'de deprecated); sunucu taraflı SNI (`pg_hosts.conf`).
-- Mantıksal çoğaltma: ilk slot oluşturulunca `wal_level` otomatik `logical` olur (`effective_wal_level`); `retain_dead_tuples` abonelik seçeneği; dizi (sequence) çoğaltması.
-- `INSERT ... ON CONFLICT DO SELECT`: çakışan mevcut satırı `RETURNING` ile döndürür — "get or create" tek ağ turu.
+- `REPACK` / `REPACK (CONCURRENTLY)`: does the locking bloat cleanup of `VACUUM FULL`/`CLUSTER` without blocking reads/writes; the `pg_repack` extension is no longer needed.
+- Autovacuum: parallel index vacuum (`autovacuum_max_parallel_workers`), priority scoring, visibility-map marking during reads; new `pg_stat_autovacuum_scores`, `pg_stat_lock`, `pg_stat_recovery` views.
+- `EXPLAIN (ANALYZE, IO, WAL)` and `auto_explain.log_io`: observability of PG 18 AIO activity.
+- JIT is now off by default; in builds with LZ4 support the TOAST default is `lz4`; `md5` authentication warns after succeeding (deprecated in PG 18); server-side SNI (`pg_hosts.conf`).
+- Logical replication: `wal_level` automatically becomes `logical` when the first slot is created (`effective_wal_level`); the `retain_dead_tuples` subscription option; sequence replication.
+- `INSERT ... ON CONFLICT DO SELECT`: returns the existing conflicting row with `RETURNING`, so "get or create" takes a single network round trip.
 
-**PostgreSQL 18 (25 Eylül 2025)** — PG 19'a taşınan özellikler: [K3, K4]
+**PostgreSQL 18 (25 September 2025)**, features carried into PG 19: [K3, K4]
 
-- AIO alt sistemi (`io_method=worker|io_uring`); PG 19'da işçi sayısı `io_min_workers`/`io_max_workers` ile otomatik ayarlanır.
-- `uuidv7()` yerleşik; sanal (virtual) generated column'lar; yükseltmede korunan planlayıcı istatistikleri; OAuth 2.0 kimlik doğrulama altyapısı (libpq device flow).
+- AIO subsystem (`io_method=worker|io_uring`); in PG 19 the number of workers is tuned automatically with `io_min_workers`/`io_max_workers`.
+- Built-in `uuidv7()`; virtual generated columns; planner statistics preserved across upgrades; OAuth 2.0 authentication infrastructure (libpq device flow).
 
-**sqlx 0.9.1** (18 Kasım 2026): Postgres sürücüsü saf Rust, `forbid(unsafe_code)`; runtime ve TLS feature'ları ayrıldı; `.sqlx` çevrimdışı önbellek akışı aynı. [K7]
+**sqlx 0.9.1** (18 November 2026): the Postgres driver is pure Rust, `forbid(unsafe_code)`; runtime and TLS features are split; the `.sqlx` offline cache flow is unchanged. [K7]
 
-**PG 14 EOL Kasım 2026** (son küçük sürüm 14.25, 12 Kasım 2026); Qala zaten PG 19'dan eski sürümde `qala doctor` FAIL verir. [K35]
+**PG 14 EOL in November 2026** (last minor release 14.25, 12 November 2026); Qala's `qala doctor` already reports FAIL on versions older than PG 19. [K35]
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D1 — Test matrisi:** `tests/` PG 19 + self-managed / managed; pgrx 0.20.x ile uzantı CI'ı da PG 19. [K1, K13]
-- **D2 — sqlx 0.9 göçü:** workspace bağımlılığı `sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "json", "uuid"] }`; `.sqlx/` önbelleği yeniden üretilir. [K7]
-- **D4 — ring disiplini:** tüm TLS taşıyan crate'lerde (sqlx, reqwest, lettre, tokio-tungstenite) `default-features = false` + ring; CI `cargo tree -i aws-lc-rs` boş kontrolü. [K9]
-- **D10 — doctor PG 19 kontrolleri:** bloat tahmini + `REPACK (CONCURRENTLY)` önerisi , `pg_stat_autovacuum_scores` özeti, `pg_stat_lock` kilit dağılımı, md5 kullanımı uyarısı, `age(datfrozenxid)` (mevcut). Çıktı yine OK/WARN/FALLBACK/FAIL + JSON.
-- **D11 — uuidv7 kimlikler:** `job_id`, `request_id` ve webhook teslim kimlikleri uuidv7 (zaman sıralı → indeks yerelliği, keyset pagination). Rust tarafı `uuid` crate v7 feature; DB tarafı yerleşik `uuidv7()`. `ProjectId` tam sayı kalır (rol öneki `p_<id>_` değişmez). Realtime ticket **uuidv7 değildir**: tek başına erişim sağlayan bir değerdir ve [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html) UUID'lerin bu amaçla kullanılmasını yasaklar; 32 rastgele bayttır.
+- **D1, test matrix:** `tests/` on PG 19 + self-managed / managed; the extension CI with pgrx 0.20.x also on PG 19. [K1, K13]
+- **D2, sqlx 0.9 migration:** workspace dependency `sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "json", "uuid"] }`; the `.sqlx/` cache is regenerated. [K7]
+- **D4, ring discipline:** `default-features = false` + ring in every crate that carries TLS (sqlx, reqwest, lettre, tokio-tungstenite); CI checks that `cargo tree -i aws-lc-rs` is empty. [K9]
+- **D10, doctor PG 19 checks:** bloat estimate + a `REPACK (CONCURRENTLY)` recommendation, a `pg_stat_autovacuum_scores` summary, `pg_stat_lock` lock distribution, an md5 usage warning, `age(datfrozenxid)` (existing). Output is still OK/WARN/FALLBACK/FAIL + JSON.
+- **D11, uuidv7 ids:** `job_id`, `request_id` and webhook delivery ids are uuidv7 (time-ordered → index locality, keyset pagination). On the Rust side the `uuid` crate v7 feature; on the DB side the built-in `uuidv7()`. `ProjectId` stays an integer (the `p_<id>_` role prefix does not change). The realtime ticket is **not uuidv7**: it is a value that grants access on its own, and [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html) forbids using UUIDs for that purpose; it is 32 random bytes.
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y1 — Adaptif kabul kontrolü (CoDel/AIMD) · v0.3+ (ertelendi: önce sabit eşiğin yetersizliği ölçülmeli) · S
+##### Y1: Adaptive admission control (CoDel/AIMD) · v0.3+ (deferred: first measure whether the fixed threshold is inadequate) · S
 
-v2'de bütçe izni 250 ms içinde alınamazsa 503 verilir. Sabit eşik, yük profilinden bağımsızdır: kısa süreli patlamalarda gereksiz ret, uzun kuyrukta ise gereksiz bekletme üretir. `BudgetPermit` bekleme süresinin EWMA'sı ölçülür; kuyruk gecikmesi hedefin (örn. 20 ms) üzerine çıkarsa AIMD ile eşzamanlılık tavanı düşürülür, erken `503 + Retry-After` verilir; normale dönünce tavan yavaşça artırılır. Mekanizma `qala-db` içinde, `ScopedTx` sözleşmesi değişmez.
+In v2, if a budget permit cannot be obtained within 250 ms, 503 is returned. A fixed threshold is independent of the load profile: it causes needless rejections in short bursts and needless waiting in long queues. The EWMA of the `BudgetPermit` wait time is measured; if queue latency rises above the target (e.g. 20 ms), the concurrency ceiling is lowered with AIMD and an early `503 + Retry-After` is returned; once back to normal, the ceiling is raised slowly. The mechanism lives in `qala-db`; the `ScopedTx` contract does not change.
 
 ```rust
-pub struct Admission { ewma: Ewma, limit: AtomicU32 }   // qala-db, izinsiz dışarı sızmaz
-// begin() önce Admission::try_acquire() — erken ret; sonra bütçe semaforu.
+pub struct Admission { ewma: Ewma, limit: AtomicU32 }   // qala-db, never leaks out without a permit
+// begin() first calls Admission::try_acquire() for early rejection; then the budget semaphore.
 ```
 
-**Kabul kriteri:** yük testinde kuyruk bekleme p99'u hedefin altında kalır; ret oranı sabit-eşikli taban çizgisinden kötü değildir; RAM şişmez.
+**Acceptance criteria:** in the load test the p99 queue wait stays below the target; the rejection rate is no worse than the fixed-threshold baseline; RAM does not bloat.
 
-##### Y2 — Proje geri dönüşüm kutusu · Faz 0 · v0.1.1 · S
+##### Y2: Project recycle bin · Phase 0 · v0.1.1 · S
 
-`deleting` durumu iki aşamaya ayrılır: `soft_deleted` (varsayılan 7 gün, ayarlanabilir taban 1 gün) → `deleting`. Soft-delete anında tüm düğümlerde havuz kapatılır ve API 410 döner; `DROP DATABASE` outbox adımı gecikmeli çalışır. `qala project restore <id>` ve `POST /admin/v1/projects/{id}/restore` durumu geri alır; uzlaştırıcı, süresi dolan soft-deleted projeleri normal silme akışına devreder.
+The `deleting` state is split into two stages: `soft_deleted` (default 7 days, configurable floor 1 day) → `deleting`. On soft delete the pool is closed on all nodes immediately and the API returns 410; the `DROP DATABASE` outbox step runs with a delay. `qala project restore <id>` and `POST /admin/v1/projects/{id}/restore` revert the state; the reconciler hands expired soft-deleted projects over to the normal deletion flow.
 
-**Kabul kriteri:** crash-injection 100 turda yetim veritabanı/blob yok; restore sonrası bağlantı hijyeni testi geçer; soft-delete süresince kota düşülmez ama disk kullanımı raporlanır.
+**Acceptance criteria:** no orphan database/blob over 100 rounds of crash injection; the connection hygiene test passes after a restore; quota is not deducted during soft delete, but disk usage is reported.
 
-### Faz 1 — Auth
+### Phase 1: Auth
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **NIST SP 800-63B-4 (Temmuz 2025):** v2'nin parola politikası (15 karakter taban, kara liste zorunlu, karakter türü yasağı, süreli değişim yok) güncel sürümle uyumludur; değişiklik gerekmez.
-- **jsonwebtoken 10.x:** kripto backend'i trait'e taşındı; `rust_crypto` seçimi Ed25519'u saf Rust (RustCrypto) ile doğrular — musl hedefiyle uyumlu. [K8]
-- **DBSC — Chrome 146 (Nisan 2026):** oturum çerezleri cihazda TPM destekli anahtara bağlanır; çalınan çerez kanıt üretmeden kullanılamaz. Üretim deneyimleri (Ağustos 2026) kayıt challenge'ının yanıt başlığıyla taşındığını, kısa ömürlü çerez + yenileme uç noktası modelinin infostealer saldırılarını pratikte etkisiz kıldığını raporlar. [K21]
-- **FIDO Credential Exchange (CXP/CPF):** passkey'lerin sağlayıcılar arası taşınması için Ekim 2024'te yayımlanan taslaklar; 2026 itibarıyla ekosistem desteği hâlâ erken aşamada — uygulama değil, izleme kalemi. [K22]
-- **webauthn-rs** aktif bakımda (Ekim 2026 sürümü); 1Password'ın `passkey-rs`'i WebAuthn L3 istemci tarafı için alternatif, sunucu tarafında webauthn-rs uygun kalır. [K23]
-- **RFC 9700 (BCP 240, Ocak 2025)** OAuth güvenlik en iyi pratikleri; **RFC 9449 DPoP** token bağlama — OAuth akışları (Faz 6) bu ikisine göre denetlenir.
+- **NIST SP 800-63B-4 (July 2025):** the v2 password policy (15 character floor, required blocklist, ban on character class rules, no periodic change) matches the current version; no change needed.
+- **jsonwebtoken 10.x:** the crypto backend moved behind a trait; choosing `rust_crypto` verifies Ed25519 in pure Rust (RustCrypto), compatible with the musl target. [K8]
+- **DBSC in Chrome 146 (April 2026):** session cookies are bound to a TPM-backed key on the device; a stolen cookie cannot be used without producing a proof. Production experience reports (August 2026) say the registration challenge is carried in a response header, and that the short-lived cookie + refresh endpoint model makes infostealer attacks ineffective in practice. [K21]
+- **FIDO Credential Exchange (CXP/CPF):** drafts published in October 2024 for moving passkeys between providers; as of 2026 ecosystem support is still at an early stage, so this is an item to watch, not to implement. [K22]
+- **webauthn-rs** is actively maintained (October 2026 release); 1Password's `passkey-rs` is an alternative for the WebAuthn L3 client side, while webauthn-rs remains suitable on the server side. [K23]
+- **RFC 9700 (BCP 240, January 2025)** OAuth security best practices; **RFC 9449 DPoP** token binding. OAuth flows (Phase 6) are audited against these two.
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D3 — jsonwebtoken 10.x `rust_crypto`:** `JwtVerifier` tek kurucusu değişmez; backend feature'ı workspace'te sabitlenir. [K8]
-  - **Uygulamada değişti (2026-12-09):** `rust_crypto` özelliği `rsa` crate'ini çeker (RUSTSEC-2023-0071, düzeltilmiş sürüm yok; `cargo deny` reddeder). Qala yalnızca EdDSA kabul ettiği için imza / doğrulama ağaçta zaten olan `ring` ile yapılır; JWS ayrıştırması ~60 satır, tek algoritma (`alg: none` / algoritma karıştırma yapısal olarak yok). Harici doğrulayıcılar için JWKS yine standart Ed25519 (`OKP`) yayımlar.
-- Passkey kayıt/törenlerinde **conditional UI** (autocomplete="username webauthn") SDK tarafında desteklenir; webauthn-rs sürümü CI'da güncel tutulur. [K23]
+- **D3, jsonwebtoken 10.x `rust_crypto`:** the single constructor of `JwtVerifier` does not change; the backend feature is pinned in the workspace. [K8]
+  - **Changed during implementation (2026-12-09):** the `rust_crypto` feature pulls in the `rsa` crate (RUSTSEC-2023-0071, no fixed version; `cargo deny` rejects it). Since Qala accepts only EdDSA, signing / verification is done with `ring`, which is already in the tree; JWS parsing is ~60 lines, a single algorithm (`alg: none` / algorithm confusion is structurally impossible). For external verifiers, the JWKS still publishes standard Ed25519 (`OKP`).
+- **Conditional UI** (autocomplete="username webauthn") in passkey registration/ceremonies is supported on the SDK side; the webauthn-rs version is kept current in CI. [K23]
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y3 — Oturum ve cihaz yönetimi · Faz 1 API + Faz 4 konsol · v0.1.1 · S
+##### Y3: Session and device management · Phase 1 API + Phase 4 console · v0.1.1 · S
 
-Refresh aileleri zaten `auth` şemasında; meta veri eklenir: cihaz adı (UA'dan), IP hash'i (günlük tuz, formlardakiyle aynı), oluşturulma/son kullanım, `tv` ilişkisi. Uçlar: `GET /v1/auth/sessions` (kullanıcının kendi aileleri), `DELETE /v1/auth/sessions/{id}` (aile iptali + `tv` artışı). Konsolda "Cihazlar" sekmesi; "bu cihaz dışındakileri kapat" tek tık.
+Refresh families already live in the `auth` schema; metadata is added: device name (from the UA), IP hash (daily salt, the same as for forms), created/last used, relation to `tv`. Endpoints: `GET /v1/auth/sessions` (the user's own families), `DELETE /v1/auth/sessions/{id}` (family revocation + `tv` increment). A "Devices" tab in the console; "sign out all other devices" in one click.
 
-**Kabul kriteri:** iptal edilen aile, 30 sn tolerans penceresi içinde bile yenileme yapamaz; liste yalnızca `Ctx<Authed>` sahibinin ailelerini gösterir (RLS test matrisine eklenir).
+**Acceptance criteria:** a revoked family cannot refresh even within the 30 s grace window; the list shows only the families of the `Ctx<Authed>` owner (added to the RLS test matrix).
 
-##### Y4 — DBSC: cihaza bağlı oturumlar · v0.3+ (ertelendi: yalnız Chrome'da ve yeni) · M
+##### Y4: DBSC, device-bound sessions · v0.3+ (deferred: Chrome only and new) · M
 
-Çerez modu açan projelerde opsiyonel. Kayıt: başarılı giriş yanıtında DBSC challenge başlığı; tarayıcı cihaz anahtarı üretir ve oturumu kayıt uç noktasına bağlar. Yenileme: `__Host-qala_sess_<pid>` çerezi kısa ömürlü (örn. 15 dk) olur; tarayıcı, kanıt imzalı yenileme isteğiyle çerezi tazeler — refresh token ailesiyle aynı rotasyon/tolerans kuralları geçerlidir. Desteklemeyen tarayıcılarda mevcut davranış aynen sürer (özellik algılama, zorunlu değil).
+Optional for projects that enable cookie mode. Registration: a DBSC challenge header in the successful sign-in response; the browser generates a device key and binds the session to the registration endpoint. Refresh: the `__Host-qala_sess_<pid>` cookie becomes short-lived (e.g. 15 min); the browser renews the cookie with a proof-signed refresh request, and the same rotation/grace rules as the refresh token family apply. In browsers that do not support it, the current behaviour continues unchanged (feature detection, not required).
 
 ```rust
 pub struct DbscSession { family: SessionId, key_thumbprint: [u8; 32] }
-// Yenileme handler'ı: Verified<DbscProof> extractor'ı — kanıtsız istek derlemede reddedilir.
+// Refresh handler: Verified<DbscProof> extractor; a request without a proof is rejected at compile time.
 ```
 
-**Güvenlik tabanı:** DBSC açıldığında çerez ömrü tabanı 60 dk; kapatmak taban aşımı sayılmaz (opsiyonel özellik). **Kabul kriteri:** çerez + kanıt ayrık yakalandığında (çalınan çerez senaryosu) yenileme reddedilir ve aile iptal edilir; Chrome dışı tarayıcıda regresyon yok. [K21]
+**Security floor:** with DBSC on, the cookie lifetime floor is 60 min; turning it off does not count as breaching a floor (optional feature). **Acceptance criteria:** when the cookie and proof are captured separately (stolen cookie scenario), the refresh is rejected and the family is revoked; no regression in non-Chrome browsers. [K21]
 
-##### Y5 — Step-up doğrulama (ACR/AMR) · Faz 7 · v0.2 · M
+##### Y5: Step-up authentication (ACR/AMR) · Phase 7 · v0.2 · M
 
-v2'de yalnızca admin `UnsafeOverride` için MFA yeniden doğrulaması var. Genelleştirilir: JWT'ye `amr` (yöntemler) ve `auth_time` claim'leri eklenir; hassas kullanıcı uçları (e-posta değiştirme, passkey ekleme, API anahtarı oluşturma, hesap silme) taze doğrulama ister.
+In v2 there is MFA re-authentication only for the admin `UnsafeOverride`. This is generalized: `amr` (methods) and `auth_time` claims are added to the JWT; sensitive user endpoints (changing email, adding a passkey, creating an API key, deleting an account) require fresh authentication.
 
 ```rust
-pub struct StepUp<T> { pub inner: T, pub at: UnixTime }   // yalnızca doğrulayıcı kurar
-// extractor: auth_time ≤ 5 dk VE amr ⊇ {mfa} değilse 401 + WWW-Authenticate: step_up
+pub struct StepUp<T> { pub inner: T, pub at: UnixTime }   // constructed only by the verifier
+// extractor: 401 + WWW-Authenticate: step_up unless auth_time ≤ 5 min AND amr ⊇ {mfa}
 ```
 
-SDK `step_up` akışını yönetir (passkey/TOTP/OTP). **Kabul kriteri:** bayat `auth_time` ile hassas uç 401 döner; `VerifiedClaims` kurucusu dışında `StepUp` üretilemez (tip testi).
+The SDK handles the `step_up` flow (passkey/TOTP/OTP). **Acceptance criteria:** a sensitive endpoint returns 401 with a stale `auth_time`; `StepUp` cannot be produced outside the `VerifiedClaims` constructor (type test).
 
-##### Y6 — Genel OIDC köprüsü · Faz 6 · v0.2 · M
+##### Y6: Generic OIDC bridge · Phase 6 · v0.2 · M
 
-v2'de harici JWT **doğrulama** var (Clerk, Auth0, Keycloak, Firebase JWKS). Eksik olan, Qala'nın kendisinin OIDC **giriş akışı** başlatması: kendi Keycloak/Authentik/Zitadel'ini kullanan kurumsal kullanıcılar için `GET /v1/auth/oidc/{provider}/authorize` → code+PKCE → token → hesap bağlama. `oauth2` + `openidconnect` crate'leri (MIT/Apache-2.0); redirect izin listesi, `state`+`nonce`, yalnızca doğrulanmış e-postayla bağlama kuralları OAuth ile birebir aynıdır; tüm dış istekler `qala-egress`'ten geçer. RFC 9700 denetim listesi CI'a eklenir.
+v2 has external JWT **verification** (Clerk, Auth0, Keycloak, Firebase JWKS). What is missing is Qala starting an OIDC **sign-in flow** itself: for enterprise users with their own Keycloak/Authentik/Zitadel, `GET /v1/auth/oidc/{provider}/authorize` → code+PKCE → token → account linking. The `oauth2` + `openidconnect` crates (MIT/Apache-2.0); the redirect allowlist, `state`+`nonce`, and the rule of linking only with a verified email are exactly the same as OAuth; all outbound requests go through `qala-egress`. An RFC 9700 checklist is added to CI.
 
-**Kabul kriteri:** Keycloak entegrasyon testi (testcontainers) geçer; e-postası doğrulanmamış OIDC hesabı mevcut Qala hesabına bağlanamaz.
+**Acceptance criteria:** the Keycloak integration test (testcontainers) passes; an OIDC account with an unverified email cannot be linked to an existing Qala account.
 
-### Faz 2 — Data API
+### Phase 2: Data API
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **PG 19 `COPY (FORMAT JSON, FORCE_ARRAY)`:** `COPY (sorgu) TO STDOUT (FORMAT JSON, FORCE_ARRAY)` tek bir JSON dizisini **akışla** üretir (NDJSON modu da var). `json_agg` sarmalayıcısının bellek/toplama maliyeti olmadan, Rust tarafı baytları ayrıştırmadan iletmeye devam eder. [K1, K5, K6]
-- **PG 19 `ON CONFLICT DO SELECT`:** upsert'te çakışan satırı döndürmek için ikinci sorgu gerekmez. [K1]
-- **PG 18 sanal generated column'lar:** saklama maliyeti olmadan hesaplanan kolonlar; indekslenemezler, INSERT/UPDATE hedefi olamazlar — şema önbelleği bunu bilmelidir. [K3, K4]
-- **PostgREST:** aggregate fonksiyonları v12'den beri var (`?select=amount.sum()`); v14'ten itibaren MAJOR.PATCH sürümleme (yalnız çift majörler yayınlanır). Qala'nın PostgREST-uyumlu sorgu dili için parity hedefi netleşir. [K20]
-- **pgvector 0.8+:** iterative index scan (`hnsw.iterative_scan = strict_order`) filtre + ANN birleşiminde "yeterli satır dönmemesi" sorununu çözer — **RLS altında vektör aramasının doğruluğu için kritik**: politika filtresi HNSW'den dönen adayları elerken indeks yeterli sonuç bulana kadar taramaya devam eder. `halfvec`, binary quantization, hybrid (BM25/RRF) desenleri olgunlaştı. [K18, K19]
+- **PG 19 `COPY (FORMAT JSON, FORCE_ARRAY)`:** `COPY (query) TO STDOUT (FORMAT JSON, FORCE_ARRAY)` produces a single JSON array as a **stream** (there is also an NDJSON mode). Without the memory/aggregation cost of the `json_agg` wrapper, the Rust side keeps forwarding the bytes without parsing. [K1, K5, K6]
+- **PG 19 `ON CONFLICT DO SELECT`:** an upsert no longer needs a second query to return the conflicting row. [K1]
+- **PG 18 virtual generated columns:** computed columns without storage cost; they cannot be indexed and cannot be INSERT/UPDATE targets, so the schema cache must know about them. [K3, K4]
+- **PostgREST:** aggregate functions have existed since v12 (`?select=amount.sum()`); from v14 onward MAJOR.PATCH versioning (only even majors are released). The parity target for Qala's PostgREST-compatible query language becomes clear. [K20]
+- **pgvector 0.8+:** iterative index scan (`hnsw.iterative_scan = strict_order`) solves the "not enough rows returned" problem when combining a filter with ANN. **This is critical for the correctness of vector search under RLS**: while the policy filter eliminates candidates returned by HNSW, the index keeps scanning until it finds enough results. `halfvec`, binary quantization and hybrid (BM25/RRF) patterns have matured. [K18, K19]
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D7 — Sıfır kopya JSON:** `COPY (sorgu) TO STDOUT (FORMAT JSON, FORCE_ARRAY)` akışı tek kod yoludur; Data API modülündeki `json_agg` sarmalayıcısının yerini alır. CSV dışa aktarma zaten COPY akışıydı. `statement_timeout` / `lock_timeout` COPY için de `SET LOCAL` ile geçerlidir. [K5]
-- **D8 — Upsert:** `Prefer: resolution=merge-duplicates|ignore-duplicates` (PostgREST uyumu); PG 19'da `ON CONFLICT DO SELECT ... RETURNING` ile "get or create" tek tur. `Idempotency-Key` deposu (Y16) aynı mekanizmayı kullanır.
-- **Şema önbelleği:** generated/identity kolonları işaretlenir; sanal kolonlar yazma hedefi olarak `Ident` çözümlemesinde reddedilir (tip hatası değil, çözümleme hatası — ama tek kapıdan).
+- **D7, zero-copy JSON:** the `COPY (query) TO STDOUT (FORMAT JSON, FORCE_ARRAY)` stream is the single code path; it replaces the `json_agg` wrapper in the Data API module. CSV export was already a COPY stream. `statement_timeout` / `lock_timeout` also apply to COPY via `SET LOCAL`. [K5]
+- **D8, upsert:** `Prefer: resolution=merge-duplicates|ignore-duplicates` (PostgREST compatibility); on PG 19 "get or create" is a single round trip with `ON CONFLICT DO SELECT ... RETURNING`. The `Idempotency-Key` store (Y16) uses the same mechanism.
+- **Schema cache:** generated/identity columns are flagged; virtual columns are rejected as write targets during `Ident` resolution (not a type error but a resolution error, still through the single gate).
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y7 — Aggregate sorgular · Faz 2 · v0.1.1 · M
+##### Y7: Aggregate queries · Phase 2 · v0.1.1 · M
 
-PostgREST parity: `?select=total:amount.sum(),count(),price.avg()&group_by=category`. `qala-query` gramerine `aggregate` düğümü eklenir (saf crate, fuzz hedefleri genişler). Tablo başına `aggregates_enabled` ayarı, **varsayılan kapalı** (deny-by-default); RLS her zaman uygulanır; grup sayısı üst sınırı 1.000, `count(*)` dışındaki aggregate'ler kolon yetkisi matrisine tabidir. `?having=` ilk sürümde yok (kapsam disiplini).
+PostgREST parity: `?select=total:amount.sum(),count(),price.avg()&group_by=category`. An `aggregate` node is added to the `qala-query` grammar (pure crate, fuzz targets are extended). An `aggregates_enabled` setting per table, **off by default** (deny-by-default); RLS always applies; the upper bound on the number of groups is 1,000, and aggregates other than `count(*)` are subject to the column privilege matrix. No `?having=` in the first release (scope discipline).
 
-**Kabul kriteri:** RLS test matrisi aggregate × aktör kombinasyonlarını kapsar; fuzzer 1 saat panik bulmaz; aggregate sorguları da 8 sn süre sınırına tabidir.
+**Acceptance criteria:** the RLS test matrix covers aggregate × actor combinations; the fuzzer finds no panic in 1 hour; aggregate queries are also subject to the 8 s time limit.
 
-##### Y8 — Tam metin arama yardımcıları · Faz 2 · v0.1.1 · S
+##### Y8: Full-text search helpers · Phase 2 · v0.1.1 · S
 
-Şablon: panelde "arama kolonu" işaretlenince `tsvector` generated column + GIN indeksi migration'ı üretilir (`qala-policy` şablonu). Sorgu: `?fts=websearch:<kullanıcı metni>` → `websearch_to_tsquery` (parametreli), sıralama `ts_rank` ile sabit ifade. Dil, proje ayarı (Türkçe dahil `regconfig` listesi). Highlight için RPC şablonu (`ts_headline`). Keyset pagination ile uyumlu.
+Template: when a "search column" is marked in the console, a migration for a `tsvector` generated column + GIN index is generated (a `qala-policy` template). Query: `?fts=websearch:<user text>` → `websearch_to_tsquery` (parameterized), ordering with a fixed `ts_rank` expression. The language is a project setting (a `regconfig` list including Turkish). An RPC template for highlighting (`ts_headline`). Compatible with keyset pagination.
 
-**Kabul kriteri:** kullanıcı metni hiçbir koşulda SQL metnine girmez (parametre testi); Türkçe `regconfig` ile örnek sorgu doğru kök bulur.
+**Acceptance criteria:** user text never enters SQL text under any condition (parameter test); with the Turkish `regconfig`, a sample query finds the correct stem.
 
-##### Y9 — Vektör arama (pgvector) · Faz 7 · v0.2 · L
+##### Y9: Vector search (pgvector) · Phase 7 · v0.2 · L
 
-`pgvector` uzantı izin listesine alınır (doctor: kurulu mu, sürüm ≥ 0.8 mi). `vector`/`halfvec` kolonları şema önbelleğinde tipli; sorgu dili `?order=embedding.cosine_distance` + `?vector=embedding:[0.1,...]` + `?k=20` (veya `POST /v1/rpc/vector_search` şablonu). `ScopedTx` içinde `SET LOCAL hnsw.iterative_scan = 'strict_order'` ve `hnsw.max_scan_tuples` üst sınırı — **RLS filtresi altında k sonuç garantisi**. Filtreli arama, embed derinliği ve join sınırları aynen geçerli; brute-force fallback süreye tabidir.
+`pgvector` is added to the extension allowlist (doctor: is it installed, is the version ≥ 0.8). `vector`/`halfvec` columns are typed in the schema cache; the query language is `?order=embedding.cosine_distance` + `?vector=embedding:[0.1,...]` + `?k=20` (or the `POST /v1/rpc/vector_search` template). Inside `ScopedTx`, `SET LOCAL hnsw.iterative_scan = 'strict_order'` and an upper bound on `hnsw.max_scan_tuples`: **k results guaranteed under the RLS filter**. Filtered search, embed depth and join limits apply unchanged; the brute-force fallback is subject to the time limit.
 
-**Kabul kriteri:** RLS matrisi vektör kolonunu kapsar; "kullanıcı A'nın görebildiği ≥ k satır varken sorgu k sonuç döndürür" testi (iterative scan doğruluğu); indeks yokken 8 sn sınırında kesilir. [K18, K19]
+**Acceptance criteria:** the RLS matrix covers the vector column; a test that "the query returns k results when user A can see ≥ k rows" (iterative scan correctness); without an index the query is cut off at the 8 s limit. [K18, K19]
 
-##### Y10 — Embedding iş hattı · Faz 7 · v0.2 · L
+##### Y10: Embedding pipeline · Phase 7 · v0.2 · L
 
-Kolon "embedding kaynağı" olarak işaretlenir (örn. `body` → `body_emb`). INSERT/UPDATE trigger'ı outbox'a iş yazar; `qala-jobs` işçisi `EmbeddingProvider` adaptörünü çağırır (OpenAI-uyumlu HTTP, yerel Ollama/TEI; hepsi `qala-egress` üzerinden, alan adı izin listesi). Sonuç yalnızca hedef kolona yazılır (servis rolü, kolon yetkisiyle daraltılmış); kota (token/gün), retry + dead-letter, `qala embeddings backfill <tablo>` komutu. MCP'ye `qala.search` aracı eklenir (salt okunur, Y9 yolunu kullanır).
+A column is marked as an "embedding source" (e.g. `body` → `body_emb`). An INSERT/UPDATE trigger writes a job to the outbox; a `qala-jobs` worker calls the `EmbeddingProvider` adapter (OpenAI-compatible HTTP, local Ollama/TEI; all through `qala-egress`, with a domain allowlist). The result is written only to the target column (service role, narrowed by column privileges); quota (tokens/day), retry + dead-letter, a `qala embeddings backfill <table>` command. A `qala.search` tool is added to MCP (read-only, uses the Y9 path).
 
 ```rust
 #[async_trait]
@@ -1266,411 +1266,411 @@ pub trait EmbeddingProvider: Send + Sync {
 }
 ```
 
-**Kabul kriteri:** sağlayıcı kesintisinde kuyruk şişmez (sınırlı bekleyen iş); dead-letter panelde görünür; embedding metni log'a yazılmaz (Secret disiplini, PII).
+**Acceptance criteria:** the queue does not bloat during a provider outage (bounded pending jobs); dead-letters are visible in the console; embedding text is not written to the log (Secret discipline, PII).
 
-##### Y11 — RLS politika simülatörü · Faz 4 konsol · v0.1.1 · M
+##### Y11: RLS policy simulator · Phase 4 console · v0.1.1 · M
 
-"Bu satırı neden göremiyorum?" — panelde aktör (anon / kullanıcı A / servis) ve isteğe bağlı satır seçilir; sunucu, o aktörün rolü ve claim'leriyle **yalnız geri alma yapabilen** bir transaction açar, sorguyu çalıştırır ve hangi politikanın elediğini raporlar (`EXPLAIN` + politika adım adım değerlendirme).
+"Why can't I see this row?": in the console an actor (anon / user A / service) and optionally a row are selected; the server opens a transaction **that can only roll back**, with that actor's role and claims, runs the query and reports which policy eliminated it (`EXPLAIN` + step-by-step policy evaluation).
 
 ```rust
-pub struct SimulationTx<'a> { tx: ScopedTx<'a> }   // commit() YOK — tip düzeyinde salt okunur
+pub struct SimulationTx<'a> { tx: ScopedTx<'a> }   // NO commit(): read-only at the type level
 impl SimulationTx<'_> { pub async fn explain_access(&self, q: &Query<Ident>) -> AccessReport { ... } }
-// Drop → rollback. Simülatörden yazma denemesi derlenmez.
+// Drop → rollback. A write attempt from the simulator does not compile.
 ```
 
-**Kabul kriteri:** simülatör hiçbir durumda veri değiştiremez (tip testi + entegrasyon testi); rapor, RLS test matrisindeki senaryolarla birebir aynı kararı verir.
+**Acceptance criteria:** the simulator can never change data (type test + integration test); the report reaches exactly the same decision as the scenarios in the RLS test matrix.
 
-##### Y12 — Sorgu içgörüleri ve indeks danışmanı · v0.3+ (ertelendi) · M
+##### Y12: Query insights and index advisor · v0.3+ (deferred) · M
 
-Konsola proje bazlı "Performans" sekmesi: `pg_stat_statements` (doctor: `shared_preload_libraries` kontrolü, managed profilde FALLBACK), yavaş sorgu listesi, `auto_explain` örnekleme (opsiyonel, `log_min_duration` tabanı 500 ms). İndeks danışmanı: `pg_qualstats` + **HypoPG** ile "ne olurdu" analizi — indeks önerisi gerçek maliyet tahminiyle gösterilir, oluşturma tek tık (`CREATE INDEX CONCURRENTLY`, kullanıcı migration yolundan). PG 19'da `pg_plan_advice`/`pg_stash_advice` ile plan sabitleme ileri seviye seçenek olarak sunulur. [K32, K1]
+A per-project "Performance" tab in the console: `pg_stat_statements` (doctor: `shared_preload_libraries` check, FALLBACK in the managed profile), slow query list, `auto_explain` sampling (optional, `log_min_duration` floor 500 ms). Index advisor: "what if" analysis with `pg_qualstats` + **HypoPG**; the index suggestion is shown with a real cost estimate, creation in one click (`CREATE INDEX CONCURRENTLY`, through the user migration path). On PG 19, plan pinning with `pg_plan_advice`/`pg_stash_advice` is offered as an advanced option. [K32, K1]
 
-**Kabul kriteri:** önerilen hipotez indeks gerçek indeks oluşturmadan maliyet farkı raporlar; managed profilde uzantı yoksa danışman EXPLAIN tabanlı sezgisel moda düşer ve bunu açıkça etiketler.
+**Acceptance criteria:** a suggested hypothetical index reports the cost difference without creating a real index; in the managed profile, if the extension is missing, the advisor falls back to an EXPLAIN-based heuristic mode and labels this clearly.
 
-### Faz 3 — Rate limit + anahtarlar
+### Phase 3: Rate limiting + keys
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- `governor` (GCRA) tasarımı geçerli; PG 19'un UNLOGGED tablo ve LISTEN/NOTIFY iyileştirmeleri kota kiralama yolunu rahatlatır. Değişiklik gerekmez.
-- **Gizli veri tarama (secret scanning) ekosistemi:** GitHub ve benzeri tarayıcılar, sağlayıcı öneki + sağlama toplamı içeren anahtar biçimlerini çevrimdışı doğrulayabilir. Qala'nın `pk_`/`sk_` önekleri zaten var; sağlama toplamı eklenirse sızan anahtarlar repo taramasında yakalanır.
-- **Standard Webhooks** spesifikasyonu (webhook-id/-timestamp/-signature başlıkları, HMAC-SHA256, çoklu imza listesi) sektör standardı hâline geldi — Y29 ve Y19 bunu kullanır. [K27]
-- **RFC 9700** OAuth BCP: anahtar/token uçlarının denetim listesi.
+- The `governor` (GCRA) design is still valid; PG 19's UNLOGGED table and LISTEN/NOTIFY improvements ease the quota leasing path. No change needed.
+- **Secret scanning ecosystem:** GitHub and similar scanners can verify key formats that contain a provider prefix + a checksum offline. Qala already has `pk_`/`sk_` prefixes; if a checksum is added, leaked keys are caught by repo scanning.
+- The **Standard Webhooks** specification (webhook-id/-timestamp/-signature headers, HMAC-SHA256, a list of multiple signatures) has become an industry standard; Y29 and Y19 use it. [K27]
+- **RFC 9700** OAuth BCP: the checklist for key/token endpoints.
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- Kota kiralama ve GCRA aynen korunur; `RateStore` Postgres uygulaması PG 19'da test edilir.
-- Anahtar biçimi değişikliği geriye uyumlu yapılır: eski anahtarlar geçerli kalır, yeni üretilenler yeni biçimde olur.
+- Quota leasing and GCRA are kept unchanged; the Postgres implementation of `RateStore` is tested on PG 19.
+- The key format change is backward compatible: old keys stay valid, newly issued ones use the new format.
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y13 — Taranabilir anahtar biçimi · Faz 3 · v0.1.1 · S
+##### Y13: Scannable key format · Phase 3 · v0.1.1 · S
 
-Yeni biçim: `qala_sk_<v1>_<proje>_<base62(24 bayt)>_<crc32>` — proje kimliği veritabanına gitmeden çözülür (yanlış projede anında ret); sürüm alanı ve CRC32 sağlama toplamı (base62) sayesinde tarayıcılar rastgele dizeleri eleyip gerçek anahtarları çevrimdışı doğrular. `qala secrets scan <dizin>` komutu (regex + checksum, `crc32fast` MIT/Apache) repo/CI taraması yapar; GitHub secret scanning partner programına başvuru opsiyonel. Eski anahtarlar süresiz geçerli, rotasyonda yeni biçim önerilir.
+New format: `qala_sk_<v1>_<project>_<base62(24 bytes)>_<crc32>`. The project id is resolved without going to the database (immediate rejection on the wrong project); thanks to the version field and the CRC32 checksum (base62), scanners can discard random strings and verify real keys offline. The `qala secrets scan <dir>` command (regex + checksum, `crc32fast` MIT/Apache) scans repos/CI; applying to the GitHub secret scanning partner program is optional. Old keys stay valid indefinitely; the new format is recommended on rotation.
 
-**Kabul kriteri:** tarayıcı test anahtarlarını fixture repoda bulur; 1 MB rastgele korpusta sıfır yanlış pozitif; anahtarın kendisi hâlâ yalnızca `TokenHash` olarak saklanır.
+**Acceptance criteria:** the scanner finds the test keys in a fixture repo; zero false positives on a 1 MB random corpus; the key itself is still stored only as a `TokenHash`.
 
-##### Y14 — Anahtar yaşam döngüsü · Faz 3 · v0.1.1 · S
+##### Y14: Key lifecycle · Phase 3 · v0.1.1 · S
 
-`api_keys`'e: `expires_at` (opsiyonel, varsayılan süresiz; panelde 90 gün önerisi), `last_used_at` (bellekte toplama + 5 sn artımlı yazma, mevcut mekanizma), rotasyon için **çakışma penceresi** (aynı kapsamda iki aktif `sk_`, eski anahtar için ayarlanabilir 24 saate kadar geçerlilik), anahtar başına rate limit override ve opsiyonel IP/CIDR bağlama (güvenlik duvarı modülüyle aynı prefix ağacı). Tümü audit'li.
+Added to `api_keys`: `expires_at` (optional, no expiry by default; the console suggests 90 days), `last_used_at` (in-memory aggregation + incremental writes every 5 s, the existing mechanism), an **overlap window** for rotation (two active `sk_` keys with the same scope, the old key valid for a configurable period of up to 24 hours), per-key rate limit overrides and optional IP/CIDR binding (the same prefix tree as the firewall module). All audited.
 
-**Kabul kriteri:** süresi dolan anahtar 401; rotasyon penceresi dışında eski anahtar 401; `last_used` yazımı istek başına DB yazması üretmez.
+**Acceptance criteria:** an expired key gets 401; the old key gets 401 outside the rotation window; writing `last_used` does not cause a DB write per request.
 
-##### Y15 — Kullanım ölçümü ve kotalar · Faz 3 (ölçüm) + Faz 7 (faturalama adaptörü) · v0.1.1 · M
+##### Y15: Usage metering and quotas · Phase 3 (metering) + Phase 7 (billing adapter) · v0.1.1 · M
 
-`usage_daily` zaten var; saatlik rollup eklenir ve `GET /admin/v1/usage?project=&from=&to=` ile dışa açılır (istek, egress bayt, storage bayt, realtime bağlantı-dakika, SMS, embedding token). Proje başına **yumuşak/sert kotalar**: yumuşakta uyarı (e-posta + Standard Webhooks bildirimi), sertte ilgili modül 429/507. Faturalama hazır dışa aktarma: Stripe meter event adaptörü (opsiyonel feature, `qala-egress` üzerinden) — çekirdek faturalama yapmaz, yalnız ölçüm verir.
+`usage_daily` already exists; an hourly rollup is added and exposed via `GET /admin/v1/usage?project=&from=&to=` (requests, egress bytes, storage bytes, realtime connection-minutes, SMS, embedding tokens). **Soft/hard quotas** per project: a warning on soft (email + Standard Webhooks notification), the relevant module returns 429/507 on hard. Billing-ready export: a Stripe meter event adapter (optional feature, through `qala-egress`); the core does no billing, it only provides metering.
 
-**Kabul kriteri:** kota aşımında yalnız ilgili modül durur (auth girişleri kota dışıdır); ölçüm yazımı sıcak satır üretmez (mevcut toplama mekanizması); usage API'si Management API yetki modeliyle korunur.
+**Acceptance criteria:** when a quota is exceeded only the relevant module stops (auth sign-ins are outside quotas); metering writes cause no hot rows (the existing aggregation mechanism); the usage API is protected by the Management API permission model.
 
-##### Y16 — Idempotency-Key deposu · Faz 3 · v0.1.1 · S
+##### Y16: Idempotency-Key store · Phase 3 · v0.1.1 · S
 
-Data API'de anılan `Idempotency-Key` somutlaştırılır: `qala.idempotency_keys(project, key, fingerprint, response, created_at)` — 24 saat retention (housekeeping partition'ı). `INSERT ... ON CONFLICT DO SELECT` ile atomik "get or create". Gövde parmak izi uyuşmazsa 422; tekrar isteğinde kayıtlı yanıt `Idempotent-Replay: true` başlığıyla döner. Aynı mekanizma forms gönderimi ve webhook tetikleme uçlarına da bağlanır.
+The `Idempotency-Key` mentioned in the Data API becomes concrete: `qala.idempotency_keys(project, key, fingerprint, response, created_at)` with 24 hour retention (a housekeeping partition). Atomic "get or create" with `INSERT ... ON CONFLICT DO SELECT`. 422 if the body fingerprint does not match; on a repeated request the stored response is returned with the `Idempotent-Replay: true` header. The same mechanism is wired to form submission and webhook trigger endpoints.
 
-**Kabul kriteri:** 100 paralel aynı-anahtar isteği tek yanıt üretir (yük testi); fingerprint uyuşmazlığı reddedilir; retention sonrası anahtar yeniden kullanılabilir.
+**Acceptance criteria:** 100 parallel requests with the same key produce a single response (load test); a fingerprint mismatch is rejected; after retention the key can be reused.
 
-### Faz 4 — SDK + Console + Forms + MCP
+### Phase 4: SDK + Console + Forms + MCP
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **MCP 2026-07-28 spesifikasyonu:** protokol çekirdeği **stateless** — oturum el sıkışması ve `Mcp-Session-Id` başlığı kaldırıldı; her istek bağımsız, yatay ölçekleme ve yük dengeleme basitleşti. 2025-11-25'teki deneysel Tasks primitifi SEP-2663 (Nisan 2026) ile çekirdekten çıkarılıp extension'a taşındı. [K15, K16]
-- **rmcp (resmi Rust SDK):** 2026-07-28'i uyguluyor, 2025-11-25 ve öncesiyle uyumlu. **CVE-2026-64684:** `StreamableHttpClientTransport` özel başlıkları cross-origin redirect'te yeni origin'e taşıyordu; 2.1.0'da düzeltildi. [K17, K14]
-- **MCP yetkilendirme:** OAuth resource-server modeli, RFC 9728 Protected Resource Metadata ve RFC 8707 Resource Indicators — Qala'nın proje bazlı `iss`/`aud` JWT'siyle doğal uyum.
-- **ALTCHA:** PoW tabanlı çekirdek aynı; **Sentinel** (self-hosted, ticari) kurumsal seçenek olarak ortaya çıktı — adaptör olarak eklenebilir, çekirdeğe bağımlılık yok. [K33]
-- Panel: Svelte 5 (runes) kararlı; ts-rs tip üretimi değişmedi.
+- **MCP 2026-07-28 specification:** the protocol core is **stateless**; the session handshake and the `Mcp-Session-Id` header were removed; every request is independent, which simplifies horizontal scaling and load balancing. The experimental Tasks primitive from 2025-11-25 was removed from the core and moved to an extension with SEP-2663 (April 2026). [K15, K16]
+- **rmcp (official Rust SDK):** implements 2026-07-28, compatible with 2025-11-25 and earlier. **CVE-2026-64684:** `StreamableHttpClientTransport` carried custom headers to the new origin on cross-origin redirects; fixed in 2.1.0. [K17, K14]
+- **MCP authorization:** OAuth resource-server model, RFC 9728 Protected Resource Metadata and RFC 8707 Resource Indicators; a natural fit with Qala's per-project `iss`/`aud` JWT.
+- **ALTCHA:** the PoW-based core is the same; **Sentinel** (self-hosted, commercial) emerged as an enterprise option; it can be added as an adapter, with no dependency in the core. [K33]
+- Console: Svelte 5 (runes) is stable; ts-rs type generation has not changed.
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D6 — rmcp ≥ 2.1.0** sabitlenir; MCP istemci taşıması (uzak MCP sunucularına bağlanma senaryosu) `qala-egress` istemcisiyle değiştirilir veya redirect politikası kapatılır — CVE deseninin yapısal çözümü zaten egress kapısıdır. [K14]
-- **D13 — qala-mcp hedefi 2026-07-28** (stateless Streamable HTTP) + 2025-11-25 uyum modu. Tasks extension'ı **uygulanmaz** (deneysel); uzun işler `qala-jobs` üzerinden iş kimliği döndüren araçlarla çözülür — stateless çekirdekle uyumlu.
-- MCP token'ları: proje bazlı kısa ömürlü token (v2) + `aud` bağlaması (`VerifiedClaims` zaten tek kurucudan) + RFC 9728 metadata uç noktası.
+- **D6, rmcp ≥ 2.1.0** is pinned; the MCP client transport (the scenario of connecting to remote MCP servers) is replaced with the `qala-egress` client or its redirect policy is disabled; the egress gate is already the structural fix for this CVE pattern. [K14]
+- **D13, qala-mcp targets 2026-07-28** (stateless Streamable HTTP) + a 2025-11-25 compatibility mode. The Tasks extension is **not implemented** (experimental); long jobs are handled with tools that return a job id through `qala-jobs`, which is compatible with the stateless core.
+- MCP tokens: a per-project short-lived token (v2) + `aud` binding (`VerifiedClaims` already has a single constructor) + an RFC 9728 metadata endpoint.
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y17 — MCP v3 hizalaması · Faz 4 · v0.1.1 · M
+##### Y17: MCP v3 alignment · Phase 4 · v0.1.1 · M
 
-`/mcp` stateless Streamable HTTP; `/.well-known/oauth-protected-resource` (RFC 9728) proje bazlı yayınlanır. Araç anotasyonları: okuma araçları `readOnlyHint=true`, yazma araçları `destructiveHint=true` + panel onayı (v2 kuralı) + elicitation ile kullanıcıdan açık onay isteme (2025-06-18+ istemcilerde). Şema, MCP **resource** olarak sunulur (`qala://schema/<tablo>`); başlangıç **prompt** şablonları eklenir. Tablo içerikleri "veri" işaretli kalır (prompt injection savunması, v2).
+`/mcp` is stateless Streamable HTTP; `/.well-known/oauth-protected-resource` (RFC 9728) is published per project. Tool annotations: read tools `readOnlyHint=true`, write tools `destructiveHint=true` + console approval (v2 rule) + asking the user for explicit approval via elicitation (in 2025-06-18+ clients). The schema is offered as an MCP **resource** (`qala://schema/<table>`); starter **prompt** templates are added. Table contents stay marked as "data" (prompt injection defense, v2).
 
-**Kabul kriteri:** iki düğüm arkasında yapışkan oturum olmadan MCP istemci testi geçer; yazma aracı onaysız çalışmaz; rmcp sürüm denetimi CI'da yeşil. [K14, K15, K17]
+**Acceptance criteria:** the MCP client test passes behind two nodes without sticky sessions; a write tool does not run without approval; the rmcp version audit is green in CI. [K14, K15, K17]
 
-##### Y18 — Konsol Güvenlik Merkezi + audit dışa aktarımı · Faz 4 · v0.1.1 · M
+##### Y18: Console Security Center + audit export · Phase 4 · v0.1.1 · M
 
-Dağınık güvenlik ekranları tek merkezde: `qala.lint()` bulguları (FORCE RLS, WITH CHECK, security_invoker, kolon yetkileri), `UnsafeOverride` sicili (gerekçe + kalıcı uyarı), cihazlar (Y3), kötüye kullanım istatistikleri (mevcut), anahtar sağlığı (Y14). **Audit dışa aktarımı:** `GET /admin/v1/audit/export?format=json|csv` (partition'lı `audit_log`'dan akışlı) ve SIEM webhook'u (Standard Webhooks imzalı, `qala-egress` üzerinden, alan adı izin listesi). Retention tabanı 30 gün (v2) korunur.
+Scattered security screens in one center: `qala.lint()` findings (FORCE RLS, WITH CHECK, security_invoker, column privileges), the `UnsafeOverride` register (reason + persistent warning), devices (Y3), abuse statistics (existing), key health (Y14). **Audit export:** `GET /admin/v1/audit/export?format=json|csv` (streamed from the partitioned `audit_log`) and a SIEM webhook (signed with Standard Webhooks, through `qala-egress`, domain allowlist). The 30 day retention floor (v2) is kept.
 
-**Kabul kriteri:** dışa aktarma akışlıdır (belleğe alınmaz); SIEM webhook'u imza doğrulamasından geçer; export yetkisi salt-okunur rolde yoktur.
+**Acceptance criteria:** the export is streamed (not buffered in memory); the SIEM webhook passes signature verification; the read-only role has no export permission.
 
-##### Y19 — Forms v2 · Faz 4 (imza) + Faz 7 (dosya alanı) · v0.2 · M
+##### Y19: Forms v2 · Phase 4 (signatures) + Phase 7 (file field) · v0.2 · M
 
-- Form bildirim webhook'ları **Standard Webhooks** imzalı (Y29 altyapısı). [K27]
-- **Dosya yükleme alanı:** form tanımına `file` alanı; gönderim, storage hattından geçer (MIME tespiti, boyut, opsiyonel ClamAV) ve bot koruması işaretli bucket kuralına tabidir; spam kutusuna düşen gönderimin dosyası karantinada tutulur.
-- **ALTCHA Sentinel adaptörü** (opsiyonel `CaptchaVerifier` uygulaması, self-hosted kurulumlar için); varsayılan katman 1–5 değişmez, veri üçüncü tarafa gitmez. [K33]
-- Form analitiği: dönüşüm oranı, katman bazlı ret/spam istatistikleri (mevcut "Kötüye kullanım" ekranıyla birleşik).
+- Form notification webhooks are signed with **Standard Webhooks** (Y29 infrastructure). [K27]
+- **File upload field:** a `file` field in the form definition; the submission goes through the storage pipeline (MIME detection, size, optional ClamAV) and is subject to the bucket rule flagged for bot protection; the file of a submission that lands in the spam box is kept in quarantine.
+- **ALTCHA Sentinel adapter** (an optional `CaptchaVerifier` implementation, for self-hosted deployments); the default layers 1–5 do not change, no data goes to a third party. [K33]
+- Form analytics: conversion rate, per-layer rejection/spam statistics (merged with the existing "Abuse" screen).
 
-**Kabul kriteri:** dosyalı form gönderimi PoW + imzalı token olmadan reddedilir; virüslü dosya spam kutusuna değil, karantinaya gider ve audit'e düşer.
+**Acceptance criteria:** a form submission with a file is rejected without PoW + a signed token; an infected file goes to quarantine, not the spam box, and is written to the audit log.
 
-##### Y20 — Terraform sağlayıcısı + GitOps · v0.3+ (ertelendi) · M
+##### Y20: Terraform provider + GitOps · v0.3+ (deferred) · M
 
-Management API zaten CLI/MCP/Terraform için tasarlanmıştı. `terraform-provider-qala` (ayrı repo, Go — Terraform ekosistemi gereği; MPL-2.0, izin listesinde): `qala_project`, `qala_settings`, `qala_bucket`, `qala_form`, `qala_api_key` kaynakları; import desteği. `qala settings push --plan` kuru çalıştırma diff'i üretir (Terraform plan benzeri); drift tespiti `qala settings diff` ile CI'da çalışır. Gizli değerler state'e düz yazılmaz (write-only argümanlar + zarf şifreli saklama).
+The Management API was already designed for CLI/MCP/Terraform. `terraform-provider-qala` (separate repo, Go, as required by the Terraform ecosystem; MPL-2.0, on the allowlist): `qala_project`, `qala_settings`, `qala_bucket`, `qala_form`, `qala_api_key` resources; import support. `qala settings push --plan` produces a dry-run diff (similar to a Terraform plan); drift detection runs in CI with `qala settings diff`. Secret values are never written to state in plain text (write-only arguments + envelope-encrypted storage).
 
-**Kabul kriteri:** `terraform apply` ile sıfırdan proje + ayar + bucket kurulur; `plan` boş diff verir (idempotent); state dosyasında ham secret bulunmaz.
+**Acceptance criteria:** `terraform apply` sets up a project + settings + bucket from scratch; `plan` produces an empty diff (idempotent); no raw secret is found in the state file.
 
-### Faz 5 — Realtime + Storage
+### Phase 5: Realtime + Storage
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **PG 19 LISTEN/NOTIFY:** çok kanallı iş yüklerinde ölçeklenme iyileştirmeleri — v2'nin NOTIFY tabanlı fan-out kararını güçlendirir. [K1]
-- **WALRUS (Supabase Realtime):** mantıksal çoğaltma slot'u + WAL üzerinden RLS denetimi; 8 KB NOTIFY sınırı ve kuyruk taşması riski yok, teslim kalıcılığı yüksek; bedeli slot yönetimi, WAL birikmesi riski ve karmaşıklık. PG 19 ilk slotla `wal_level`'i otomatik yükseltir ve `retain_dead_tuples` ekler — maliyet düşüyor ama sıfırlanmıyor. **Karar: v0.1'de NOTIFY + change_log korunur; WAL tabanlı teslim v0.3 araştırma kalemi (Y35 ile birlikte).** [K26, K1]
-- **S3/R2 koşullu yazmalar:** `If-None-Match` / `If-Match` PutObject'te atomik değerlendirilir (R2 docs, Kasım 2026) — yükleme tamamlama ve tekilleştirme için yapı taşı. [K25]
-- **tus (resumable upload):** Rust tarafında `tus-rs` (tipli header/storage/locking/hook trait'leri) ve `fileloft-axum` (Nisan 2026, kompozabl crate'ler) olgunlaşıyor; lisans denetiminden sonra adaptör veya yerleşik uygulama. [K34]
+- **PG 19 LISTEN/NOTIFY:** scaling improvements for multi-channel workloads; this strengthens v2's NOTIFY-based fan-out decision. [K1]
+- **WALRUS (Supabase Realtime):** a logical replication slot + RLS checks over WAL; no 8 KB NOTIFY limit and no queue overflow risk, high delivery durability; the cost is slot management, the risk of WAL accumulation, and complexity. PG 19 raises `wal_level` automatically with the first slot and adds `retain_dead_tuples`, so the cost drops but does not disappear. **Decision: v0.1 keeps NOTIFY + change_log; WAL-based delivery is a v0.3 research item (together with Y35).** [K26, K1]
+- **S3/R2 conditional writes:** `If-None-Match` / `If-Match` are evaluated atomically on PutObject (R2 docs, November 2026); a building block for upload completion and deduplication. [K25]
+- **tus (resumable upload):** on the Rust side, `tus-rs` (typed header/storage/locking/hook traits) and `fileloft-axum` (April 2026, composable crates) are maturing; an adapter or a built-in implementation after a license audit. [K34]
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D12 — Storage tamamlama koşullu yazma:** bekleyen satır → akışlı yazma → tamamlama akışının son adımı `If-None-Match: *` (veya ETag `If-Match`) ile yapılır; çökme sonrası tekrar denemede çift blob/üzerine yazma yapısal olarak engellenir. Crash-injection testine "tamamlama anında öldürme" noktası eklenir. [K25]
-- **Public bucket CDN önbelleği:** içerik adresli anahtarlarda `Cache-Control: public, max-age=31536000, immutable`; üzerine yazılabilir anahtarlarda kısa TTL + surrogate-key purge (yazma sonrası outbox adımı). **Silme de purge tetikler** (dosya, proje veya KVKK silmesi); CDN purge desteklemiyorsa `immutable` kullanılmaz, kısa TTL uygulanır. Render preset önbelleği (mevcut) aynı kurallara bağlanır. Çerezsiz ayrı alan adı kuralı değişmez.
-- Realtime: NOTIFY kuyruk alarmı (`pg_notification_queue_usage()`) aynen korunur.
+- **D12, conditional write on storage completion:** the last step of the pending row → streamed write → completion flow is done with `If-None-Match: *` (or ETag `If-Match`); duplicate blobs/overwrites on retry after a crash are structurally prevented. A "kill at completion" point is added to the crash injection test. [K25]
+- **Public bucket CDN caching:** `Cache-Control: public, max-age=31536000, immutable` for content-addressed keys; a short TTL + surrogate-key purge for overwritable keys (an outbox step after the write). **Deletion also triggers a purge** (file, project or KVKK deletion); if the CDN does not support purge, `immutable` is not used and a short TTL applies. The render preset cache (existing) follows the same rules. The separate cookieless domain rule does not change.
+- Realtime: the NOTIFY queue alarm (`pg_notification_queue_usage()`) is kept unchanged.
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y21 — Devam noktası (cursor) ve replay API · Faz 5 · v0.1.1 · S
+##### Y21: Resume point (cursor) and replay API · Phase 5 · v0.1.1 · S
 
-`change_log` zaten webhook kaynağı ve devam noktasıydı; resmileştirilir: opak cursor `(partition_id, seq)` base64. `GET /v1/realtime/replay?table=&since=<cursor>&limit=` — RLS uygulanır (DELETE yetkisi eski satır kopyasından, mevcut kural), retention 2 gün (v2). SDK resync'i tam yeniden çekme yerine replay ile yapar; abonelik düşüşlerinde yalnız kaçan olaylar alınır.
+`change_log` was already the webhook source and the resume point; this is formalized: an opaque cursor `(partition_id, seq)` in base64. `GET /v1/realtime/replay?table=&since=<cursor>&limit=`: RLS applies (DELETE privileges from the old row copy, the existing rule), retention 2 days (v2). The SDK resyncs with replay instead of a full refetch; when a subscription drops, only the missed events are fetched.
 
-**Kabul kriteri:** 1.000 abone + ağ kesintisi senaryosunda replay, kaçan olayları eksiksiz ve yetki filtreli getirir; cursor retention dışındaysa temiz `resync_required` sinyali döner.
+**Acceptance criteria:** in a scenario with 1,000 subscribers + a network outage, replay returns the missed events completely and filtered by privileges; if the cursor is outside retention, a clean `resync_required` signal is returned.
 
-##### Y22 — SSE yedek taşıması · Faz 7 · v0.2 · M
+##### Y22: SSE fallback transport · Phase 7 · v0.2 · M
 
-`GET /v1/realtime/stream?ticket=<tek kullanımlık>` → `text/event-stream`; WebSocket'in geçmediği proxy/mobil ağlarda yedek. `Last-Event-ID` başlığı Y21 cursor'ı ile devam eder. Aynı gruplu okuma, geri basınç ve yetki değişimi kuralları geçerli (tek yönlü olduğu için broadcast/presence istemciden istemez). Bağlantı bütçesi ve rate limit WS ile paylaşılır.
+`GET /v1/realtime/stream?ticket=<one-time>` → `text/event-stream`; a fallback on proxy/mobile networks where WebSocket does not get through. The `Last-Event-ID` header resumes with the Y21 cursor. The same batched read, backpressure and privilege change rules apply (since it is one-way, it does not accept broadcast/presence from the client). The connection budget and rate limit are shared with WS.
 
-**Kabul kriteri:** SSE istemcisi WS ile aynı olay sırasını görür; yavaş SSE istemcisi bellek şişirmez (sınırlı kuyruk + resync); ticket tek kullanımlık.
+**Acceptance criteria:** an SSE client sees the same event order as WS; a slow SSE client does not bloat memory (bounded queue + resync); the ticket is single use.
 
-##### Y23 — tus ile kesintili yükleme · Faz 7 · v0.2 · M
+##### Y23: Resumable uploads with tus · Phase 7 · v0.2 · M
 
-`/v1/storage/tus` (creation, HEAD, PATCH, DELETE): oluşturma anında kota **rezerve** edilir (atomik, mevcut kota transaction'ı); PATCH akışları S3 multipart'a eşlenir (yerel diskte append); tamamlama D12 koşullu yazmayla; süresi dolan yarım yüklemeler housekeeping GC'siyle temizlenir (multipart lifecycle kuralı zaten vardı). Bot koruması işareti bucket'ta zorunluysa creation uç noktası `Verified<ChallengeToken>` ister. `tus-rs` trait sözleşmesi adaptör olarak veya yerleşik uygulama (lisans denetimi sonrası). [K34, K25]
+`/v1/storage/tus` (creation, HEAD, PATCH, DELETE): quota is **reserved** at creation (atomically, the existing quota transaction); PATCH streams map to S3 multipart (append on local disk); completion uses the D12 conditional write; expired partial uploads are cleaned up by the housekeeping GC (the multipart lifecycle rule already existed). If the bot protection flag is required on the bucket, the creation endpoint takes `Verified<ChallengeToken>`. The `tus-rs` trait contract as an adapter, or a built-in implementation (after a license audit). [K34, K25]
 
-**Kabul kriteri:** 100 MB yükleme 10 kez kesilip devam eder, tek blob oluşur; kota rezervasyonu çökme sonrası sızdırmaz (crash-injection); yarım yükleme 24 saatte GC edilir.
+**Acceptance criteria:** a 100 MB upload is interrupted and resumed 10 times and produces a single blob; the quota reservation does not leak after a crash (crash injection); a partial upload is GC'd within 24 hours.
 
-##### Y24 — Presigned doğrudan yükleme · Faz 7 · v0.2 · M
+##### Y24: Presigned direct uploads · Phase 7 · v0.2 · M
 
-`POST /v1/storage/upload-url` → kısa ömürlü (≤ 15 dk) presigned PUT + bekleyen satır; istemci baytları **doğrudan S3/R2'ye** gönderir (Qala bant genişliği harcanmaz). Tamamlama: istemci `POST /v1/storage/complete` → sunucu HEAD ile boyut/MIME doğrular, kota düşer, işleme hattı asenkron çalışır (mevcut kuyruk). `StorageBackend::presign` trait'i zaten vardı; yerel disk adaptöründe bu uç 501 döner (çok düğümde S3 zorunlu kuralıyla tutarlı).
+`POST /v1/storage/upload-url` → a short-lived (≤ 15 min) presigned PUT + a pending row; the client sends the bytes **directly to S3/R2** (no Qala bandwidth used). Completion: the client calls `POST /v1/storage/complete` → the server verifies size/MIME with HEAD, deducts quota, and the processing pipeline runs asynchronously (the existing queue). The `StorageBackend::presign` trait already existed; on the local disk adapter this endpoint returns 501 (consistent with the rule that S3 is required with multiple nodes).
 
-**Kabul kriteri:** presigned URL ile yüklenen dosya hatadan geçer; boyut aşımı tamamlamada reddedilir ve blob GC edilir; imzalı URL süresi dolunca yükleme yapılamaz.
+**Acceptance criteria:** a file uploaded with a presigned URL goes through the pipeline; an oversize file is rejected at completion and the blob is GC'd; no upload is possible after the signed URL expires.
 
-##### Y25 — Realtime kanal yetkilendirmesi · Faz 5 · v0.1.1 · S
+##### Y25: Realtime channel authorization · Phase 5 · v0.1.1 · S
 
-Broadcast/presence kanalları için RLS destekli yetki: `qala.realtime_channels` tablosu (kanal adı deseni, okuma/yazma politikası) veya politika fonksiyonu; abonelik ve yayın sırasında `ScopedTx` ile denetlenir (postgres_changes zaten RLS'liydi). Kanal başına yayın rate limit'i (governor) ve presence sahteciliği savunması (presence durumu yalnızca kendi `UserId`'si adına yazılabilir — tip düzeyinde).
+RLS-backed authorization for broadcast/presence channels: a `qala.realtime_channels` table (channel name pattern, read/write policy) or a policy function; checked through `ScopedTx` on subscribe and publish (postgres_changes was already under RLS). A per-channel publish rate limit (governor) and a defense against presence spoofing (presence state can only be written on behalf of one's own `UserId`, at the type level).
 
-**Kabul kriteri:** kullanıcı A, B'nin özel kanalına abone olamaz/yayın yapamaz (RLS matrisine realtime kanal kolonu eklenir); presence başkası adına yazılamaz.
+**Acceptance criteria:** user A cannot subscribe/publish to B's private channel (a realtime channel column is added to the RLS matrix); presence cannot be written on behalf of someone else.
 
-### Faz 6 — Rust'a özgü genişletmeler
+### Phase 6: Rust-specific extensions
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **Wasmtime CVE-2026-115889 ve CVE-2026-115893 (Ekim 2026, CVSS 9.9):** Cranelift derleyici hataları kötü niyetli WASM modülünün kum havuzundan kaçmasına izin veriyordu (biri ARM64'e özgü). 19–20 Ekim'de 36.0.19, 48.0.7, 49.0.4, 50.0.0 ile kapatıldı; desteklenmeyen hatlar yama almadı. **LTS politikası:** her 12. sürüm LTS (24, 36, 48, …), 24 ay güvenlik desteği; diğer sürümler 2 ay. [K10, K11]
-- **WASI 0.3 (11 Haziran 2026):** async, Component Model'e yerleşik; Wasmtime 45/46+ destekler, Rust bağlamaları `wasip3` crate'inde. Component Model ile Rust dışı dillerde (JS: componentize-js, Python: componentize-py) eklenti yazmak pratikleşti. [K12]
-- **pgrx 0.20.1:** nihai PG 19 desteği; `cargo pgrx package` çapraz platform paketleme. [K13]
-- **Standard Webhooks:** imza başlıkları ve çoklu imza (anahtar rotasyonu) standardı. [K27]
-- **PG 17 artımlı yedekleme:** `pg_basebackup --incremental` + `pg_combinebackup` — pgBackRest birincil kalmak kaydıyla hafif alternatif.
+- **Wasmtime CVE-2026-115889 and CVE-2026-115893 (October 2026, CVSS 9.9):** Cranelift compiler bugs allowed a malicious WASM module to escape the sandbox (one of them specific to ARM64). Fixed on 19–20 October in 36.0.19, 48.0.7, 49.0.4, 50.0.0; unsupported lines did not get a patch. **LTS policy:** every 12th release is LTS (24, 36, 48, …), with 24 months of security support; other releases get 2 months. [K10, K11]
+- **WASI 0.3 (11 June 2026):** async, built into the Component Model; supported by Wasmtime 45/46+, Rust bindings in the `wasip3` crate. With the Component Model, writing plugins in languages other than Rust (JS: componentize-js, Python: componentize-py) has become practical. [K12]
+- **pgrx 0.20.1:** final PG 19 support; cross-platform packaging with `cargo pgrx package`. [K13]
+- **Standard Webhooks:** the standard for signature headers and multiple signatures (key rotation). [K27]
+- **PG 17 incremental backups:** `pg_basebackup --incremental` + `pg_combinebackup`; a lightweight alternative, with pgBackRest remaining primary.
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D5 — wasmtime LTS sabitlemesi:** workspace `wasmtime = "48.0.7"` (LTS) veya daha yeni destekli hat; `deny.toml`'a `wasmtime < 48.0.7` ve `rmcp < 2.1.0` ban; güvenlik bülteni aboneliği (Bytecode Alliance) operasyon runbook'una eklenir. Önceden derlenmiş modül önbelleği sürüm değişiminde geçersiz kılınır (mevcut AOT önbellek anahtarına wasmtime sürümü eklenir). Fuel + epoch + bellek limiti aynen korunur. [K10, K11]
-- **D9 — pgrx 0.20.x:** uzantı CI'ı PG 19; saf SQL geri dönüş fonksiyonları değişmez. [K13]
-- Eklenti manifestine `abi` alanı eklenir (Y26, ertelendi); mevcut manifestler `abi = "core"` varsayılır (geriye uyumlu).
+- **D5, wasmtime LTS pinning:** workspace `wasmtime = "48.0.7"` (LTS) or a newer supported line; bans for `wasmtime < 48.0.7` and `rmcp < 2.1.0` in `deny.toml`; a subscription to the security bulletin (Bytecode Alliance) is added to the operations runbook. The precompiled module cache is invalidated on a version change (the wasmtime version is added to the existing AOT cache key). Fuel + epoch + memory limits are kept unchanged. [K10, K11]
+- **D9, pgrx 0.20.x:** extension CI on PG 19; the pure SQL fallback functions do not change. [K13]
+- An `abi` field is added to the plugin manifest (Y26, deferred); existing manifests default to `abi = "core"` (backward compatible).
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y26 — Component Model eklentileri (WASI 0.3) · v0.3+ (ertelendi: WASI 0.3 genç) · L
+##### Y26: Component Model plugins (WASI 0.3) · v0.3+ (deferred: WASI 0.3 is young) · L
 
-`qala-plugin.toml`'a `abi = "core" | "component"` eklenir. Component yolunda host arayüzü WIT ile tanımlanır:
+`abi = "core" | "component"` is added to `qala-plugin.toml`. On the component path, the host interface is defined with WIT:
 
 ```wit
 // wit/qala-plugin.wit
 package qala:plugin@0.3.0;
 interface host {
-  query: func(request: string, body: option<string>) -> result<string, error>; // Data API sorgu dili, ham SQL değil; çağıranın Ctx'i + RLS
-  fetch: func(req: request) -> result<response, error>;                        // manifest izinleri + egress
+  query: func(request: string, body: option<string>) -> result<string, error>; // Data API query language, not raw SQL; caller's Ctx + RLS
+  fetch: func(req: request) -> result<response, error>;                        // manifest permissions + egress
   log: func(level: level, msg: string);
 }
 world hook { import host; export handle: func(event: event) -> result<action, error>; }
 ```
 
-SDK'lar: Rust (`wasip3` + `wit-bindgen`), TypeScript (componentize-js), Python (componentize-py) — aynı konformans test paketi üç dilde de geçer. Fuel/epoch/bellek limitleri component'lerde de uygulanır (wasmtime desteği mevcut); `hooks` feature'ı kapalıyken hiçbir şey binary'ye girmez. Çekirdek wasm (MVP) yolu v0.1 eklentileri için korunur. [K12]
+SDKs: Rust (`wasip3` + `wit-bindgen`), TypeScript (componentize-js), Python (componentize-py); the same conformance test suite passes in all three languages. Fuel/epoch/memory limits also apply to components (wasmtime supports this); with the `hooks` feature off, nothing enters the binary. The core wasm (MVP) path is kept for v0.1 plugins. [K12]
 
-**Kabul kriteri:** aynı filigran eklentisi üç dilde derlenip konformans testinden geçer; manifest dışı yetenek çağrısı hata alır; 16 MB bellek ve fuel aşımı kesme ile durdurulur.
+**Acceptance criteria:** the same watermark plugin is built in three languages and passes the conformance test; a call to a capability outside the manifest gets an error; exceeding 16 MB of memory and the fuel limit is stopped by interruption.
 
-##### Y27 — Opsiyonel süreç izolasyonu · Faz 6 · v0.2 · M
+##### Y27: Optional process isolation · Phase 6 · v0.2 · M
 
-CVE-2026-115889/115893 sonrası savunma derinliği: güvenilmeyen (çok kiracılı SaaS) eklentiler için `hooks.isolation = "process"` ayarı. Eklenti, havuzlanmış ayrı işçi süreçlerde çalıştırılır (Unix socket IPC, `seccompiler` ile seccomp-bpf, no-new-privs, RLIMIT); ana süreçte wasmtime yine fuel/epoch uygular. Varsayılan `in-process` (güvenilir, tek kiracılı kurulumlar; RAM hedefi < 25 MB korunur); süreç başına ~+8 MB maliyet dokümante edilir. Ayar kapsamı: sunucu → proje.
+Defense in depth after CVE-2026-115889/115893: a `hooks.isolation = "process"` setting for untrusted (multi-tenant SaaS) plugins. The plugin runs in pooled, separate worker processes (Unix socket IPC, seccomp-bpf via `seccompiler`, no-new-privs, RLIMIT); wasmtime still applies fuel/epoch in the main process. The default is `in-process` (trusted, single-tenant deployments; the < 25 MB RAM target is preserved); a cost of ~+8 MB per process is documented. Setting scope: server → project.
 
-**Kabul kriteri:** işçi süreç öldürüldüğünde istek temiz hata alır, ana süreç etkilenmez; seccomp profili ihlal denemesi audit'e düşer; varsayılan modda boşta RAM ölçümü değişmez. [K10]
+**Acceptance criteria:** when a worker process is killed, the request gets a clean error and the main process is unaffected; an attempt to violate the seccomp profile is written to the audit log; in the default mode the idle RAM measurement does not change. [K10]
 
-##### Y28 — İmzalı eklentiler ve kayıt politikası · Faz 7 · v0.2 · M
+##### Y28: Signed plugins and registry policy · Phase 7 · v0.2 · M
 
-`qala plugin add --verify` cosign/sigstore imzası doğrular (`sigstore-rs`, Apache-2.0); sunucu politikası: imzasız eklenti reddi (varsayılan kapalı, kurumsal profilde açık), organizasyon izin listesi, eklenti SBOM'u ve güncellemede **izin diff'i** (yeni yetenek isteyen sürüm yeniden onay ister — mevcut manifest onayı genişler). Eklenti deposu (registry) v0.3'e bırakılır; v0.2'de imza + politika yeterli.
+`qala plugin add --verify` verifies a cosign/sigstore signature (`sigstore-rs`, Apache-2.0); server policy: rejecting unsigned plugins (off by default, on in the enterprise profile), an organization allowlist, a plugin SBOM and a **permission diff** on update (a version that requests a new capability requires re-approval; this extends the existing manifest approval). A plugin registry is left to v0.3; in v0.2 signatures + policy are enough.
 
-**Kabul kriteri:** imzasız eklenti politikası açıkken yüklenemez; izin genişleten güncelleme onaysız etkinleşmez; SBOM `cargo cyclonedx` ile üretilir.
+**Acceptance criteria:** an unsigned plugin cannot be installed while the policy is on; an update that widens permissions does not activate without approval; the SBOM is produced with `cargo cyclonedx`.
 
-##### Y29 — Webhooks v2 (Standard Webhooks) · Faz 6 · v0.2 · M
+##### Y29: Webhooks v2 (Standard Webhooks) · Phase 6 · v0.2 · M
 
-Teslim biçimi standarda taşınır: `webhook-id`, `webhook-timestamp`, `webhook-signature` (HMAC-SHA256, `v1,<base64>`; rotasyonda çoklu imza listesi). `standardwebhooks` crate (MIT) veya yerleşik eşdeğer. Yeni: **replay** (`POST /admin/v1/webhooks/{id}/replay` — `webhook_deliveries` partition'ından, 14 gün), uç nokta başına devre kesici (ardışık N başarısızlıkta askıya alma + bildirim), olay kataloğu tipleri ts-rs'den üretilir. SSRF koruması (`qala-egress`) ve retry/backoff (v2) aynen korunur. [K27]
+The delivery format moves to the standard: `webhook-id`, `webhook-timestamp`, `webhook-signature` (HMAC-SHA256, `v1,<base64>`; a list of multiple signatures during rotation). The `standardwebhooks` crate (MIT) or a built-in equivalent. New: **replay** (`POST /admin/v1/webhooks/{id}/replay`, from the `webhook_deliveries` partition, 14 days), a circuit breaker per endpoint (suspension + notification after N consecutive failures), event catalog types generated from ts-rs. SSRF protection (`qala-egress`) and retry/backoff (v2) are kept unchanged. [K27]
 
-**Kabul kriteri:** standardın referans doğrulayıcısı imzaları kabul eder; replay aynı `webhook-id` ile gider (tüketici tekilleştirmesi); devre kesici askıya alma e-postası gönderir.
+**Acceptance criteria:** the standard's reference verifier accepts the signatures; a replay goes out with the same `webhook-id` (consumer deduplication); the circuit breaker sends a suspension email.
 
-##### Y30 — Yedekleme v2 · Faz 6 · v0.2 · M
+##### Y30: Backups v2 · Phase 6 · v0.2 · M
 
-- **Artımlı yedekleme** (PG 17 ile geldi) seçeneği (`pg_basebackup --incremental` + `pg_combinebackup`); pgBackRest PITR birincil kalır, küçük kurulumlar için hafif yol.
-- **Yeni projeye geri yükleme:** `qala restore --as-project <yeni-ad>` — yedekten yeni `p_<id>` veritabanı + roller (provisioning adımları yeniden kullanılır); anahtarlar yeni projede yeniden üretilir (eski imza anahtarları taşınmaz, oturumlar geçersiz — v2 notuyla tutarlı).
-- **Otomatik geri yükleme tatbikatı:** yılda bir (v2) → çeyreklik otomatik doğrulama (testcontainers'ta geri yükleme + bütünlük sorguları + RPO/RTO ölçümü raporu). İmza anahtarlarının yedekteki zarf şifreli saklaması (v2) korunur.
+- An **incremental backup** option (introduced in PG 17) (`pg_basebackup --incremental` + `pg_combinebackup`); pgBackRest PITR stays primary, this is the lightweight path for small deployments.
+- **Restore into a new project:** `qala restore --as-project <new-name>`: a new `p_<id>` database + roles from the backup (the provisioning steps are reused); keys are regenerated in the new project (old signing keys are not carried over, sessions become invalid, consistent with the v2 note).
+- **Automatic restore drill:** once a year (v2) → quarterly automatic verification (restore in testcontainers + integrity queries + an RPO/RTO measurement report). Envelope-encrypted storage of signing keys in the backup (v2) is kept.
 
-**Kabul kriteri:** artımlı zincirden geri yükleme tatbikatı geçer; `--as-project` sonrası bağlantı hijyeni ve RLS matrisi yeni projede yeşil; tatbikat raporu RPO/RTO sayılarını içerir.
+**Acceptance criteria:** the restore drill from an incremental chain passes; after `--as-project`, connection hygiene and the RLS matrix are green on the new project; the drill report contains the RPO/RTO numbers.
 
-### Faz 7 — v0.2 özellikleri
+### Phase 7: v0.2 features
 
-#### A) Araştırma bulguları
+#### A) Research findings
 
-- **Play Integrity 1.5.0 (Ağustos 2025) / 1.6.0 (Kasım 2025):** yeni **remediation dialog** kodları (`GET_INTEGRITY`, `GET_STRONG_INTEGRITY`) ve `IntegrityManager.showDialog` — kullanıcı, cihaz bütünlüğü sorunlarını uygulama içinden düzeltebilir; token yanıtındaki eski `showDialog` deprecated; Standard ve Classic istekler için minimum Android API 23. [K28]
-- **SMS pumping / AIT:** Twilio Advanced SMS Pumping Protection gibi sağlayıcı taraflı sinyaller olgunlaştı; Qala'nın ülke listesi + numara/IP limiti + günlük kota kontrolleri (v2) doğru katmanlar, sağlayıcı sinyal adaptörü eklenmeli. [K29]
-- **Senkronizasyon motorları (2026):** TanStack DB, ElectricSQL, Zero okuma-yolu senkronizasyonunda; PowerSync offline-yazma destekli. Hiçbiri Qala'nın RLS-öncelikli modeline kutudan uymaz — adaptör/araştırma kalemi (Y35). [K30]
-- **PostgreSQL Anonymizer 2.0 (Ocak 2025):** dinamik maskeleme, statik maskeleme, anonim dump, maskeleme görünümleri — anonim branch/export için hazır yapı taşı (PostgreSQL License). [K31]
-- **pgroll:** sürümlü şema görünümleriyle expand/contract otomasyonu, otomatik backfill, anında geri alma — `qala db push --plan` için ilham (araç Go; Qala planlayıcısı Rust'ta yerleşik yazılır). [K24]
+- **Play Integrity 1.5.0 (August 2025) / 1.6.0 (November 2025):** new **remediation dialog** codes (`GET_INTEGRITY`, `GET_STRONG_INTEGRITY`) and `IntegrityManager.showDialog`; users can fix device integrity problems from inside the app; the old `showDialog` in the token response is deprecated; minimum Android API 23 for Standard and Classic requests. [K28]
+- **SMS pumping / AIT:** provider-side signals such as Twilio Advanced SMS Pumping Protection have matured; Qala's country list + number/IP limit + daily quota checks (v2) are the right layers, and a provider signal adapter should be added. [K29]
+- **Sync engines (2026):** TanStack DB, ElectricSQL and Zero focus on read-path sync; PowerSync supports offline writes. None of them fits Qala's RLS-first model out of the box; an adapter/research item (Y35). [K30]
+- **PostgreSQL Anonymizer 2.0 (January 2025):** dynamic masking, static masking, anonymous dumps, masking views; a ready building block for anonymized branch/export (PostgreSQL License). [K31]
+- **pgroll:** expand/contract automation with versioned schema views, automatic backfill, instant rollback; inspiration for `qala db push --plan` (the tool is Go; Qala's planner is written natively in Rust). [K24]
 
-#### B) v2 tasarımına düzeltmeler
+#### B) Corrections to the v2 design
 
-- **D14 — Attestation:** `AttestationVerifier` Play Integrity adaptörü standard request + remediation dialog kodlarını SDK'ya taşır; izleme → zorunlu mod geçişi (v2) korunur; minimum API 23 notu SDK dokümanına eklenir. App Attest/DeviceCheck tarafı değişmedi. [K28]
-- **D15 — Mesajlaşma AIT sertleştirme:** `Messenger` SMS adaptörlerine opsiyonel sağlayıcı dolandırıcılık sinyali (örn. Twilio Verify risk skoru) eklenir; ülke listesi + numara/IP limiti + günlük kota (v2) korunur; numara öneki/aralık engelleme listesi panele eklenir. Sinyal "ret" değil, risk skoruna girdi olur (qala-abuse karar modeli). [K29]
+- **D14, attestation:** the Play Integrity adapter of `AttestationVerifier` brings the standard request + remediation dialog codes into the SDK; the monitor → enforce mode transition (v2) is kept; a note on minimum API 23 is added to the SDK documentation. The App Attest/DeviceCheck side did not change. [K28]
+- **D15, messaging AIT hardening:** an optional provider fraud signal (e.g. the Twilio Verify risk score) is added to the `Messenger` SMS adapters; the country list + number/IP limit + daily quota (v2) are kept; a number prefix/range blocklist is added to the console. The signal is not a "reject" but an input to the risk score (the qala-abuse decision model). [K29]
 
-#### C) Yeni özellikler
+#### C) New features
 
-##### Y31 — Crypto-shredding + DSAR (KVKK/GDPR) · Faz 7 · v0.2 · L
+##### Y31: Crypto-shredding + DSAR (KVKK/GDPR) · Phase 7 · v0.2 · L
 
-v2'de ertelenen "kullanıcı başına anahtar silme" somutlaşır. Anahtar hiyerarşisi: proje KEK (zarf şifreli, mevcut) → **kullanıcı DEK** (opsiyonel, kolon `Encrypted<T>` işaretinde "kullanıcı kapsamlı" seçilir). `qala user forget <id>` / `POST /v1/auth/user/forget` (step-up Y5 zorunlu): kullanıcı DEK'i ve kör indeks tuzu imha edilir → tüm şifreli kolonlar ve kör indeksler okunamaz hâle gelir; düz metin kolonlar için silme/anonimleştirme politikası ayrıca tanımlanır (panelde kolon bazlı). Denetim izi tombstone olarak kalır (içerik değil, olay).
+The "per-user key deletion" deferred in v2 becomes concrete. Key hierarchy: project KEK (envelope-encrypted, existing) → **user DEK** (optional; "user-scoped" is chosen when marking a column `Encrypted<T>`). `qala user forget <id>` / `POST /v1/auth/user/forget` (Y5 step-up required): the user DEK and the blind index salt are destroyed → all encrypted columns and blind indexes become unreadable; a deletion/anonymization policy for plaintext columns is defined separately (per column in the console). The audit trail remains as a tombstone (the event, not the content).
 
-**DSAR export:** `POST /v1/auth/user/export` → asenkron iş (qala-jobs), şema önbelleğinden kullanıcıya bağlı tüm tablolar taranır (FK grafiği + `user_id` kolon işareti), JSON paketi + imzalı URL (7 gün). Rate limit: kullanıcı başına günde 1.
+**DSAR export:** `POST /v1/auth/user/export` → an async job (qala-jobs) that scans all tables linked to the user from the schema cache (FK graph + `user_id` column flag), a JSON bundle + signed URL (7 days). Rate limit: 1 per user per day.
 
-**Kabul kriteri:** forget sonrası veritabanı dökümünde kullanıcının şifreli verisi okunamaz (döküm testi); export paketi RLS matrisindeki kullanıcı tablolarının tamamını kapsar; DEK imhası outbox ile atomik ve crash-injection güvenli.
+**Acceptance criteria:** after forget, the user's encrypted data cannot be read in a database dump (dump test); the export bundle covers all user tables in the RLS matrix; DEK destruction is atomic through the outbox and safe under crash injection.
 
-##### Y32 — Anonimleştirilmiş branch ve export · Faz 7 · v0.2 · M
+##### Y32: Anonymized branch and export · Phase 7 · v0.2 · M
 
-`qala project branch --anonymize` (v2'deki branch'in genişlemesi): `CREATE DATABASE ... TEMPLATE` kopyası sonrası maskeleme kuralları uygulanır — yerleşik maskeleme fonksiyonları (e-posta, ad, telefon, adres faker'ları) veya uzantı varsa PostgreSQL Anonymizer kuralları. `qala project export --anonymize` aynı kuralları kullanır. Planlı yenileme (cron: "her gece staging branch'ini tazele") ve branch TTL + kota (disk) eklenir. Kullanım: CI test verisi, staging, analitik — gerçek PII kopyalanmaz. [K31]
+`qala project branch --anonymize` (an extension of the v2 branch): after the `CREATE DATABASE ... TEMPLATE` copy, masking rules are applied, using built-in masking functions (email, name, phone, address fakers) or PostgreSQL Anonymizer rules if the extension is present. `qala project export --anonymize` uses the same rules. Scheduled refresh (cron: "refresh the staging branch every night") and branch TTL + quota (disk) are added. Use cases: CI test data, staging, analytics; no real PII is copied. [K31]
 
-**Kabul kriteri:** anonim branch'te maskeli kolonlarda gerçek değer kalmaz (örneklem testi); maskeleme kuralları deterministic seed ile tekrar üretilebilir; branch TTL sonunda outbox temizliği çalışır.
+**Acceptance criteria:** no real values remain in masked columns of an anonymized branch (sample test); masking rules are reproducible with a deterministic seed; outbox cleanup runs when the branch TTL ends.
 
-##### Y33 — Sıfır kesinti migration planlayıcısı · v0.3+ (ertelendi) · L
+##### Y33: Zero-downtime migration planner · v0.3+ (deferred) · L
 
-`qala db push --plan` şema diff'inden **expand/contract planı** üretir (pgroll yaklaşımı): her kırıcı değişiklik için sürümlü görünüm (N-1 uygulaması eski görünümle çalışmaya devam eder), otomatik backfill işi (qala-jobs, parti boyutu ve süre sınırı), kilit analizi lint'i (`ACCESS EXCLUSIVE` gerektiren adımlar açıkça işaretlenir ve alternatif önerilir), geri alma penceresi. `--apply` planı kullanıcı migration yolundan geçirir (advisory lock, lock_timeout, expand/contract ve N-1 uyumu zaten v2'de vardı — bu özellik onu **kullanıcı şemalarına** da taşır). [K24]
+`qala db push --plan` produces an **expand/contract plan** from the schema diff (the pgroll approach): a versioned view for each breaking change (the N-1 app keeps working with the old view), an automatic backfill job (qala-jobs, batch size and time limit), a lock analysis lint (steps that require `ACCESS EXCLUSIVE` are flagged clearly and an alternative is suggested), a rollback window. `--apply` sends the plan through the user migration path (advisory lock, lock_timeout, expand/contract and N-1 compatibility already existed in v2; this feature extends it to **user schemas** too). [K24]
 
-**Kabul kriteri:** kolon yeniden adlandırma senaryosunda N-1 binary + N şema testi kesintisiz geçer; backfill 1M satırda süre sınırına uyar; plan `--dry-run` çıktısı insan onaylıdır.
+**Acceptance criteria:** in a column rename scenario the N-1 binary + N schema test passes without downtime; the backfill respects the time limit on 1M rows; the `--dry-run` output of the plan is human-approved.
 
-##### Y34 — Okuma replikaları · Faz 8 · v0.3 · L
+##### Y34: Read replicas · Phase 8 · v0.3 · L
 
-v2'de ertelenmişti; PG 19 `WAIT FOR LSN` ile somut plan: ayrı salt-okunur sqlx havuzu (`ReadPool`, yalnızca `SELECT` — tip düzeyinde `ReadOnlyTx`), yazma sonrası LSN token'ı (`pg_current_wal_lsn()` → istemciye `X-Qala-LSN`), okuma isteği `WAIT FOR LSN <token> TIMEOUT '2s'` ile read-your-writes bekler, zaman aşımında primary'ye düşer. `Prefer: max-staleness=<sn>` ile bilinçli bayat okuma; yönlendirme yalnızca anon/servis GET'lerinde. doctor: replika gecikmesi, slot birikmesi izleme. Küme başına replika adresi meta'da; proje bazlı açma/kapama. [K1]
+Deferred in v2; a concrete plan with PG 19 `WAIT FOR LSN`: a separate read-only sqlx pool (`ReadPool`, `SELECT` only, `ReadOnlyTx` at the type level), an LSN token after writes (`pg_current_wal_lsn()` → `X-Qala-LSN` to the client), a read request waits for read-your-writes with `WAIT FOR LSN <token> TIMEOUT '2s'` and falls back to the primary on timeout. Deliberately stale reads with `Prefer: max-staleness=<s>`; routing only for anon/service GETs. doctor: monitoring of replica lag and slot accumulation. The replica address per cluster lives in meta; on/off per project. [K1]
 
-**Kabul kriteri:** yaz-sonra-oku testi replikada tutarlı (LSN bekleme); replika düşerse trafik primary'ye kayar, hata oranı artmaz; `ReadOnlyTx`'ten yazma denemesi derlenmez.
+**Acceptance criteria:** a write-then-read test is consistent on the replica (LSN wait); if the replica goes down, traffic shifts to the primary and the error rate does not rise; a write attempt from `ReadOnlyTx` does not compile.
 
-##### Y35 — Offline senkronizasyon araştırması · Faz 8 · v0.3 · araştırma
+##### Y35: Offline sync research · Phase 8 · v0.3 · research
 
-Karar kapısı (kod yok): Qala'nın `change_log` cursor'ı (Y21) + replay API'si üzerine yerleşik "shape subscription" protokolü mü, yoksa Electric/PowerSync adaptörü mü? Ölçütler: RLS doğruluğu (şekil başına yetki), çakışma politikası (sunucu kazanır / LWW / özel WASM hook), mobil RAM, teslim garantisi. WAL tabanlı realtime (WALRUS deseni) aynı araştırmada değerlendirilir — PG 19'un otomatik `wal_level` yükseltmesi maliyeti düşürdü. Çıktı: v0.3 tasarım notu + prototip. [K26, K30]
+Decision gate (no code): a built-in "shape subscription" protocol on top of Qala's `change_log` cursor (Y21) + replay API, or an Electric/PowerSync adapter? Criteria: RLS correctness (privileges per shape), conflict policy (server wins / LWW / custom WASM hook), mobile RAM, delivery guarantee. WAL-based realtime (the WALRUS pattern) is evaluated in the same research; PG 19's automatic `wal_level` upgrade has lowered its cost. Output: a v0.3 design note + prototype. [K26, K30]
 
-### Reddedilen / ertelenen öneriler (gerekçeli)
+### Rejected / deferred suggestions (with rationale)
 
-| Öneri | Karar | Gerekçe |
+| Suggestion | Decision | Rationale |
 |---|---|---|
-| GraphQL çekirdeğe (async-graphql / pg_graphql) | Reddedildi | Yeni ayrıştırıcı saldırı yüzeyi + RLS doğruluk matrisi iki katına çıkar; özel endpoint WASM eklentisi (Y26) aynı ihtiyacı kum havuzunda çözer |
-| io_uring runtime (monoio/glommio) | Reddedildi | tokio ekosistem uyumu (sqlx, axum, wasmtime) kırılır; PG 18/19 AIO zaten DB tarafında kazancı veriyor |
-| HTTP/3 (quinn/h3) | Ertelendi | Proxy/CDN desteği ve karmaşıklık; SSE (Y22) mobil ağ sorununu daha ucuz çözer |
-| Valkey realtime fan-out | Reddedildi (v2 teyidi) | NOTIFY tüm düğümlere ulaşıyor; PG 19 çok kanal ölçeklenmesi iyileşti [K1] |
-| SAML SSO çekirdeğe | Reddedildi | OIDC köprüsü (Y6) + harici JWKS doğrulama kurumsal ihtiyaçları kapsar; SAML isteyen Keycloak/Authentik köprüsü kurar |
-| OpenFGA/SpiceDB (ReBAC) | Ertelendi | Takımlar + `auth.is_member()`/`auth.has_role()` (v2) yeterli; ayrı hizmet operasyon yükü getirir |
-| Citus / şardlama | Reddedildi | Kümeler arası yerleştirme (v2, v0.3) aynı ölçek sorununu operasyonel olarak daha basit çözer |
-| MCP Tasks extension | Ertelendi | Deneysel; SEP-2663 ile extension'a taşındı; uzun işler qala-jobs + iş kimliği döndüren araçlarla çözülüyor [K16] |
-| FIDO CXP uygulaması | İzlemede | Taslak aşamasında; ekosistem oturana kadar passkey kurtarma akışı (v2) yeterli [K22] |
-| Supabase tam uyum modu | Ertelendi (v2 teyidi) | PostgREST parity (Y7, D8) ile kademeli uyum; tam uyum ayrı bakım yükü |
-| Süreç izolasyonu varsayılan | Reddedildi | < 25 MB boşta RAM hedefi korunur; izolasyon opsiyonel (Y27), güvenilmeyen çok kiracılı profilde önerilir |
-| `fastauth` / `rullst-auth` (DeepSeek 4) | Reddedildi | Genç crate'leri auth yoluna sokmak tasarıma ters |
-| `casbin` / `oso` ile RLS üretimi (DeepSeek 18) | Reddedildi | RLS tek doğruluk kaynağı kalmalı |
-| `DashMap` ile düğümler arası rate limit durumu (DeepSeek 9) | Reddedildi | Süreç içidir; paylaşım `RateStore` ile Postgres'ten |
+| GraphQL in the core (async-graphql / pg_graphql) | Rejected | A new parser attack surface + the RLS correctness matrix would double; a custom endpoint WASM plugin (Y26) covers the same need inside the sandbox |
+| io_uring runtime (monoio/glommio) | Rejected | Breaks compatibility with the tokio ecosystem (sqlx, axum, wasmtime); PG 18/19 AIO already delivers the gain on the DB side |
+| HTTP/3 (quinn/h3) | Deferred | Proxy/CDN support and complexity; SSE (Y22) solves the mobile network problem more cheaply |
+| Valkey realtime fan-out | Rejected (v2 confirmed) | NOTIFY reaches all nodes; PG 19 improved multi-channel scaling [K1] |
+| SAML SSO in the core | Rejected | The OIDC bridge (Y6) + external JWKS verification cover enterprise needs; anyone who needs SAML sets up a Keycloak/Authentik bridge |
+| OpenFGA/SpiceDB (ReBAC) | Deferred | Teams + `auth.is_member()`/`auth.has_role()` (v2) are enough; a separate service adds operational burden |
+| Citus / sharding | Rejected | Cross-cluster placement (v2, v0.3) solves the same scaling problem in an operationally simpler way |
+| MCP Tasks extension | Deferred | Experimental; moved to an extension with SEP-2663; long jobs are handled with qala-jobs + tools that return a job id [K16] |
+| FIDO CXP implementation | Watching | Still a draft; until the ecosystem settles, the passkey recovery flow (v2) is enough [K22] |
+| Full Supabase compatibility mode | Deferred (v2 confirmed) | Gradual compatibility through PostgREST parity (Y7, D8); full compatibility is a separate maintenance burden |
+| Process isolation by default | Rejected | The < 25 MB idle RAM target is preserved; isolation is optional (Y27), recommended in the untrusted multi-tenant profile |
+| `fastauth` / `rullst-auth` (DeepSeek 4) | Rejected | Putting young crates on the auth path goes against the design |
+| RLS generation with `casbin` / `oso` (DeepSeek 18) | Rejected | RLS must stay the single source of truth |
+| Cross-node rate limit state with `DashMap` (DeepSeek 9) | Rejected | It is in-process; sharing goes through Postgres via `RateStore` |
 
-### Diğer önerilerin kararları (30 Kasım 2026)
+### Decisions on the other suggestions (30 November 2026)
 
-DeepSeek numaraları özgün rapordaki sıradır. 15 numara (WASM sertleştirmesi) "WASM eklentileri" bölümündedir.
+DeepSeek numbers follow the order in the original report. Number 15 (WASM hardening) is in the "WASM plugins" section.
 
-| Öneri | Karar | Koşul veya gerekçe |
+| Suggestion | Decision | Condition or rationale |
 | --- | --- | --- |
-| 1. Edition 2024 | Alındı | Sürüm tablosu |
-| 1. `tower-http 0.7` | Alınmadı | axum 0.8.9 `0.6` serisini ister |
-| 2. İstek gövdesi doğrulama | Alındı (`garde`) | Yalnızca sabit biçimli gövdeler |
-| 11. MCP araç ayrıntıları | Değiştirilerek alındı | 5 sn sınır; `anon` rolü yerine ayrı `p_<id>_sql` bağlantısı |
-| 13. `broadcast` + `DashMap` | Alınmadı | Gruplu okuma ve sınırlı `mpsc` yeterli; Faz 5 yük testinde ölçülür |
-| 14. Depolamada tekrar ve zaman aşımı | Değiştirilerek alındı | `object_store` `RetryConfig`; `tower` katmanı yok |
-| 17. İkinci şifreleme algoritması | Alınmadı | Yerine sürüm baytı ve anahtar başına kullanım sınırı |
-| 19. IP / ülke kütüphaneleri | Kısmen alındı | `maxminddb` + DB-IP Lite; ağaç crate'i sonra |
-| 20. Bildirim merkezi | Ertelendi (v0.3+) | Mevcut parçalarla kurulabiliyor |
-| 21. Retention ve arşivleme | Ertelendi (v0.3+) | Kullanıcı verisi siler; ayrı tasarım |
-| 23. `qala chaos` | Alınmadı | Kopma ve gecikme testleri test altyapısında |
-| D10. `doctor` kontrolleri | Alındı | PG 19 görünümleri ve MD5 uyarısı |
-| D11. uuidv7 | Değiştirilerek alındı | Realtime ticket hariç |
-| D14. Attestation | Alındı (v0.2) | SDK işi |
-| D15. SMS dolandırıcılık sinyali | Alındı (v0.2) | Varsayılan kapalı |
-| CDN önbellek kuralları | Değiştirilerek alındı | Silme de purge tetikler |
-| Passkey conditional UI | Alındı (Faz 4) | SDK |
+| 1. Edition 2024 | Adopted | Version table |
+| 1. `tower-http 0.7` | Not adopted | axum 0.8.9 requires the `0.6` series |
+| 2. Request body validation | Adopted (`garde`) | Fixed-shape bodies only |
+| 11. MCP tool details | Adopted with changes | 5 s limit; a separate `p_<id>_sql` connection instead of the `anon` role |
+| 13. `broadcast` + `DashMap` | Not adopted | Batched reads and a bounded `mpsc` are enough; measured in the Phase 5 load test |
+| 14. Retries and timeouts in storage | Adopted with changes | `object_store` `RetryConfig`; no `tower` layer |
+| 17. Second encryption algorithm | Not adopted | A version byte and a per-key usage limit instead |
+| 19. IP / country libraries | Partly adopted | `maxminddb` + DB-IP Lite; tree crate later |
+| 20. Notification center | Deferred (v0.3+) | Can be built from existing parts |
+| 21. Retention and archiving | Deferred (v0.3+) | Deletes user data; separate design |
+| 23. `qala chaos` | Not adopted | Disconnect and latency tests live in the test infrastructure |
+| D10. `doctor` checks | Adopted | PG 19 views and the MD5 warning |
+| D11. uuidv7 | Adopted with changes | Except the realtime ticket |
+| D14. Attestation | Adopted (v0.2) | SDK work |
+| D15. SMS fraud signal | Adopted (v0.2) | Off by default |
+| CDN cache rules | Adopted with changes | Deletion also triggers a purge |
+| Passkey conditional UI | Adopted (Phase 4) | SDK |
 
-## Yol haritası
+## Roadmap
 
-Geri dönülemez kararlar Faz 0'da, API anahtarı ve auth rate limit Faz 1'de; Rust'a özgü parçalar (WASM eklentileri, pgrx uzantısı) en sonda.
+Irreversible decisions in Phase 0, the API key and auth rate limit in Phase 1; Rust-specific parts (WASM plugins, the pgrx extension) at the very end.
 
-| Faz | Kapsam | Kabul kriteri | v2.3 eklemeleri |
+| Phase | Scope | Acceptance criteria | v2.3 additions |
 | --- | --- | --- | --- |
-| 0. Temel | Workspace, `qala-settings` (tipli ayarlar + sürümlü depo), `qala-types` (newtype, `Ident`, `RoleName`, `VerifiedClaims`, `Secret`, `ApiError`), meta DB, rol modeli + provisioning, `TenantPool` + global bütçe + `ScopedTx`, outbox + uzlaştırıcı, migration runner iskeleti, `qala doctor` ilk sürüm, `/health` + `/ready`, CI hattı | Crash-injection: 0 yetim veritabanı; bağlantı hijyeni ve migration kaçış testleri geçer; `ScopedTx` dışında veritabanına erişim yolu yoktur | D1, D2, D4, D10, D11; Y2 geri dönüşüm kutusu; edition 2024, `garde` |
-| 1. Auth | Argon2 + semafor, JWT (`iss` / `aud` / `kid` / `tv`), refresh + tolerans, OTP + POST onayı, çerez + CSRF, **minimum API anahtarı + auth rate limit**, geliştirici gelen kutusu, auth uçları için bot koruması (imzalı token + PoW + e-posta limiti) | 100 paralel giriş RAM tavanını aşmaz; aynı refresh token'la 2 paralel istek logout üretmez | D3; Y3 oturum / cihaz API |
-| 2. Data API | `qala-query` + fuzz, şema önbelleği, sıfır kopya JSON, `FORCE` RLS + `WITH CHECK`, kolon yetkileri, view / partition / RPC kuralları, filtresiz yazma engeli, SQLSTATE eşlemesi, güvenlik denetçisi | RLS test matrisi tamamen yeşil; kaçış testleri negatif; fuzzer 1 saatte panik ve injection bulmaz | D7, D8; FK lint, Y7 aggregate, Y8 tam metin arama |
-| 3. Rate limit + anahtarlar | governor kural katmanı, kota kiralama, kapsamlı `sk_`, CORS, güvenilir proxy, retention zamanlayıcısı | Yük testinde veritabanına yazma oranı < istek / 100; 429 başlıkları doğru | Y13–Y16 |
-| 4. SDK + panel v1 | ts-rs tipleri, `@qala/js`, Management API + ayrı Qala Console v1 (şemadan üretilen ayar formları), salt okunur SQL konsolu, Forms modülü + spam kutusu + CAPTCHA adaptörleri, `qala project export` | Örnek site 10 satırdan az kodla bağlanır; export → import sonrası veri eşit; serbest SQL kaçış testi geçer. **İlk açık kaynak sürüm (v0.1).** | D6, D13; Y11, Y17, Y18; serbest SQL rolü, passkey conditional UI |
-| 5. Realtime + Storage | Ticket, LISTEN refcount, gruplu okuma, `change_log`, geri basınç; object\_store adaptörleri, atomik kota, GC, dosya işleme hattı, Postgres iş kuyruğu | 1.000 abone / 1 olay → grup sayısı kadar sorgu; yavaş istemci bellek şişirmez; yetim blob kalmaz | D12; Y21, Y25; CDN purge kuralları, depolama tekrar / zaman aşımı |
-| 6. Rust'a özgü genişletmeler | WASM eklentileri (manifest + izin onayı), `qala` pgrx uzantısı + saf SQL geri dönüşü, ClamAV, OAuth, TOTP MFA, webhook (SSRF korumalı), PITR tatbikatı, çok düğüm | RPO / RTO hedefleri tatbikatta ölçüldü; manifest dışı import, dosya, ortam değişkeni ve ağ erişimi reddedilir; fuel, süre ve bellek aşımı eklentiyi durdurur; `qala.query()` ham SQL kabul etmez | D5, D9; v0.2: Y6, Y27, Y29, Y30 |
-| 7. v0.2 | Aşağıdaki v2.1 tablosundaki v0.2 özellikleri | Supabase'den içe aktarma ölçütü (aşağıda) | Y5, Y9, Y10, Y19, Y22–Y24, Y28, Y31, Y32; D14, D15 |
-| 8. v0.3+ | Ertelenenler | — | Y1, Y4, Y12, Y20, Y26, Y33–Y35, kümeler arası yerleştirme, eklenti deposu, bildirim merkezi, retention / arşivleme |
+| 0. Foundation | Workspace, `qala-settings` (typed settings + versioned store), `qala-types` (newtypes, `Ident`, `RoleName`, `VerifiedClaims`, `Secret`, `ApiError`), meta DB, role model + provisioning, `TenantPool` + global budget + `ScopedTx`, outbox + reconciler, migration runner skeleton, first version of `qala doctor`, `/health` + `/ready`, CI pipeline | Crash injection: 0 orphan databases; connection hygiene and migration escape tests pass; there is no path to the database outside `ScopedTx` | D1, D2, D4, D10, D11; Y2 recycle bin; edition 2024, `garde` |
+| 1. Auth | Argon2 + semaphore, JWT (`iss` / `aud` / `kid` / `tv`), refresh + grace, OTP + POST confirmation, cookies + CSRF, **minimum API key + auth rate limit**, developer inbox, bot protection for auth endpoints (signed token + PoW + email limit) | 100 parallel sign-ins do not exceed the RAM ceiling; 2 parallel requests with the same refresh token do not cause a logout | D3; Y3 session / device API |
+| 2. Data API | `qala-query` + fuzzing, schema cache, zero-copy JSON, `FORCE` RLS + `WITH CHECK`, column privileges, view / partition / RPC rules, unfiltered write block, SQLSTATE mapping, security auditor | RLS test matrix fully green; escape tests negative; the fuzzer finds no panic or injection in 1 hour | D7, D8; FK lint, Y7 aggregates, Y8 full-text search |
+| 3. Rate limiting + keys | governor rule layer, quota leasing, scoped `sk_`, CORS, trusted proxies, retention scheduler | In the load test, database write rate < requests / 100; correct 429 headers | Y13–Y16 |
+| 4. SDK + console v1 | ts-rs types, `@qala/js`, Management API + separate Qala Console v1 (settings forms generated from the schema), read-only SQL console, Forms module + spam box + CAPTCHA adapters, `qala project export` | A sample site connects with fewer than 10 lines of code; data is equal after export → import; the free SQL escape test passes. **First open-source release (v0.1).** | D6, D13; Y11, Y17, Y18; free SQL role, passkey conditional UI |
+| 5. Realtime + Storage | Ticket, LISTEN refcount, batched reads, `change_log`, backpressure; object\_store adapters, atomic quota, GC, file processing pipeline, Postgres job queue | 1,000 subscribers / 1 event → as many queries as there are groups; a slow client does not bloat memory; no orphan blobs left | D12; Y21, Y25; CDN purge rules, storage retries / timeouts |
+| 6. Rust-specific extensions | WASM plugins (manifest + permission approval), the `qala` pgrx extension + pure SQL fallback, ClamAV, OAuth, TOTP MFA, webhooks (SSRF-protected), PITR drill, multiple nodes | RPO / RTO targets measured in a drill; imports, files, environment variables and network access outside the manifest are rejected; exceeding fuel, time or memory stops the plugin; `qala.query()` does not accept raw SQL | D5, D9; v0.2: Y6, Y27, Y29, Y30 |
+| 7. v0.2 | The v0.2 features in the v2.1 table below | Supabase import criterion (below) | Y5, Y9, Y10, Y19, Y22–Y24, Y28, Y31, Y32; D14, D15 |
+| 8. v0.3+ | Deferred items | — | Y1, Y4, Y12, Y20, Y26, Y33–Y35, cross-cluster placement, plugin registry, notification center, retention / archiving |
 
-v2.1 eklemelerinin fazlara dağılımı:
+Distribution of the v2.1 additions across phases:
 
-| Özellik | Faz |
+| Feature | Phase |
 | --- | --- |
-| Cron ve kuyruklar (kullanıcı API'si) | 3 |
-| Passkey, OpenAPI belgesi, MCP sunucusu (okuma araçları), `qala backup` / `restore` / `update` | 4 (v0.1) |
-| Apple / Google yerel giriş | 6 (OAuth ile birlikte) |
-| MCP yazma araçları, mesajlaşma, mobil attestation, takımlar, şifreli kolonlar, güvenlik duvarı, `db pull / diff / push`, branch, içe aktarma | 7 (v0.2) |
+| Cron and queues (user API) | 3 |
+| Passkeys, OpenAPI document, MCP server (read tools), `qala backup` / `restore` / `update` | 4 (v0.1) |
+| Native Apple / Google sign-in | 6 (together with OAuth) |
+| MCP write tools, messaging, mobile attestation, teams, encrypted columns, firewall, `db pull / diff / push`, branch, import | 7 (v0.2) |
 
-Faz 7'nin kabul kriteri: Supabase'den içe aktarılan örnek proje kullanıcıları parolalarını değiştirmeden giriş yapabilir; şifreli kolonlar veritabanı dökümünde okunamaz; SMS kotası aşımında gönderim durur.
+Phase 7 acceptance criteria: users of a sample project imported from Supabase can sign in without changing their passwords; encrypted columns cannot be read in a database dump; sending stops when the SMS quota is exceeded.
 
-v0.2 kabul kriterine eklenenler: vektör araması RLS altında k sonuç garantisi verir; forget sonrası döküm okunamaz; anonim branch'te PII kalmaz.
+Added to the v0.2 acceptance criteria: vector search guarantees k results under RLS; the dump cannot be read after forget; no PII remains in an anonymized branch.
 
-Akış: önce Faz 0 kodu yazılır; çalıştırılıp onaylandıkça sonraki faza geçilir.
+Flow: the Phase 0 code is written first; the next phase starts once it runs and is approved.
 
-Gerçekçi beklenti: Rust'ta geliştirme uzun sürer; buna karşılık v2'nin en kritik kuralları (tek DB kapısı, bütçe izni, proje eşleşmesi, rol adları) derleyici tarafından korunur.
+Realistic expectation: development in Rust takes a long time; in return, the most critical v2 rules (single DB gate, budget permit, project match, role names) are protected by the compiler.
 
-v2 revizyonunun girdileri: Gemini'nin "Qala — Mimari İnceleme ve Gözden Kaçan Kritik Noktalar" ve Qwen'in "Qala — Kapsamlı Mimari Denetim ve Kalıcı Çözümler (v2)" incelemeleri (17 Kasım 2026).
+Inputs to the v2 revision: Gemini's "Qala: Architecture Review and Overlooked Critical Points" and Qwen's "Qala: Comprehensive Architecture Audit and Durable Solutions (v2)" reviews (17 November 2026).
 
-## Hızlı kazanımlar (ilk sprint)
+## Quick wins (first sprint)
 
-1. `deny.toml`: wasmtime ≥ 48.0.7, rmcp ≥ 2.1.0 ban kuralları; `cargo deny check advisories` CI'da zorunlu. [K10, K14]
-2. Workspace TLS disiplini: ring sağlayıcısı + `cargo tree -i aws-lc-rs` boş kontrolü. [K9]
-3. sqlx 0.9.1 + jsonwebtoken 10.x `rust_crypto` göçü; `.sqlx/` yeniden üretim. [K7, K8]
-4. Test matrisi PG 19 (pgrx 0.20.x hazır). [K1, K13]
-5. PG 19'da `COPY (FORMAT JSON, FORCE_ARRAY)` yolu. [K5]
-6. `ON CONFLICT DO SELECT` ile upsert/idempotency tek-tur yolu. [K1]
-7. Storage tamamlamada `If-None-Match` koşullu yazma + crash-injection noktası. [K25]
+1. `deny.toml`: ban rules for wasmtime ≥ 48.0.7, rmcp ≥ 2.1.0; `cargo deny check advisories` required in CI. [K10, K14]
+2. Workspace TLS discipline: ring provider + a check that `cargo tree -i aws-lc-rs` is empty. [K9]
+3. Migration to sqlx 0.9.1 + jsonwebtoken 10.x `rust_crypto`; regenerate `.sqlx/`. [K7, K8]
+4. Test matrix on PG 19 (pgrx 0.20.x is ready). [K1, K13]
+5. The `COPY (FORMAT JSON, FORCE_ARRAY)` path on PG 19. [K5]
+6. Single round trip upsert/idempotency path with `ON CONFLICT DO SELECT`. [K1]
+7. `If-None-Match` conditional write on storage completion + a crash injection point. [K25]
 
-## Kaynaklar
+## Sources
 
-### Rakip analizi ve v2 incelemeleri
+### Competitor analysis and v2 reviews
 
 - [UpGuard: Everything Everywhere — Systemic Data Exposure in Supabase Apps](https://www.upguard.com/blog/everything-everywhere-systemic-data-exposure-in-supabase-apps)
 - [BleepingComputer: Misconfigured Supabase apps expose data in over 16,000 databases](https://bleepingcomputer.com/news/security/misconfigured-supabase-apps-expose-data-in-over-16-000-databases)
 - [GuardLayer: Supabase security breaches (CVE-2025-48757)](https://www.guardlayer.io/blog/supabase-security-breaches)
 - [Supabase Docs: Self-Hosting with Docker](https://supabase.com/docs/guides/hosting/docker)
-- [DreamHost: Supabase or plain Postgres (container sayısı)](https://www.dreamhost.com/guides/supabase/supabase-or-plain-postgres/)
-- [supabase-js issue #1581: self-host / cloud özellik farkı](https://github.com/supabase/supabase-js/issues/1581)
-- [Learn with Hasan: Self-host Supabase SMTP sorunu](https://learnwithhasan.com/guide/self-host-supabase/)
+- [DreamHost: Supabase or plain Postgres (container count)](https://www.dreamhost.com/guides/supabase/supabase-or-plain-postgres/)
+- [supabase-js issue #1581: self-host / cloud feature gap](https://github.com/supabase/supabase-js/issues/1581)
+- [Learn with Hasan: Self-host Supabase SMTP problem](https://learnwithhasan.com/guide/self-host-supabase/)
 - [adhdecode: Supabase rate limiting](https://adhdecode.com/articles/supabase/supabase-rate-limiting-api/)
 - [Zuplo: Per-user rate limiting for Supabase](https://www.zuplo.com/blog/2023/01/09/per-user-rate-limit-for-supabase)
 - [PocketBase vs Supabase: Architectural Trade-offs](https://news.lavx.hu/article/pocketbase-vs-supabase-architectural-trade-offs-in-backend-as-a-service)
-- [OpenTechHub: PocketBase profili](https://www.opentechhub.io/pocketbase/)
+- [OpenTechHub: PocketBase profile](https://www.opentechhub.io/pocketbase/)
 - [RapidDev: Appwrite vs Supabase 2026](https://www.rapidevelopers.com/md/vs/appwrite-vs-supabase)
 - [CheckThat: Appwrite alternatives](https://checkthat.ai/brands/appwrite/alternatives)
 
-v2 revizyonunun girdileri: Gemini'nin "Qala — Mimari İnceleme ve Gözden Kaçan Kritik Noktalar" ve Qwen'in "Qala — Kapsamlı Mimari Denetim ve Kalıcı Çözümler (v2)" incelemeleri (17 Kasım 2026).
+Inputs to the v2 revision: Gemini's "Qala: Architecture Review and Overlooked Critical Points" and Qwen's "Qala: Comprehensive Architecture Audit and Durable Solutions (v2)" reviews (17 November 2026).
 
-### v2.3 araştırması (Qwen)
+### v2.3 research (Qwen)
 
-- **K1** — PostgreSQL 19 Released! (19 Kasım 2026): https://www.postgresql.org/about/news/postgresql-19-released-3449/
-- **K2** — PostgreSQL 19 Release Notes: https://www.postgresql.org/docs/19/release-19.html ; CYBERTEC özeti: https://www.cybertec-postgresql.com/en/postgresql-19/
-- **K3** — PostgreSQL 18 Released! (25 Eylül 2025): https://www.postgresql.org/about/news/postgresql-18-released-3142/
-- **K4** — Xata, "Postgres 18 Features: Async I/O, UUIDv7, OAuth and More": https://xata.io/blog/going-down-the-rabbit-hole-of-postgres-18-features
-- **K5** — PG 19 COPY dokümanı (FORMAT JSON, FORCE_ARRAY): https://www.postgresql.org/docs/current/sql-copy.html
-- **K6** — Neon, "PostgreSQL 19 JSON COPY TO": https://neon.com/postgresql/postgresql-19/json-copy-to
-- **K7** — sqlx sürüm geçmişi (0.9.0 Mayıs 2026, 0.9.1 Kasım 2026) ve TLS feature'ları: https://lib.rs/crates/sqlx
-- **K8** — jsonwebtoken CHANGELOG (10.0.0, 2025-09-29; backend seçimi): https://github.com/Keats/jsonwebtoken/blob/master/CHANGELOG.md
-- **K9** — rustls sağlayıcı dokümanı (aws-lc-rs cmake bağımlılığı): https://docs.diesel.rs/main/rustls/index.html ; aws-lc-rs no_std tartışması: https://github.com/aws/aws-lc-rs/issues/190
-- **K10** — Wasmtime sandbox kaçışları (CVE-2026-115889/115893, Ekim 2026): https://thehackernews.com/2026/10/two-critical-wasmtime-flaws-could-let.html ; düzeltilmiş sürümler: https://aviatrix.ai/threat-research-center/two-critical-wasmtime-flaws-sandbox-escape-cve-2026-115889-cve-2026-115893/
-- **K11** — Wasmtime LTS politikası (her 12. sürüm, 24 ay): https://bytecodealliance.org/articles/wasmtime-lts ; https://docs.wasmtime.dev/stability-release.html
-- **K12** — WASI 0.3 (11 Haziran 2026): https://bytecodealliance.org/articles/WASI-0.3 ; https://wasi.dev/releases/wasi-p3
-- **K13** — pgrx sürümleri (0.20.1, PG 19 nihai desteği): https://github.com/tcdi/pgx/releases
-- **K14** — CVE-2026-64684 (rmcp < 2.1.0, redirect başlık sızıntısı): https://nvd.nist.gov/vuln/detail/CVE-2026-64684 ; GHSA-9g45-5xwm-f3wc: https://github.com/modelcontextprotocol/rust-sdk/security/advisories/GHSA-9g45-5xwm-f3wc
-- **K15** — MCP 2026-07-28 spesifikasyonu (stateless çekirdek): https://blog.modelcontextprotocol.io/posts/2026-07-28/ ; değişiklik listesi: https://modelcontextprotocol.io/specification/2026-07-28/changelog
-- **K16** — MCP 2025-11-25 (Tasks, OAuth, extensions): https://workos.com/blog/mcp-2025-11-25-spec-update ; SEP-2663 Tasks extension: https://modelcontextprotocol.io/seps/2663-tasks-extension
-- **K17** — Resmi Rust MCP SDK (rmcp, 2026-07-28 + geriye uyum): https://github.com/modelcontextprotocol/rust-sdk
-- **K18** — pgvector (0.8.0 iterative index scans): https://github.com/pgvector/pgvector
-- **K19** — Crunchy Data, "Hybrid Search Patterns with Postgres and pgvector" (Temmuz 2026): https://www.crunchydata.com/blog/hybrid-vector-search
-- **K20** — PostgREST CHANGELOG (v14 sürümleme) ve v12 aggregate dokümanı: https://github.com/PostgREST/postgrest/blob/main/CHANGELOG.md ; https://docs.postgrest.org/en/v12/references/api/tables_views.html
-- **K21** — DBSC Chrome 146 (Nisan 2026): https://www.helpnetsecurity.com/2026/04/10/google-chrome-device-bound-session-credentials/ ; üretim deneyimi (Ağustos 2026): https://scotthelme.co.uk/everything-i-learned-shipping-device-bound-session-credentials/
-- **K22** — FIDO Credential Exchange taslakları (Ekim 2024): https://mjtsai.com/blog/2024/10/16/passkeys-credential-exchange/
-- **K23** — webauthn-rs (Ekim 2026 sürümü): https://crates.io/crates/webauthn-rs ; passkey-rs (1Password, WebAuthn L3): https://github.com/1Password/passkey-rs
-- **K24** — pgroll (sıfır kesinti migration): https://github.com/xataio/pgroll ; https://xata.io/open-source/pgroll
-- **K25** — Cloudflare R2 koşullu işlemler (If-Match/If-None-Match atomik): https://developers.cloudflare.com/r2/api/s3/conditional-operations/
-- **K26** — Supabase WALRUS: https://github.com/supabase/walrus ; Realtime mimarisi: https://supabase.com/docs/guides/realtime/architecture
-- **K27** — Standard Webhooks spesifikasyonu: https://www.standardwebhooks.com/ ; https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
-- **K28** — Play Integrity API kütüphane sürüm notları (1.5.0/1.6.0): https://developer.android.com/google/play/integrity/reference/com/google/android/play/core/release-notes
-- **K29** — Twilio Advanced SMS Pumping Protection: https://help.twilio.com/articles/55716554034075 ; AIT analizi (Kasım 2026): https://www.zafeconnect.com/blog/sms-pumping-artificially-inflated-traffic
-- **K30** — Local-first sync karşılaştırması (Eylül 2026): https://kanopylabs.com/blog/tanstack-db-vs-electricsql-vs-zero-sync ; PowerSync + Supabase: https://powersync.com/blog/offline-first-apps-made-simple-supabase-powersync
-- **K31** — PostgreSQL Anonymizer 2.0 (Ocak 2025): https://www.postgresql.org/about/news/postgresql-anonymizer-20-better-faster-safer-2993/
-- **K32** — HypoPG + pg_qualstats indeks danışmanı (Eylül 2026): https://www.integrationplumbers.io/resources/postgresql-index-advisor-hypopg-pg-qualstats
-- **K33** — ALTCHA ve Sentinel: https://altcha.org/docs/ ; https://altcha.org/docs/sentinel/
-- **K34** — tus-rs: https://github.com/sagikazarmark/tus-rs ; fileloft-axum (Nisan 2026): https://crates.io/crates/fileloft-axum/0.3.0
-- **K35** — PostgreSQL 14 EOL (Kasım 2026, son sürüm 14.25): https://pgpedia.info/postgresql-versions/postgresql-14.html
-- **K36** — axum 0.8.9 (2026): https://ftp.rpmfind.net/linux/RPM/epel/10.3/aarch64/Packages/r/rust-axum+tower-log-devel-0.8.9-1.el10_3.noarch.html
+- **K1**: PostgreSQL 19 Released! (19 November 2026): https://www.postgresql.org/about/news/postgresql-19-released-3449/
+- **K2**: PostgreSQL 19 Release Notes: https://www.postgresql.org/docs/19/release-19.html ; CYBERTEC summary: https://www.cybertec-postgresql.com/en/postgresql-19/
+- **K3**: PostgreSQL 18 Released! (25 September 2025): https://www.postgresql.org/about/news/postgresql-18-released-3142/
+- **K4**: Xata, "Postgres 18 Features: Async I/O, UUIDv7, OAuth and More": https://xata.io/blog/going-down-the-rabbit-hole-of-postgres-18-features
+- **K5**: PG 19 COPY documentation (FORMAT JSON, FORCE_ARRAY): https://www.postgresql.org/docs/current/sql-copy.html
+- **K6**: Neon, "PostgreSQL 19 JSON COPY TO": https://neon.com/postgresql/postgresql-19/json-copy-to
+- **K7**: sqlx release history (0.9.0 May 2026, 0.9.1 November 2026) and TLS features: https://lib.rs/crates/sqlx
+- **K8**: jsonwebtoken CHANGELOG (10.0.0, 2025-09-29; backend selection): https://github.com/Keats/jsonwebtoken/blob/master/CHANGELOG.md
+- **K9**: rustls provider documentation (aws-lc-rs cmake dependency): https://docs.diesel.rs/main/rustls/index.html ; aws-lc-rs no_std discussion: https://github.com/aws/aws-lc-rs/issues/190
+- **K10**: Wasmtime sandbox escapes (CVE-2026-115889/115893, October 2026): https://thehackernews.com/2026/10/two-critical-wasmtime-flaws-could-let.html ; fixed versions: https://aviatrix.ai/threat-research-center/two-critical-wasmtime-flaws-sandbox-escape-cve-2026-115889-cve-2026-115893/
+- **K11**: Wasmtime LTS policy (every 12th release, 24 months): https://bytecodealliance.org/articles/wasmtime-lts ; https://docs.wasmtime.dev/stability-release.html
+- **K12**: WASI 0.3 (11 June 2026): https://bytecodealliance.org/articles/WASI-0.3 ; https://wasi.dev/releases/wasi-p3
+- **K13**: pgrx releases (0.20.1, final PG 19 support): https://github.com/tcdi/pgx/releases
+- **K14**: CVE-2026-64684 (rmcp < 2.1.0, header leak on redirect): https://nvd.nist.gov/vuln/detail/CVE-2026-64684 ; GHSA-9g45-5xwm-f3wc: https://github.com/modelcontextprotocol/rust-sdk/security/advisories/GHSA-9g45-5xwm-f3wc
+- **K15**: MCP 2026-07-28 specification (stateless core): https://blog.modelcontextprotocol.io/posts/2026-07-28/ ; changelog: https://modelcontextprotocol.io/specification/2026-07-28/changelog
+- **K16**: MCP 2025-11-25 (Tasks, OAuth, extensions): https://workos.com/blog/mcp-2025-11-25-spec-update ; SEP-2663 Tasks extension: https://modelcontextprotocol.io/seps/2663-tasks-extension
+- **K17**: Official Rust MCP SDK (rmcp, 2026-07-28 + backward compatibility): https://github.com/modelcontextprotocol/rust-sdk
+- **K18**: pgvector (0.8.0 iterative index scans): https://github.com/pgvector/pgvector
+- **K19**: Crunchy Data, "Hybrid Search Patterns with Postgres and pgvector" (July 2026): https://www.crunchydata.com/blog/hybrid-vector-search
+- **K20**: PostgREST CHANGELOG (v14 versioning) and v12 aggregate documentation: https://github.com/PostgREST/postgrest/blob/main/CHANGELOG.md ; https://docs.postgrest.org/en/v12/references/api/tables_views.html
+- **K21**: DBSC in Chrome 146 (April 2026): https://www.helpnetsecurity.com/2026/04/10/google-chrome-device-bound-session-credentials/ ; production experience (August 2026): https://scotthelme.co.uk/everything-i-learned-shipping-device-bound-session-credentials/
+- **K22**: FIDO Credential Exchange drafts (October 2024): https://mjtsai.com/blog/2024/10/16/passkeys-credential-exchange/
+- **K23**: webauthn-rs (October 2026 release): https://crates.io/crates/webauthn-rs ; passkey-rs (1Password, WebAuthn L3): https://github.com/1Password/passkey-rs
+- **K24**: pgroll (zero-downtime migrations): https://github.com/xataio/pgroll ; https://xata.io/open-source/pgroll
+- **K25**: Cloudflare R2 conditional operations (atomic If-Match/If-None-Match): https://developers.cloudflare.com/r2/api/s3/conditional-operations/
+- **K26**: Supabase WALRUS: https://github.com/supabase/walrus ; Realtime architecture: https://supabase.com/docs/guides/realtime/architecture
+- **K27**: Standard Webhooks specification: https://www.standardwebhooks.com/ ; https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
+- **K28**: Play Integrity API library release notes (1.5.0/1.6.0): https://developer.android.com/google/play/integrity/reference/com/google/android/play/core/release-notes
+- **K29**: Twilio Advanced SMS Pumping Protection: https://help.twilio.com/articles/55716554034075 ; AIT analysis (November 2026): https://www.zafeconnect.com/blog/sms-pumping-artificially-inflated-traffic
+- **K30**: Local-first sync comparison (September 2026): https://kanopylabs.com/blog/tanstack-db-vs-electricsql-vs-zero-sync ; PowerSync + Supabase: https://powersync.com/blog/offline-first-apps-made-simple-supabase-powersync
+- **K31**: PostgreSQL Anonymizer 2.0 (January 2025): https://www.postgresql.org/about/news/postgresql-anonymizer-20-better-faster-safer-2993/
+- **K32**: HypoPG + pg_qualstats index advisor (September 2026): https://www.integrationplumbers.io/resources/postgresql-index-advisor-hypopg-pg-qualstats
+- **K33**: ALTCHA and Sentinel: https://altcha.org/docs/ ; https://altcha.org/docs/sentinel/
+- **K34**: tus-rs: https://github.com/sagikazarmark/tus-rs ; fileloft-axum (April 2026): https://crates.io/crates/fileloft-axum/0.3.0
+- **K35**: PostgreSQL 14 EOL (November 2026, last release 14.25): https://pgpedia.info/postgresql-versions/postgresql-14.html
+- **K36**: axum 0.8.9 (2026): https://ftp.rpmfind.net/linux/RPM/epel/10.3/aarch64/Packages/r/rust-axum+tower-log-devel-0.8.9-1.el10_3.noarch.html

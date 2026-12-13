@@ -1,16 +1,18 @@
-//! Realtime değişiklik akışı (Faz 5, ilk dilim): `qala.changes` günlüğü, dinleyicinin rolüyle.
+//! Realtime change feed (Phase 5, first slice): the `qala.changes` log, read with the
+//! listener's role.
 //!
-//! Günlükte satırın kendisi yok, yalnızca birincil anahtarı var. Her okumada değişen satırlar
-//! tabloyla birleştirilir ve RLS dinleyicinin göremediği satırı eler. Sonuç "değişikliğin
-//! olduğu andaki" değil "şimdiki" satırdır; sonradan silinmiş satır atlanır.
-//! Silme olayında satır artık yok, RLS denetlenemez: yalnızca `service` dinleyiciye gider.
+//! The log does not hold the row itself, only its primary key. On each read the changed rows are
+//! joined with the table, and RLS drops rows the listener cannot see. The result is the row as it
+//! is "now", not "at the time of the change"; a row deleted since then is skipped.
+//! On a delete event the row is gone and RLS cannot be checked: it goes to `service` listeners
+//! only.
 
 use crate::ctx::{Ctx, RoleState};
 use crate::error::DbError;
 use crate::pool::TenantPool;
 use crate::schema_cache::exposed_table;
 
-/// Bir değişiklik; `record` satırın JSON metni (silmede `None`).
+/// One change; `record` is the row as JSON text (`None` for a delete).
 #[derive(Debug, Clone)]
 pub struct Change {
     pub id: i64,
@@ -19,14 +21,14 @@ pub struct Change {
     pub record: Option<String>,
 }
 
-/// Okuma sonucu: gösterilecek değişiklikler ve taranan son kimlik (atlananlar dahil; imleç).
+/// Read result: the changes to show and the last scanned id (skipped ones included; cursor).
 #[derive(Debug, Default)]
 pub struct Batch {
     pub changes: Vec<Change>,
     pub cursor: i64,
 }
 
-/// Günlüğün şu anki sonu: yeni dinleyici buradan başlar.
+/// The current end of the log: a new listener starts here.
 pub async fn head<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -41,8 +43,8 @@ pub async fn head<S: RoleState>(
     Ok(id.unwrap_or(0))
 }
 
-/// `after`'dan sonraki en çok `limit` değişiklik. Tablo açık değilse 404; tek kolonlu birincil
-/// anahtarı yoksa 400.
+/// At most `limit` changes after `after`. 404 if the table is not exposed; 400 if it has no
+/// single-column primary key.
 pub async fn changes<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -64,13 +66,13 @@ pub async fn changes<S: RoleState>(
     .fetch_optional(tx.conn())
     .await?;
     let (pk_name, pk_type) = pk.ok_or(DbError::InvalidQuery(
-        "realtime için tabloda tek kolonlu birincil anahtar olmalı".into(),
+        "realtime requires a single-column primary key on the table".into(),
     ))?;
     let col = t
         .column(&pk_name)
-        .ok_or(DbError::Inconsistent("birincil anahtar kolonu"))?;
+        .ok_or(DbError::Inconsistent("primary key column"))?;
     let name = t.name();
-    // pk_type katalogdan gelir (format_type adları gerektiğinde tırnaklar).
+    // pk_type comes from the catalog (format_type quotes names when needed).
     let sql = format!(
         "SELECT c.id, c.op, c.pk,
                 CASE WHEN c.op = 'DELETE' THEN NULL ELSE (

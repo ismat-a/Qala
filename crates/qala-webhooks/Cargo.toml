@@ -1,6 +1,6 @@
 [package]
 name = "qala-webhooks"
-description = "Giden webhook'lar: Standard Webhooks imzası, SSRF korumalı istemci, teslim işçisi"
+description = "Outgoing webhooks: Standard Webhooks signing, SSRF-protected client, delivery worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ http = "1"
 http-body-util = "0.1"
 tower-service = "0.3"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
-# TLS: rustls + ring (aws-lc-rs yasak, deny.toml); kök sertifikalar webpki-roots (sqlx ile aynı).
+# TLS: rustls + ring (aws-lc-rs is banned, see deny.toml); root certs from webpki-roots (as sqlx).
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"

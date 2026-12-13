@@ -1,48 +1,50 @@
-# Çok sunuculu çalışma
+# Running multiple servers
 
-Birden çok `qala serve` süreci aynı meta veritabanına bağlanıp bir yük dengeleyicinin arkasında çalışabilir.
-Ek bir servis (Redis, Valkey) gerekmez: düğümler birbirini meta veritabanı üzerinden görür.
+Several `qala serve` processes can connect to the same meta database and run behind a load balancer. No extra
+service (Redis, Valkey) is needed: nodes see each other through the meta database.
 
-## Neler paylaşılır
+## What is shared
 
-| Konu | Nasıl |
+| Topic | How |
 |---|---|
-| API anahtarı, imza anahtarı, proje durumu / CORS önbelleği | Meta tetikleyicileri `qala_cluster` kanalına `NOTIFY` atar; her düğüm `LISTEN` eder ve ilgili projenin kayıtlarını önbellekten siler. Anahtar iptali diğer düğümlerde 60 sn'lik TTL'i beklemez. |
-| Çıkış, parola değişimi, kullanıcı silme | Kullanıcının `token_version`'ı artınca düğüm `tv` olayı yayımlar; diğer düğümler eski access token'ı hemen reddeder (15 sn'lik TTL yalnızca son çare). |
-| Giriş ve ikinci adım deneme sınırı | `rate_counters` (`UNLOGGED`) tablosunda, `(proje, e-posta)` ve `(proje, kullanıcı)` başına; 5 yanlış deneme hangi düğümlere dağılırsa dağılsın 6.'sı `429`. |
-| Proje başına saniyede istek sınırı | Süreç içi kova; her düğüm `QALA_PROJECT_RPS`'yi canlı düğüm sayısına böler, toplam yaklaşık sınır kalır (yük eşit dağıtılıyorsa). |
-| Arka plan işleri, webhook teslimi, zamanlanmış işler | Zaten `SKIP LOCKED` ve lider kilidi kullanıyordu; değişiklik yok. |
-| Realtime | Değişiklik akışı veritabanından okunuyor; her düğüm kendi aboneleri için okur. |
+| API keys, signing keys, project state / CORS cache | Meta triggers send `NOTIFY` on the `qala_cluster` channel; every node runs `LISTEN` and evicts the affected project's entries from its cache. Key revocation on other nodes does not wait for the 60 s TTL. |
+| Sign out, password change, user deletion | When a user's `token_version` goes up, the node publishes a `tv` event; other nodes reject the old access token at once (the 15 s TTL is only a last resort). |
+| Sign-in and second-factor attempt limits | In the `rate_counters` (`UNLOGGED`) table, per `(project, email)` and `(project, user)`; however 5 wrong attempts are spread across nodes, the 6th gets `429`. |
+| Per-project requests-per-second limit | In-process bucket; each node divides `QALA_PROJECT_RPS` by the number of live nodes, so the total stays roughly at the limit (if load is spread evenly). |
+| Background jobs, webhook delivery, scheduled jobs | Already used `SKIP LOCKED` and a leader lock; no change. |
+| Realtime | The change stream is read from the database; each node reads for its own subscribers. |
 
-Kanal bağlantısı koparsa düğüm, aradaki olayları kaçırmış olabileceği için önbelleğinin tamamını boşaltır ve
-yeniden bağlanır (geri çekilmeyle, en çok 30 sn).
+If the channel connection drops, the node empties its whole cache, since it may have missed events in between,
+and reconnects (with backoff, at most 30 s).
 
-## Düğümler
+## Nodes
 
-Her `qala serve` başlarken bir kimlik alır (`HOSTNAME` ya da `qala` adıyla) ve 10 sn'de bir `nodes` tablosuna
-kalp atışı yazar; 30 sn sessiz kalan düğüm canlı sayılmaz, bir saat sessiz kalan kayıt silinir. Düzgün
-kapanışta (Ctrl-C / SIGINT) kayıt hemen silinir.
+Each `qala serve` takes an identity at startup (from `HOSTNAME`, or the name `qala`) and writes a heartbeat to the
+`nodes` table every 10 s; a node silent for 30 s is not counted as live, and a record silent for an hour is
+deleted. On a clean shutdown (Ctrl-C / SIGINT) the record is deleted at once.
 
 ```sh
 qala nodes
 ```
 
-## Paylaşılmayanlar
+## What is not shared
 
-- **IP başına istek sınırı** düğüm başınadır. Saldırgan istekleri düğümlere yayarsa sınır düğüm sayısı kadar
-  gevşer; asıl koruma e-posta / kullanıcı başına ortak sayaçtır.
-- **Storage (yerel disk):** dosyalar sunucunun diskinde. Çok düğümde depolama dizini paylaşılan bir dosya
-  sisteminde (NFS, EFS vb.) olmalı ya da Storage tek düğüme yönlendirilmeli. S3 uyumlu arka uç henüz yok.
-- **Eklenti modül önbelleği** düğüm başına; modül değişince özeti değiştiği için eski önbellek kaydı kullanılmaz.
+- **Per-IP request limits** are per node. If an attacker spreads requests across nodes, the limit loosens by the
+  number of nodes; the real protection is the shared per-email / per-user counter.
+- **Storage (local disk):** files are on the server's disk. With several nodes, the storage directory must be on a
+  shared file system (NFS, EFS, etc.) or Storage must be routed to a single node. There is no S3-compatible
+  backend yet.
+- **Plugin module cache** is per node; when a module changes its digest changes, so the old cache entry is not
+  used.
 
-## Kurulum
+## Setup
 
-`qala migrate`'ten sonra `qala_mgmt` olarak:
+After `qala migrate`, as `qala_mgmt`:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON nodes, rate_counters TO qala_app;
 ```
 
-`LISTEN` / `NOTIFY` için ek izin gerekmez. PgBouncer kullanılıyorsa `qala serve`'ün meta bağlantısı
-`transaction` havuz modunda `LISTEN` tutamaz: `QALA_META_URL` doğrudan Postgres'e ya da `session` modundaki
-bir havuza gitmeli.
+`LISTEN` / `NOTIFY` need no extra privileges. If PgBouncer is used, the meta connection of `qala serve` cannot hold
+`LISTEN` in `transaction` pool mode: `QALA_META_URL` must point directly at Postgres or at a pool in `session`
+mode.

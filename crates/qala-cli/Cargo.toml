@@ -1,6 +1,6 @@
 [package]
 name = "qala-cli"
-description = "qala komut satırı: serve, migrate, project, keys"
+description = "qala command line: serve, migrate, project, keys"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

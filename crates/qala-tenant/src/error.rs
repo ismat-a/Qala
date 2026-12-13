@@ -3,22 +3,22 @@ use qala_types::ProjectId;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TenantError {
-    #[error("proje meta'da yok: {0}")]
+    #[error("project not found in meta: {0}")]
     NotFound(ProjectId),
-    #[error("proje {project} bu işlem için uygun durumda değil: {status}")]
+    #[error("project {project} is not in a valid state for this operation: {status}")]
     WrongState {
         project: ProjectId,
         status: ProjectStatus,
     },
-    #[error("migration süre sınırını aştı; oturumu sonlandırıldı, değişiklikler geri alındı")]
+    #[error("migration exceeded the time limit; session terminated, changes rolled back")]
     MigrationTimeout,
-    #[error("hedef proje {0} boş değil (şema geçmişi var); kopya yeni bir projeye yapılır")]
+    #[error("target project {0} is not empty (it has schema history); copy into a new project")]
     BranchTargetNotEmpty(ProjectId),
-    #[error("yedek: {0}")]
+    #[error("backup: {0}")]
     Backup(String),
-    #[error("eklenti: {0}")]
+    #[error("extension: {0}")]
     Extension(String),
-    #[error("rastgele sayı üretilemedi")]
+    #[error("failed to generate random bytes")]
     Rng,
     #[error(transparent)]
     Db(#[from] DbError),

@@ -1,6 +1,6 @@
 [package]
 name = "qala-auth"
-description = "Parola (Argon2id), JWT (EdDSA), publishable API anahtarı, kayıt / giriş"
+description = "Passwords (Argon2id), JWT (EdDSA), publishable API keys, sign-up / sign-in"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,7 +1,8 @@
--- MCP yazma araçlarının iki adımlı onayı ve kaydı. Yazma aracı önce değişikliği kaydetmeden
--- dener (önizleme) ve tek kullanımlık bir onay kimliği döner; aynı kimlikle, aynı araç ve
--- argümanlarla, aynı çağıran 5 dakika içinde tekrar çağırırsa değişiklik uygulanır. `digest`
--- sunucuda araç adı + argümanlar + çağıranın kimliğinden hesaplanır; içerik saklanmaz.
+-- Two-step confirmation and audit log for MCP write tools. A write tool first tries the change
+-- without committing it (preview) and returns a single-use confirmation token; if the same caller
+-- calls again with that token, the same tool and arguments within 5 minutes, the change is
+-- applied. `digest` is computed on the server from tool name + arguments + caller identity; the
+-- content is not stored.
 CREATE TABLE IF NOT EXISTS qala.mcp_pending (
     token      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     digest     text NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
@@ -9,7 +10,7 @@ CREATE TABLE IF NOT EXISTS qala.mcp_pending (
 );
 CREATE INDEX IF NOT EXISTS mcp_pending_created ON qala.mcp_pending (created_at);
 
--- Uygulanan her MCP yazması: ne zaman, hangi araç, hangi tablo, kim, kaç satır. 1 yıl saklanır.
+-- Every applied MCP write: when, which tool, which table, who, how many rows. Kept for 1 year.
 CREATE TABLE IF NOT EXISTS qala.mcp_audit (
     id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     at       timestamptz NOT NULL DEFAULT now(),
@@ -37,8 +38,9 @@ BEGIN
 END
 $$;
 
--- Onayı harcar: kimlik var, özet aynı ve 5 dakikadan yeni ise true. Kimlik başka argümanlarla
--- gelse de silinir: kullanıcının gördüğü önizleme artık geçerli değildir, yenisi alınmalı.
+-- Spends a confirmation: true if the token exists, the digest matches and it is under 5 minutes
+-- old. The token is deleted even if it came with other arguments: the preview the user saw is no
+-- longer valid and a new one must be obtained.
 CREATE OR REPLACE FUNCTION qala.mcp_confirm_use(p_token uuid, p_digest text) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -52,7 +54,7 @@ BEGIN
 END
 $$;
 
--- Yazmayla aynı transaction'da çağrılır: yazma geri alınırsa kayıt da kalmaz.
+-- Called in the same transaction as the write: if the write rolls back, so does the log entry.
 CREATE OR REPLACE FUNCTION qala.mcp_audit_log(p_tool text, p_target text, p_caller text, p_rows integer)
 RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER

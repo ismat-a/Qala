@@ -1,12 +1,12 @@
-//! Qala'nın ortak tipleri. Bu crate IO yapmaz ve başka bir qala crate'ine bağlı değildir.
+//! Qala's shared types. This crate does no IO and depends on no other qala crate.
 //!
-//! Tasarım: "Tip sistemiyle güvenlik" bölümü (docs/design.md).
+//! Design: the "Security through the type system" section (docs/design.md).
 //!
-//! İki kurucu yalnızca belirli crate'lerden çağrılabilir. Rust'ta crate'ler arası
-//! görünürlük olmadığı için kurucular göze batan adlarla public'tir ve çağrıldıkları yer
-//! `qala-it` içindeki `restricted_constructors` testiyle denetlenir:
-//! - [`Ident::from_catalog`]: yalnızca `qala-db` şema önbelleği.
-//! - [`VerifiedClaims::from_verified_jwt`]: yalnızca `qala-auth` JWT doğrulayıcısı.
+//! Two constructors may only be called from specific crates. Rust has no cross-crate
+//! visibility, so these constructors are public with conspicuous names, and their call sites
+//! are checked by the `restricted_constructors` test in `qala-it`:
+//! - [`Ident::from_catalog`]: only the `qala-db` schema cache.
+//! - [`VerifiedClaims::from_verified_jwt`]: only the `qala-auth` JWT verifier.
 
 pub mod claims;
 pub mod error;

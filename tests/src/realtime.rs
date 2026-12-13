@@ -1,5 +1,5 @@
-//! Realtime uçtan uca: SSE akışı, RLS ile süzme, imleçle devam, silme olaylarının yalnızca
-//! `service`'e gitmesi.
+//! Realtime end to end: the SSE stream, filtering with RLS, resuming from a cursor, and delete
+//! events going only to `service`.
 
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ struct Ev {
     data: Value,
 }
 
-/// Akışı açar; `n` olay gelene kadar (en çok 10 sn) okur. `then` akış açıldıktan sonra çalışır.
+/// Opens the stream; reads until `n` events arrive (at most 10 s). `then` runs once it is open.
 async fn collect(
     app: &axum::Router,
     uri: &str,
@@ -123,8 +123,8 @@ async fn realtime_streams_visible_changes_only() {
             v["access_token"].as_str().unwrap().to_owned()
         }
     };
-    let ali = signup("ali@ornek.com").await;
-    let ayse = signup("ayse@ornek.com").await;
+    let alice = signup("alice@example.com").await;
+    let bob = signup("bob@example.com").await;
     let rest = format!("/p/{n}/v1/rest/notes");
     let add = |t: String, body: &'static str| {
         let (app, pk, rest) = (app.clone(), pk.clone(), rest.clone());
@@ -134,43 +134,43 @@ async fn realtime_streams_visible_changes_only() {
             v["id"].as_i64().unwrap()
         }
     };
-    let a = add(ali.clone(), "a").await; // olay 1
-    let b = add(ayse.clone(), "b").await; // olay 2
+    let a = add(alice.clone(), "a").await; // event 1
+    let b = add(bob.clone(), "b").await; // event 2
     let (s, _) = call(
         app,
         "PATCH",
         &format!("{rest}?id=eq.{a}"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         json!({"body": "a2"}),
     )
     .await; // 3
     assert_eq!(s, StatusCode::OK);
-    let c = add(ali.clone(), "c").await; // 4
+    let c = add(alice.clone(), "c").await; // 4
     let (s, _) = call(
         app,
         "DELETE",
         &format!("{rest}?id=eq.{c}"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         json!({}),
     )
     .await; // 5
     assert_eq!(s, StatusCode::OK);
 
     let rt = format!("/p/{n}/v1/realtime/notes");
-    // Ali: baştan oku; Ayşe'nin satırı, sonradan silinen c ve silme olayı görünmez.
-    // Akış açıkken eklenen satır da gelir.
-    let ali2 = ali.clone();
+    // Alice: read from the start; Bob's row, the later deleted c and the delete event are not
+    // visible. A row added while the stream is open arrives too.
+    let alice2 = alice.clone();
     let evs = collect(
         app,
         &format!("{rt}?after=0"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         None,
         3,
         async {
-            add(ali2, "canlı").await;
+            add(alice2, "live").await;
         },
     )
     .await;
@@ -183,17 +183,17 @@ async fn realtime_streams_visible_changes_only() {
         [
             ("insert".into(), json!("a2")),
             ("update".into(), json!("a2")),
-            ("insert".into(), json!("canlı")),
+            ("insert".into(), json!("live")),
         ]
     );
     assert_eq!(evs[0].data["pk"], a.to_string());
 
-    // Ayşe: Last-Event-ID ile 1'den sonrası; yalnızca kendi satırı.
+    // Bob: everything after 1 via Last-Event-ID; only their own row.
     let evs = collect(
         app,
         &rt,
         &pk,
-        Some(&ayse),
+        Some(&bob),
         Some(&evs[0].id.to_string()),
         1,
         async {},
@@ -202,21 +202,21 @@ async fn realtime_streams_visible_changes_only() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].data["pk"], b.to_string());
 
-    // service (gizli anahtar): her şey, silme olayı dahil (kaydı yok).
+    // service (secret key): everything, including the delete event (which has no record).
     let evs = collect(app, &format!("{rt}?after=0"), &sk, None, None, 5, async {}).await;
     let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["insert", "insert", "update", "delete", "insert"]);
     assert_eq!(evs[3].data, json!({"pk": c.to_string(), "record": null}));
 
-    // anon: tabloda yetkisi yok, Data API gibi 403.
+    // anon: no privileges on the table, 403 like the Data API.
     let (s, _) = call(app, "GET", &format!("{rt}?after=0"), &pk, None, json!({})).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    // Hatalar akış başlamadan: olmayan tablo 404, birincil anahtarsız tablo 400.
+    // Errors before the stream starts: a missing table is 404, a table without a primary key 400.
     let (s, _) = call(
         app,
         "GET",
-        &format!("/p/{n}/v1/realtime/yok"),
+        &format!("/p/{n}/v1/realtime/missing"),
         &sk,
         None,
         json!({}),

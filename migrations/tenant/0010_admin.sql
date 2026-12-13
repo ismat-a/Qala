@@ -1,5 +1,5 @@
--- Yönetim paneli için salt okunur görünümler; yalnızca gizli anahtar (`service`) çağırır.
--- `auth.users`'a doğrudan grant verilmez: parola özeti ve token sürümü dışarıda kalır.
+-- Read-only views for the admin panel; only the secret key (`service`) calls them.
+-- No direct grant on `auth.users`: the password hash and token version stay out of reach.
 
 CREATE OR REPLACE FUNCTION qala.admin_users(p_search text, p_limit integer, p_offset integer)
 RETURNS TABLE (id uuid, email text, created_at timestamptz, total bigint)
@@ -23,8 +23,8 @@ $$;
 REVOKE ALL ON FUNCTION qala.admin_user_count() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION qala.admin_user_count() TO {service};
 
--- `public` tabloları: tahmini satır, boyut, RLS durumu. Data API yalnızca RLS + FORCE RLS
--- tabloları açar; panel bunu gösterir.
+-- `public` tables: estimated rows, size, RLS state. The Data API exposes only RLS + FORCE RLS
+-- tables; the panel shows this.
 CREATE OR REPLACE FUNCTION qala.admin_tables()
 RETURNS TABLE (name text, rows_estimate bigint, size_bytes bigint, rls boolean, forced boolean)
 LANGUAGE sql STABLE SECURITY DEFINER

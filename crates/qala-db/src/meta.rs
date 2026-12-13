@@ -1,7 +1,7 @@
-//! Meta veritabanı (`qala_meta`): projelerin durumu ve şifreli bağlantı sırları.
+//! Meta database (`qala_meta`): project state and encrypted connection secrets.
 //!
-//! Bağlantı Qala'nın yönetim rolüyle açılır; proje rolleri bu veritabanına bağlanamaz
-//! (migration `PUBLIC CONNECT`'i kapatır).
+//! The connection is opened with Qala's admin role; project roles cannot connect to this
+//! database (a migration revokes `PUBLIC CONNECT`).
 
 use std::fmt;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::envelope::{MasterKeys, SealedSecret};
 use crate::error::DbError;
 
-/// `migrations/meta` derlemeye gömülüdür: tek binary, çalışma anında dosya gerekmez.
+/// `migrations/meta` is embedded at build time: one binary, no files needed at runtime.
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations/meta");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +24,8 @@ pub enum ProjectStatus {
     Provisioning,
     Warming,
     Active,
-    /// Geri dönüşüm kutusunda: API 410 döner, `restore` ile geri alınır; süresi dolunca
-    /// uzlaştırıcı silme akışına devreder.
+    /// In the recycle bin: the API returns 410, `restore` brings it back; when the time runs out
+    /// the reconciler hands it to the delete flow.
     SoftDeleted,
     Deleting,
     Deleted,
@@ -62,11 +62,11 @@ impl fmt::Display for ProjectStatus {
     }
 }
 
-/// Havuz açmak için gereken her şey, tek sorguda.
+/// Everything needed to open a pool, in one query.
 #[derive(Debug)]
 pub struct TenantCredentials {
     pub status: ProjectStatus,
-    /// Proje `provisioning` iken henüz olmayabilir.
+    /// May not exist yet while the project is `provisioning`.
     pub secret: Option<SealedSecret>,
 }
 
@@ -86,21 +86,21 @@ impl MetaDb {
         Self { pool }
     }
 
-    /// Bekleyen meta migration'larını uygular; uygulanmış olanları atlar.
+    /// Applies pending meta migrations; skips those already applied.
     pub async fn migrate(&self) -> Result<(), DbError> {
         MIGRATOR.run(&self.pool).await?;
         Ok(())
     }
 
-    /// Yeni proje kaydı (`provisioning`) ve kurulum işi, tek transaction'da (outbox): kayıt
-    /// varsa iş de vardır. Kimlik meta'dan gelir.
+    /// A new project record (`provisioning`) and its provision job, in one transaction (outbox):
+    /// if the record exists, so does the job. The id comes from meta.
     pub async fn create_project(&self, slug: &str) -> Result<ProjectId, DbError> {
         let mut tx = self.pool.begin().await?;
         let id: i64 = sqlx::query_scalar("INSERT INTO projects (slug) VALUES ($1) RETURNING id")
             .bind(slug)
             .fetch_one(&mut *tx)
             .await?;
-        let id = ProjectId::new(id).ok_or(DbError::Inconsistent("projects.id pozitif değil"))?;
+        let id = ProjectId::new(id).ok_or(DbError::Inconsistent("projects.id is not positive"))?;
         crate::ops::enqueue_in(&mut tx, crate::ops::OpKind::Provision, id).await?;
         tx.commit().await?;
         Ok(id)
@@ -114,7 +114,7 @@ impl MetaDb {
         row.map(|s| parse_status(&s)).transpose()
     }
 
-    /// Projenin tenant şema sürümü (meta'daki kayıt).
+    /// The project's tenant schema version (as recorded in meta).
     pub async fn schema_version(&self, id: ProjectId) -> Result<Option<i32>, DbError> {
         Ok(
             sqlx::query_scalar("SELECT schema_version FROM projects WHERE id = $1")
@@ -133,7 +133,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Durum yalnızca `from` içindeyse `to` olur. Değiştiyse `true`.
+    /// The status becomes `to` only if it is in `from`. `true` if it changed.
     pub async fn transition_status(
         &self,
         id: ProjectId,
@@ -152,7 +152,7 @@ impl MetaDb {
         Ok(done.rows_affected() == 1)
     }
 
-    /// MCP yazma araçları açık mı (varsayılan kapalı). Proje yoksa `false`.
+    /// Whether MCP write tools are enabled (off by default). `false` if the project does not exist.
     pub async fn project_mcp_writes(&self, id: ProjectId) -> Result<bool, DbError> {
         let row: Option<bool> = sqlx::query_scalar("SELECT mcp_writes FROM projects WHERE id = $1")
             .bind(id.get())
@@ -161,7 +161,7 @@ impl MetaDb {
         Ok(row.unwrap_or(false))
     }
 
-    /// MCP yazma araçlarını açar / kapatır. Proje yoksa `false`.
+    /// Enables / disables MCP write tools. `false` if the project does not exist.
     pub async fn set_project_mcp_writes(&self, id: ProjectId, on: bool) -> Result<bool, DbError> {
         let r =
             sqlx::query("UPDATE projects SET mcp_writes = $2, updated_at = now() WHERE id = $1")
@@ -172,7 +172,7 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Projeye özel CORS listesi; liste atanmamışsa veya proje yoksa `None`.
+    /// The project's own CORS list; `None` if no list is set or the project does not exist.
     pub async fn project_cors_origins(
         &self,
         id: ProjectId,
@@ -185,7 +185,7 @@ impl MetaDb {
         Ok(row.flatten())
     }
 
-    /// Listeyi yazar (`None`: genel ayara döner). Proje yoksa `false`.
+    /// Writes the list (`None`: back to the global setting). `false` if the project does not exist.
     pub async fn set_project_cors_origins(
         &self,
         id: ProjectId,
@@ -200,8 +200,8 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Sır yoksa yazar, varsa dokunmaz. Eşzamanlı provisioning çalışmaları böylece tek
-    /// şifrede buluşur. Yazdıysa `true`.
+    /// Writes the secret if missing and leaves it alone otherwise, so concurrent provisioning runs
+    /// agree on one password. `true` if it wrote.
     pub async fn insert_login_secret_if_absent(
         &self,
         id: ProjectId,
@@ -229,7 +229,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Proje yoksa `None`.
+    /// `None` if the project does not exist.
     pub async fn tenant_credentials(
         &self,
         id: ProjectId,
@@ -260,7 +260,7 @@ impl MetaDb {
         }))
     }
 
-    /// Yeni anahtarın özetini kaydeder. `kind`: `pk` veya `sk`; `ttl` verilirse süreli.
+    /// Stores the digest of a new key. `kind`: `pk` or `sk`; with `ttl` it expires.
     pub async fn insert_api_key(
         &self,
         id: ProjectId,
@@ -281,7 +281,7 @@ impl MetaDb {
         Ok(ApiKeyId::from_uuid(key))
     }
 
-    /// Anahtarı iptal eder; anahtar yok veya zaten iptal edilmişse `false`.
+    /// Revokes the key; `false` if the key does not exist or is already revoked.
     pub async fn revoke_api_key(&self, hash: &TokenHash) -> Result<bool, DbError> {
         let r = sqlx::query(
             "UPDATE api_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
@@ -292,7 +292,7 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Anahtarı kimliğiyle iptal eder (anahtarın kendisi kaybolmuşsa).
+    /// Revokes a key by id (if the key itself has been lost).
     pub async fn revoke_api_key_id(&self, id: ApiKeyId) -> Result<bool, DbError> {
         let r = sqlx::query(
             "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
@@ -303,7 +303,7 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Geçerli (iptal edilmemiş, süresi dolmamış) anahtar; yoksa `None`.
+    /// A valid (not revoked, not expired) key; `None` otherwise.
     pub async fn api_key(&self, hash: &TokenHash) -> Result<Option<ApiKeyRecord>, DbError> {
         let row: Option<(Uuid, i64, String, Option<f64>)> = sqlx::query_as(
             "SELECT id, project_id, kind, EXTRACT(EPOCH FROM expires_at - now())::float8
@@ -326,9 +326,9 @@ impl MetaDb {
         .transpose()
     }
 
-    /// İptal edilmemiş anahtarın projesi; yoksa `None`.
-    /// Eski anahtarın yerine yenisini yazar; eski anahtar `overlap` sonra düşer (daha önce
-    /// düşecekse o an kalır). Eski anahtar geçerli değilse `None`.
+    /// The project of the unrevoked key; `None` otherwise.
+    /// Writes the new key in place of the old one; the old key expires after `overlap` (or keeps
+    /// its earlier expiry if sooner). `None` if the old key is not valid.
     pub async fn rotate_api_key(
         &self,
         old: &TokenHash,
@@ -363,7 +363,7 @@ impl MetaDb {
         Ok(Some(ApiKeyId::from_uuid(id)))
     }
 
-    /// Projenin anahtarları, en yeni önce (iptal edilenler dahil).
+    /// The project's keys, newest first (revoked ones included).
     pub async fn list_api_keys(&self, project: ProjectId) -> Result<Vec<ApiKeyInfo>, DbError> {
         let rows: Vec<ApiKeyRow> = sqlx::query_as(
             "SELECT id, kind, EXTRACT(EPOCH FROM created_at)::int8,
@@ -389,7 +389,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Kullanılan anahtarların `last_used_at`'ını topluca yazar (istek başına yazma yok).
+    /// Writes `last_used_at` for used keys in bulk (no write per request).
     pub async fn touch_api_keys(&self, ids: &[ApiKeyId]) -> Result<(), DbError> {
         if ids.is_empty() {
             return Ok(());
@@ -402,7 +402,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Kullanım sayaçlarını bugünün (UTC) satırlarına ekler.
+    /// Adds usage counters to today's (UTC) rows.
     pub async fn add_usage(&self, rows: &[(ProjectId, &'static str, i64)]) -> Result<(), DbError> {
         if rows.is_empty() {
             return Ok(());
@@ -410,7 +410,8 @@ impl MetaDb {
         let projects: Vec<i64> = rows.iter().map(|r| r.0.get()).collect();
         let metrics: Vec<&str> = rows.iter().map(|r| r.1).collect();
         let counts: Vec<i64> = rows.iter().map(|r| r.2).collect();
-        // Silinmiş projenin sayacı sessizce düşer (JOIN), FK hatası tüm partiyi kaybettirmez.
+        // A deleted project's counter is silently dropped (JOIN), so an FK error does not lose the
+        // whole batch.
         sqlx::query(
             "INSERT INTO usage_daily (project_id, day, metric, count)
              SELECT u.p, (now() AT TIME ZONE 'UTC')::date, u.m, u.c
@@ -427,7 +428,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Son `days` günün sayaçları, yeniden eskiye: (gün `YYYY-MM-DD`, metrik, sayı).
+    /// Counters for the last `days` days, newest first: (day `YYYY-MM-DD`, metric, count).
     pub async fn usage(
         &self,
         project: ProjectId,
@@ -444,8 +445,8 @@ impl MetaDb {
         .await?)
     }
 
-    /// Idempotency kaydını alır. Yeni kayıt (veya 24 saati geçmiş ya da kirası 60 sn önce
-    /// dolmuş eski kayıt) yazıldıysa `Begun`; yoksa mevcut kaydın durumu.
+    /// Claims the idempotency record. `Begun` if a new record was written (or an old one older
+    /// than 24 hours or whose lease expired 60 s ago); otherwise the existing record's state.
     pub async fn idempotency_begin(
         &self,
         project: ProjectId,
@@ -484,7 +485,7 @@ impl MetaDb {
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
-            // arada süpürüldü: bir sonraki deneme yeniden yazar
+            // swept in between: the next attempt writes it again
             None => Idempotency::InFlight,
             Some((f, _, _)) if f != fingerprint => Idempotency::Mismatch,
             Some((_, Some(status), Some(body))) => Idempotency::Done { status, body },
@@ -492,7 +493,7 @@ impl MetaDb {
         })
     }
 
-    /// Başarılı isteğin yanıtını yazar.
+    /// Stores the response of a successful request.
     pub async fn idempotency_finish(
         &self,
         project: ProjectId,
@@ -515,7 +516,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// İstek hatayla bittiyse kaydı siler: istemci aynı anahtarla yeniden deneyebilir.
+    /// Deletes the record if the request failed: the client can retry with the same key.
     pub async fn idempotency_abort(
         &self,
         project: ProjectId,
@@ -534,7 +535,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// 24 saati geçen kayıtları siler (en çok `limit`). Silinen sayısı.
+    /// Deletes records older than 24 hours (at most `limit`). Returns the number deleted.
     pub async fn delete_expired_idempotency(&self, limit: i64) -> Result<u64, DbError> {
         let r = sqlx::query(
             "DELETE FROM idempotency_keys WHERE ctid = ANY (ARRAY(
@@ -547,9 +548,9 @@ impl MetaDb {
         Ok(r.rows_affected())
     }
 
-    /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler). `family`:
-    /// oturum kimliği; döndürmede eski token'ınki, yeni girişte yeni bir kimlik. `started_at`:
-    /// oturumun başladığı an (unix sn), yeni oturumda `None`.
+    /// Stores the digest of a new refresh token (periodic maintenance deletes expired ones).
+    /// `family`: session id; the old token's on rotation, a new id on a new sign-in.
+    /// `started_at`: when the session started (unix s), `None` for a new session.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_refresh_token(
         &self,
@@ -579,7 +580,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Token'ı tek seferlik kullanır. Yok, süresi dolmuş veya daha önce kullanılmışsa `None`.
+    /// Uses the token once. `None` if missing, expired or already used.
     pub async fn consume_refresh_token(
         &self,
         project: ProjectId,
@@ -598,7 +599,7 @@ impl MetaDb {
         Ok(row.map(RefreshToken::from))
     }
 
-    /// Süresi dolmamış token (kullanılmış olsa da). Süresi dolmuş token kimsenin oturumunu kapatamaz.
+    /// An unexpired token (even if used). An expired token cannot close anyone's session.
     pub async fn refresh_token(
         &self,
         project: ProjectId,
@@ -617,8 +618,9 @@ impl MetaDb {
         Ok(row.map(RefreshToken::from))
     }
 
-    /// Ailenin henüz kullanılmamış token'larını siler (tolerans penceresinde yeniden deneme: önceki
-    /// yanıtın taşıdığı halef geçersizleşir, ailede tek canlı token kalır). Silinen sayısı.
+    /// Deletes the family's unused tokens (retry within the grace window: the successor carried
+    /// by the earlier response is invalidated, leaving one live token in the family). Returns the
+    /// number deleted.
     pub async fn drop_unused_in_family(
         &self,
         project: ProjectId,
@@ -635,7 +637,7 @@ impl MetaDb {
         .rows_affected())
     }
 
-    /// Kullanıcının bir oturumunu (ailenin tüm token'larını) siler; oturum yoksa `false`.
+    /// Deletes one of the user's sessions (all tokens in the family); `false` if there is none.
     pub async fn revoke_session(
         &self,
         project: ProjectId,
@@ -655,7 +657,7 @@ impl MetaDb {
         Ok(n > 0)
     }
 
-    /// Kullanıcının açık oturumları (verilen nesilde, en yeni önce).
+    /// The user's open sessions (in the given generation, newest first).
     pub async fn list_sessions(
         &self,
         project: ProjectId,
@@ -688,8 +690,8 @@ impl MetaDb {
             .collect())
     }
 
-    /// Kullanıcının `below_version`'dan eski nesildeki refresh token'larını siler; arada açılmış
-    /// güncel oturumlar kalır.
+    /// Deletes the user's refresh tokens from generations older than `below_version`; current
+    /// sessions opened in the meantime remain.
     pub async fn revoke_refresh_tokens(
         &self,
         project: ProjectId,
@@ -708,7 +710,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Süresi dolmuş refresh token'lardan en çok `limit` tanesini siler; silinen sayı.
+    /// Deletes at most `limit` expired refresh tokens; returns the number deleted.
     pub async fn delete_expired_refresh_tokens(&self, limit: i64) -> Result<u64, DbError> {
         let r = sqlx::query(
             "DELETE FROM refresh_tokens WHERE token_hash IN
@@ -720,7 +722,7 @@ impl MetaDb {
         Ok(r.rows_affected())
     }
 
-    /// Projenin etkin imza anahtarı `(kid, şifreli özel anahtar)`.
+    /// The project's active signing key `(kid, encrypted private key)`.
     pub async fn signing_key(
         &self,
         id: ProjectId,
@@ -744,7 +746,8 @@ impl MetaDb {
         }))
     }
 
-    /// Etkin anahtar yoksa yazar; eşzamanlı ilk istekler `signing_key` ile aynı anahtarda buluşur.
+    /// Writes it if there is no active key; concurrent first requests agree on one key via
+    /// `signing_key`.
     pub async fn insert_signing_key_if_absent(
         &self,
         id: ProjectId,
@@ -766,8 +769,9 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Ana anahtar sürümü başına şifreli sır sayısı (`project_secrets` + `signing_keys`,
-    /// emekli imza anahtarları dahil, + `webhooks`, `mfa_totp`, `oauth_providers`), artan sürüm sırasıyla.
+    /// Number of encrypted secrets per master key version (`project_secrets` + `signing_keys`,
+    /// retired signing keys included, + `webhooks`, `mfa_totp`, `oauth_providers`), in ascending
+    /// version order.
     pub async fn master_key_usage(&self) -> Result<Vec<(i16, i64)>, DbError> {
         Ok(sqlx::query_as(
             "SELECT master_key_id, count(*) FROM (
@@ -787,14 +791,15 @@ impl MetaDb {
         .await?)
     }
 
-    /// Halkadaki eski sürümlerle sarılı tüm DEK'leri etkin anahtarla yeniden sarar; yeniden
-    /// sarılan satır sayısını döner. Şifreli sırlar değişmez.
+    /// Rewraps every DEK wrapped with an older version in the ring using the active key; returns
+    /// the number of rewrapped rows. The encrypted secrets do not change.
     ///
-    /// Her parti (en çok `batch` satır) kendi transaction'ında kilitlenir ve yazılır: yarıda
-    /// kesilirse her satır ya eski ya yeni anahtarla tutarlıdır, komut tekrar çalıştırılabilir.
-    /// Halkada olmayan sürümle sarılı satırlara dokunulmaz ([`Self::master_key_usage`] gösterir).
-    /// Bir satır çözülemezse (halkadaki eski anahtar yanlış, veri bozuk) iş o partide durur;
-    /// o partinin yazdıkları geri alınır, önceki partiler kalır.
+    /// Each batch (at most `batch` rows) is locked and written in its own transaction: if
+    /// interrupted, every row is consistent with either the old or the new key, and the command
+    /// can be run again. Rows wrapped with a version not in the ring are left alone
+    /// ([`Self::master_key_usage`] shows them). If a row cannot be decrypted (the old key in the
+    /// ring is wrong, the data is corrupt) the job stops at that batch; that batch's writes are
+    /// rolled back and earlier batches stay.
     pub async fn rewrap_master_keys(&self, keys: &MasterKeys, batch: i64) -> Result<u64, DbError> {
         let mut total = 0;
         for table in [
@@ -833,7 +838,7 @@ impl MetaDb {
             .await?;
         for (ctid, project, master_key_id, wrapped_dek, ciphertext) in &rows {
             let project = ProjectId::new(*project)
-                .ok_or(DbError::Inconsistent("proje kimliği pozitif değil"))?;
+                .ok_or(DbError::Inconsistent("project id is not positive"))?;
             let sealed = SealedSecret {
                 master_key_id: *master_key_id,
                 wrapped_dek: wrapped_dek.clone(),
@@ -842,9 +847,11 @@ impl MetaDb {
             let rewrapped = keys
                 .rewrap(project, &sealed)
                 .inspect_err(|e| {
-                    tracing::error!(%project, table = table.name, error = %e, "DEK yeniden sarılamadı");
+                    tracing::error!(%project, table = table.name, error = %e, "DEK rewrap failed");
                 })?
-                .ok_or(DbError::Inconsistent("etkin anahtardaki satır seçildi"))?;
+                .ok_or(DbError::Inconsistent(
+                    "selected a row already on the active key",
+                ))?;
             sqlx::query(table.update)
                 .bind(ctid)
                 .bind(rewrapped.master_key_id)
@@ -856,8 +863,9 @@ impl MetaDb {
         Ok(rows.len() as u64)
     }
 
-    /// Projenin migration kilidi (oturum düzeyinde advisory lock, `qala_meta`'da). Bağlantı
-    /// havuzdan koparılır: kilit, dönen bağlantı kapanınca (drop dahil) kendiliğinden bırakılır.
+    /// The project's migration lock (session-level advisory lock in `qala_meta`). The connection
+    /// is detached from the pool: the lock is released automatically when the returned
+    /// connection closes (drop included).
     pub async fn migration_lock(&self, id: ProjectId) -> Result<PgConnection, DbError> {
         let mut conn = self.pool.acquire().await?.detach();
         sqlx::query("SELECT pg_advisory_lock($1)")
@@ -876,17 +884,19 @@ impl MetaDb {
     }
 }
 
-/// Zarf şifreli sır tutan tablo; rotasyon yalnızca `master_key_id` ve `wrapped_dek`'i yazar.
-/// Satır, kilitli olduğu transaction içinde `ctid` ile bulunur (kilitliyken değişmez).
+/// A table holding envelope-encrypted secrets; rotation only writes `master_key_id` and
+/// `wrapped_dek`. A row is found by `ctid` inside the transaction that locks it (it does not
+/// change while locked).
 struct SealedTable {
     name: &'static str,
-    /// `$1`: eski sürümler, `$2`: parti boyu. Kolonlar: ctid, proje, sürüm, sarılı DEK, şifreli metin.
+    /// `$1`: old versions, `$2`: batch size. Columns: ctid, project, version, wrapped DEK,
+    /// ciphertext.
     select: &'static str,
-    /// `$1`: ctid, `$2`: yeni sürüm, `$3`: yeni sarılı DEK.
+    /// `$1`: ctid, `$2`: new version, `$3`: new wrapped DEK.
     update: &'static str,
 }
 
-/// ctid, proje, ana anahtar sürümü, sarılı DEK, şifreli metin.
+/// ctid, project, master key version, wrapped DEK, ciphertext.
 type SealedRow = (String, i64, i16, Vec<u8>, Vec<u8>);
 
 const PROJECT_SECRETS: SealedTable = SealedTable {
@@ -932,7 +942,9 @@ const OAUTH_SECRETS: SealedTable = SealedTable {
 };
 
 pub(crate) fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {
-    ProjectStatus::parse(s).ok_or(DbError::Inconsistent("projects.status bilinmeyen değer"))
+    ProjectStatus::parse(s).ok_or(DbError::Inconsistent(
+        "projects.status has an unknown value",
+    ))
 }
 
 #[cfg(test)]
@@ -957,16 +969,16 @@ mod tests {
 
 type RefreshRow = (Uuid, i32, Uuid, i64, Option<f64>);
 
-/// Refresh token satırı.
+/// A refresh token row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefreshToken {
     pub user: Uuid,
     pub token_version: i32,
-    /// Oturum kimliği.
+    /// Session id.
     pub family: Uuid,
-    /// Oturumun başladığı an (unix sn).
+    /// When the session started (unix s).
     pub started_at: i64,
-    /// Kullanıldıysa kaç saniye önce.
+    /// If used, how many seconds ago.
     pub used_secs_ago: Option<f64>,
 }
 
@@ -982,7 +994,7 @@ impl From<RefreshRow> for RefreshToken {
     }
 }
 
-/// Açık oturum (zamanlar unix sn).
+/// An open session (times in unix s).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: Uuid,
@@ -993,31 +1005,31 @@ pub struct SessionInfo {
 
 type ApiKeyRow = (Uuid, String, i64, Option<i64>, Option<i64>, Option<i64>);
 
-/// Geçerli API anahtarı.
+/// A valid API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyRecord {
     pub id: ApiKeyId,
     pub project: ProjectId,
-    /// `pk` veya `sk`.
+    /// `pk` or `sk`.
     pub kind: String,
-    /// Süreliyse kalan süre.
+    /// Time left, if it expires.
     pub expires_in: Option<Duration>,
 }
 
-/// `idempotency_begin` sonucu.
+/// Result of `idempotency_begin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Idempotency {
-    /// Kayıt bu isteğe ait; işlenip `finish` veya `abort` çağrılmalı.
+    /// The record belongs to this request; process it, then call `finish` or `abort`.
     Begun,
-    /// Aynı anahtar başka bir istekle (farklı gövde / yol) kullanılmış.
+    /// The same key was used with a different request (different body / path).
     Mismatch,
-    /// Aynı istek hâlâ işleniyor.
+    /// The same request is still being processed.
     InFlight,
-    /// Önceki yanıt.
+    /// The earlier response.
     Done { status: i16, body: String },
 }
 
-/// Anahtar listesi satırı (zamanlar unix sn).
+/// A key list row (times in unix s).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyInfo {
     pub id: ApiKeyId,

@@ -1,8 +1,8 @@
-//! TOTP faktörleri, kurtarma kodları ve ikinci adım bekleyen girişler (`qala_meta`).
+//! TOTP factors, recovery codes and sign-ins waiting for a second step (`qala_meta`).
 //!
-//! Kodun doğruluğunu `qala-auth` denetler; burada yalnızca kalıcı durum ve yarış güvenliği
-//! vardır: aynı adım ikinci kez kabul edilmez ([`MetaDb::accept_totp_step`]), kurtarma kodu ve
-//! bekleyen giriş birer kez tüketilir.
+//! `qala-auth` checks whether a code is correct; only persistent state and race safety live here:
+//! the same step is never accepted twice ([`MetaDb::accept_totp_step`]), and recovery codes and
+//! pending sign-ins are each consumed once.
 
 use qala_types::ProjectId;
 use qala_types::secret::TokenHash;
@@ -12,7 +12,7 @@ use crate::envelope::SealedSecret;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Kullanıcının TOTP faktörü.
+/// A user's TOTP factor.
 #[derive(Debug, Clone)]
 pub struct TotpFactor {
     pub secret: SealedSecret,
@@ -20,7 +20,7 @@ pub struct TotpFactor {
     pub last_step: i64,
 }
 
-/// İkinci adımı bekleyen giriş.
+/// A sign-in waiting for the second step.
 #[derive(Debug, Clone, Copy)]
 pub struct MfaChallenge {
     pub user: Uuid,
@@ -56,8 +56,8 @@ impl MetaDb {
         ))
     }
 
-    /// Onaylanmamış faktörü yazar (yarım kalmış önceki kaydın yerine). Onaylı faktör varsa
-    /// dokunmaz ve `false` döner.
+    /// Writes an unconfirmed factor (replacing an earlier unfinished one). If a confirmed factor
+    /// exists it is left alone and `false` is returned.
     pub async fn put_pending_totp(
         &self,
         project: ProjectId,
@@ -86,8 +86,8 @@ impl MetaDb {
         Ok(n == 1)
     }
 
-    /// Adımı kabul eder: yalnızca son kabul edilenden büyükse (aynı kod ya da daha eski kod
-    /// tekrar geçmez). `pending`: faktörün beklenen durumu (onaysız mı).
+    /// Accepts the step only if it is greater than the last accepted one (the same or an older
+    /// code is not accepted again). `pending`: the expected factor state (unconfirmed or not).
     pub async fn accept_totp_step(
         &self,
         project: ProjectId,
@@ -110,8 +110,8 @@ impl MetaDb {
         Ok(n == 1)
     }
 
-    /// Bekleyen faktörü onaylar ve kurtarma kodlarını (özetleri) yenileriyle değiştirir.
-    /// Faktör yoksa ya da zaten onaylıysa `false`.
+    /// Confirms the pending factor and replaces the recovery codes (their digests) with new ones.
+    /// `false` if there is no factor or it is already confirmed.
     pub async fn confirm_totp(
         &self,
         project: ProjectId,
@@ -150,7 +150,7 @@ impl MetaDb {
         Ok(true)
     }
 
-    /// Kullanılmamış kurtarma kodunu tüketir.
+    /// Consumes an unused recovery code.
     pub async fn use_recovery_code(
         &self,
         project: ProjectId,
@@ -185,7 +185,7 @@ impl MetaDb {
         .await?)
     }
 
-    /// Faktörü ve kurtarma kodlarını siler (kullanıcının kendisi ya da `qala auth mfa-reset`).
+    /// Deletes the factor and recovery codes (by the user or via `qala auth mfa-reset`).
     pub async fn delete_totp(&self, project: ProjectId, user: Uuid) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let n = sqlx::query("DELETE FROM mfa_totp WHERE project_id = $1 AND user_id = $2")
@@ -230,8 +230,8 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Bekleyen girişi bir deneme düşerek okur. Süresi dolmuş, başka projenin ya da hakkı
-    /// bitmiş giriş `None` döner.
+    /// Reads the pending sign-in and uses up one attempt. An expired sign-in, one from another
+    /// project or one with no attempts left returns `None`.
     pub async fn attempt_mfa_challenge(
         &self,
         project: ProjectId,
@@ -254,7 +254,8 @@ impl MetaDb {
         }))
     }
 
-    /// Başarılı ikinci adımdan sonra girişi tüketir; başka istek önce tükettiyse `false`.
+    /// Consumes the sign-in after a successful second step; `false` if another request got there
+    /// first.
     pub async fn finish_mfa_challenge(&self, token: &TokenHash) -> Result<bool, DbError> {
         let n = sqlx::query("DELETE FROM mfa_challenges WHERE token_hash = $1")
             .bind(token.as_bytes().as_slice())

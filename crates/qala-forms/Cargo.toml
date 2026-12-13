@@ -1,6 +1,6 @@
 [package]
 name = "qala-forms"
-description = "Herkese açık formlar: alan tanımı, doğrulama, iş ispatı, içerik kontrolleri"
+description = "Public forms: field definitions, validation, proof of work, content checks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

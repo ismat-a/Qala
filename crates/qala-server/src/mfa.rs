@@ -1,8 +1,9 @@
-//! TOTP uçları (Faz 6): `GET /auth/mfa`, `POST /auth/mfa/totp` (kayıt), `POST
-//! /auth/mfa/totp/confirm`, `DELETE /auth/mfa/totp`. İkinci adımın kendisi
-//! `POST /auth/token?grant_type=mfa` ile yapılır (`lib.rs`).
+//! TOTP endpoints (Phase 6): `GET /auth/mfa`, `POST /auth/mfa/totp` (enrollment), `POST
+//! /auth/mfa/totp/confirm`, `DELETE /auth/mfa/totp`. The second step itself is done with
+//! `POST /auth/token?grant_type=mfa` (`lib.rs`).
 //!
-//! Hepsi oturum ister; kod deneyen uçlar parola uçları gibi IP sınırından geçer.
+//! All of them require a session; endpoints that try codes go through the IP limit, like the
+//! password endpoints.
 
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ struct Code {
 
 fn code(body: &Bytes) -> ApiResult<Code> {
     serde_json::from_slice(body)
-        .map_err(|_| ApiError::InvalidInput("gövde {\"code\"} olmalı".into()).into())
+        .map_err(|_| ApiError::InvalidInput("body must be {\"code\"}".into()).into())
 }
 
 #[derive(Serialize)]
@@ -91,9 +92,9 @@ struct MfaGrant {
     code: String,
 }
 
-/// `grant_type=mfa` gövdesi.
+/// `grant_type=mfa` body.
 pub(crate) fn grant(body: &Bytes) -> ApiResult<(String, String)> {
     let g: MfaGrant = serde_json::from_slice(body)
-        .map_err(|_| ApiError::InvalidInput("gövde {\"mfa_token\", \"code\"} olmalı".into()))?;
+        .map_err(|_| ApiError::InvalidInput("body must be {\"mfa_token\", \"code\"}".into()))?;
     Ok((g.mfa_token, g.code))
 }

@@ -1,4 +1,4 @@
-//! OAuth sağlayıcı ayarları, yönlendirme durumu ve tek kullanımlık giriş kodları (meta 0018).
+//! OAuth provider settings, redirect state and single-use sign-in codes (meta 0018).
 
 use qala_types::ProjectId;
 use serde_json::Value;
@@ -7,12 +7,12 @@ use uuid::Uuid;
 use crate::envelope::SealedSecret;
 use crate::{DbError, MetaDb};
 
-/// Yönlendirme durumu ömrü.
+/// Lifetime of the redirect state.
 pub const STATE_TTL_SECS: i64 = 600;
-/// Uygulamaya dönen kodun ömrü.
+/// Lifetime of the code returned to the app.
 pub const CODE_TTL_SECS: i64 = 120;
 
-/// Kayıtlı sağlayıcı (gizli anahtar mühürlü).
+/// A stored provider (client secret sealed).
 #[derive(Debug)]
 pub struct ProviderRow {
     pub name: String,
@@ -21,7 +21,7 @@ pub struct ProviderRow {
     pub enabled: bool,
 }
 
-/// Dönüşte tüketilen durum.
+/// State consumed on the callback.
 #[derive(Debug)]
 pub struct OAuthState {
     pub verifier: String,
@@ -155,7 +155,8 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Durumu siler ve döner; yoksa, süresi geçtiyse ya da başka proje / sağlayıcıya aitse `None`.
+    /// Deletes and returns the state; `None` if missing, expired or owned by another project or
+    /// provider.
     pub async fn take_oauth_state(
         &self,
         project: ProjectId,
@@ -197,7 +198,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Kodu tüketir (tek kullanımlık); kullanıcı kimliği.
+    /// Consumes the code (single use); returns the user id.
     pub async fn take_oauth_code(
         &self,
         project: ProjectId,
@@ -214,7 +215,7 @@ impl MetaDb {
         .await?)
     }
 
-    /// Süresi geçen durum ve kodlar (janitor).
+    /// Expired states and codes (janitor).
     pub async fn delete_expired_oauth(&self) -> Result<u64, DbError> {
         let a = sqlx::query("DELETE FROM oauth_states WHERE expires_at < now()")
             .execute(self.pool())

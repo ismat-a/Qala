@@ -1,13 +1,13 @@
-//! Passkey (WebAuthn Level 3) bağlı taraf doğrulaması, ağ ve veritabanı olmadan.
+//! Passkey (WebAuthn Level 3) relying party verification, without network or database.
 //!
-//! - Kayıt: `clientDataJSON` (tür, görev, origin) + `attestationObject` (`authData`: RP kimliği
-//!   özeti, bayraklar, kimlik bilgisi, COSE açık anahtarı). Onay belgesi (attestation)
-//!   doğrulanmaz: seçenekler `attestation: "none"` ister; cihaz modeli güveni gerekmez.
-//! - Giriş: imza `authData || SHA-256(clientDataJSON)` üzerinde, kayıtlı açık anahtarla.
-//!   Sayaç geriye giderse (kopyalanmış doğrulayıcı) reddedilir.
+//! - Registration: `clientDataJSON` (type, challenge, origin) + `attestationObject` (`authData`:
+//!   RP ID hash, flags, credential, COSE public key). The attestation statement is not
+//!   verified: the options ask for `attestation: "none"`; no trust in the device model is needed.
+//! - Sign-in: the signature over `authData || SHA-256(clientDataJSON)` is checked with the stored
+//!   public key. A counter that goes backwards (a cloned authenticator) is rejected.
 //!
-//! Algoritmalar: ES256 (-7), EdDSA / Ed25519 (-8), RS256 (-257). Görev (challenge) 32 bayt,
-//! tek kullanımlıktır; saklama ve süre çağırana aittir.
+//! Algorithms: ES256 (-7), EdDSA / Ed25519 (-8), RS256 (-257). The challenge is 32 bytes and
+//! single use; storing it and its expiry are up to the caller.
 
 mod cbor;
 #[cfg(feature = "soft-authenticator")]
@@ -36,9 +36,9 @@ const FLAG_AT: u8 = 0x40;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    #[error("bozuk veri: {0}")]
+    #[error("malformed data: {0}")]
     Malformed(&'static str),
-    #[error("doğrulanamadı: {0}")]
+    #[error("verification failed: {0}")]
     Rejected(&'static str),
 }
 
@@ -46,24 +46,24 @@ pub fn b64(b: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-/// base64url (dolgusuz; dolgulu da kabul edilir).
+/// base64url (unpadded; padded input is also accepted).
 pub fn unb64(s: &str) -> Result<Vec<u8>, Error> {
     URL_SAFE_NO_PAD
         .decode(s.trim_end_matches('='))
         .map_err(|_| Error::Malformed("base64url"))
 }
 
-/// Yeni 32 baytlık görev.
+/// A new 32-byte challenge.
 pub fn new_challenge() -> [u8; 32] {
     let mut c = [0u8; 32];
     SystemRandom::new()
         .fill(&mut c)
-        .expect("işletim sistemi rastgele sayı üreteci");
+        .expect("operating system random number generator");
     c
 }
 
-/// Bağlı taraf: `rp_id` alan adı (`example.com`), `origins` tam origin listesi
-/// (`https://app.example.com`). Origin, RP kimliğinin kendisi ya da alt alan adı olmalı.
+/// Relying party: `rp_id` is a domain name (`example.com`), `origins` a list of full origins
+/// (`https://app.example.com`). Each origin must be the RP ID itself or a subdomain of it.
 #[derive(Debug, Clone)]
 pub struct RelyingParty {
     pub id: String,
@@ -84,19 +84,21 @@ impl RelyingParty {
         };
         let id = id.to_ascii_lowercase();
         if !valid_host(&id) {
-            return Err(Error::Malformed("RP kimliği alan adı olmalı"));
+            return Err(Error::Malformed("RP ID must be a domain name"));
         }
         if origins.is_empty() {
-            return Err(Error::Malformed("en az bir origin gerekli"));
+            return Err(Error::Malformed("at least one origin is required"));
         }
         for o in &origins {
             let host = o
                 .strip_prefix("https://")
                 .or_else(|| o.strip_prefix("http://").filter(|_| id == "localhost"))
-                .ok_or(Error::Malformed("origin https:// olmalı (localhost hariç)"))?;
+                .ok_or(Error::Malformed(
+                    "origin must be https:// (except localhost)",
+                ))?;
             let host = host.split(':').next().unwrap_or_default();
             if host.contains('/') || !(host == id || host.ends_with(&format!(".{id}"))) {
-                return Err(Error::Malformed("origin RP kimliğinin alt alanı olmalı"));
+                return Err(Error::Malformed("origin must be a subdomain of the RP ID"));
             }
         }
         Ok(Self {
@@ -107,9 +109,9 @@ impl RelyingParty {
     }
 }
 
-/// Kayıt seçenekleri (`PublicKeyCredentialCreationOptionsJSON`; tarayıcıda
-/// `PublicKeyCredential.parseCreationOptionsFromJSON`). Keşfedilebilir anahtar ve kullanıcı
-/// doğrulaması istenir; `exclude`: kullanıcının var olan kimlik bilgileri.
+/// Registration options (`PublicKeyCredentialCreationOptionsJSON`; in the browser
+/// `PublicKeyCredential.parseCreationOptionsFromJSON`). A discoverable key and user verification
+/// are required; `exclude`: the user's existing credentials.
 pub fn creation_options(
     rp: &RelyingParty,
     challenge: &[u8],
@@ -130,8 +132,8 @@ pub fn creation_options(
     })
 }
 
-/// Giriş seçenekleri (`PublicKeyCredentialRequestOptionsJSON`). `allow` boşsa keşfedilebilir
-/// anahtarla (kullanıcı adı sormadan) giriş.
+/// Sign-in options (`PublicKeyCredentialRequestOptionsJSON`). If `allow` is empty, sign-in uses a
+/// discoverable key (without asking for a username).
 pub fn request_options(rp: &RelyingParty, challenge: &[u8], allow: &[Vec<u8>]) -> Json {
     json!({
         "rpId": rp.id,
@@ -161,18 +163,18 @@ fn check_client_data(
     let c: ClientData =
         serde_json::from_slice(raw).map_err(|_| Error::Malformed("clientDataJSON"))?;
     if c.ty != ty {
-        return Err(Error::Rejected("clientData türü"));
+        return Err(Error::Rejected("clientData type"));
     }
     let got = unb64(&c.challenge)?;
-    // Görev gizli değildir (istemciye gönderildi); sabit zamanlı karşılaştırma gerekmez.
+    // The challenge is not secret (it was sent to the client); no constant-time comparison needed.
     if got != challenge {
-        return Err(Error::Rejected("görev uyuşmuyor"));
+        return Err(Error::Rejected("challenge mismatch"));
     }
     if !rp.origins.contains(&c.origin) {
-        return Err(Error::Rejected("origin izinli değil"));
+        return Err(Error::Rejected("origin not allowed"));
     }
     if c.cross_origin == Some(true) {
-        return Err(Error::Rejected("çapraz origin çerçeve"));
+        return Err(Error::Rejected("cross-origin frame"));
     }
     Ok(())
 }
@@ -190,30 +192,30 @@ fn parse_auth_data<'a>(
     need_uv: bool,
 ) -> Result<AuthData<'a>, Error> {
     if a.len() < 37 {
-        return Err(Error::Malformed("authenticatorData kısa"));
+        return Err(Error::Malformed("authenticatorData too short"));
     }
     if digest(&SHA256, rp.id.as_bytes()).as_ref() != &a[..32] {
-        return Err(Error::Rejected("RP kimliği özeti uyuşmuyor"));
+        return Err(Error::Rejected("RP ID hash mismatch"));
     }
     let flags = a[32];
     if flags & FLAG_UP == 0 {
-        return Err(Error::Rejected("kullanıcı varlığı (UP) yok"));
+        return Err(Error::Rejected("user presence (UP) missing"));
     }
     if need_uv && flags & FLAG_UV == 0 {
-        return Err(Error::Rejected("kullanıcı doğrulaması (UV) yok"));
+        return Err(Error::Rejected("user verification (UV) missing"));
     }
     if flags & FLAG_BS != 0 && flags & FLAG_BE == 0 {
-        return Err(Error::Malformed("BS bayrağı BE olmadan"));
+        return Err(Error::Malformed("BS flag without BE"));
     }
     let sign_count = u32::from_be_bytes([a[33], a[34], a[35], a[36]]);
     let credential = if flags & FLAG_AT != 0 {
         let rest = &a[37..];
         if rest.len() < 18 {
-            return Err(Error::Malformed("kimlik bilgisi verisi kısa"));
+            return Err(Error::Malformed("credential data too short"));
         }
         let n = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
         if !(16..=1023).contains(&n) || rest.len() < 18 + n {
-            return Err(Error::Malformed("kimlik bilgisi kimliği"));
+            return Err(Error::Malformed("credential ID"));
         }
         let id = rest[18..18 + n].to_vec();
         let key_bytes = &rest[18 + n..];
@@ -229,7 +231,7 @@ fn parse_auth_data<'a>(
     })
 }
 
-/// COSE açık anahtarı (RFC 9053), doğrulama için çözülmüş.
+/// COSE public key (RFC 9053), decoded for verification.
 enum PublicKey {
     Es256(Vec<u8>),
     Ed25519(Vec<u8>),
@@ -248,14 +250,14 @@ fn parse_cose(bytes: &[u8]) -> Result<(i64, PublicKey), Error> {
     let key = match (alg, kty) {
         (ES256, Some(2)) => {
             if k.get_int(-1).and_then(cbor::Value::int) != Some(1) {
-                return Err(Error::Rejected("ES256 eğrisi P-256 değil"));
+                return Err(Error::Rejected("ES256 curve is not P-256"));
             }
             let (x, y) = (b(-2), b(-3));
             let (Some(x), Some(y)) = (x, y) else {
                 return Err(Error::Malformed("ES256 x / y"));
             };
             if x.len() != 32 || y.len() != 32 {
-                return Err(Error::Malformed("ES256 koordinat uzunluğu"));
+                return Err(Error::Malformed("ES256 coordinate length"));
             }
             let mut p = vec![4u8];
             p.extend(x);
@@ -264,7 +266,7 @@ fn parse_cose(bytes: &[u8]) -> Result<(i64, PublicKey), Error> {
         }
         (EDDSA, Some(1)) => {
             if k.get_int(-1).and_then(cbor::Value::int) != Some(6) {
-                return Err(Error::Rejected("EdDSA eğrisi Ed25519 değil"));
+                return Err(Error::Rejected("EdDSA curve is not Ed25519"));
             }
             let x = b(-2)
                 .filter(|x| x.len() == 32)
@@ -277,14 +279,14 @@ fn parse_cose(bytes: &[u8]) -> Result<(i64, PublicKey), Error> {
                 return Err(Error::Malformed("RS256 n / e"));
             };
             if n.len() < 256 {
-                return Err(Error::Rejected("RSA anahtarı 2048 bitten kısa"));
+                return Err(Error::Rejected("RSA key shorter than 2048 bits"));
             }
             PublicKey::Rs256 {
                 n: n.to_vec(),
                 e: e.to_vec(),
             }
         }
-        _ => return Err(Error::Rejected("desteklenmeyen algoritma")),
+        _ => return Err(Error::Rejected("unsupported algorithm")),
     };
     Ok((alg, key))
 }
@@ -301,23 +303,23 @@ fn verify_sig(key: &PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
             sig,
         ),
     };
-    ok.map_err(|_| Error::Rejected("imza geçersiz"))
+    ok.map_err(|_| Error::Rejected("invalid signature"))
 }
 
-/// Kayıtlı kimlik bilgisi.
+/// A stored credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credential {
     pub id: Vec<u8>,
-    /// COSE_Key baytları, olduğu gibi.
+    /// COSE_Key bytes, as is.
     pub public_key: Vec<u8>,
     pub alg: i64,
     pub sign_count: u32,
-    /// Yedeklenebilir (eşitlenen passkey) ve şu an yedekli.
+    /// Backup eligible (a synced passkey) and currently backed up.
     pub backup_eligible: bool,
     pub backed_up: bool,
 }
 
-/// `navigator.credentials.create()` sonucu (`toJSON()` biçimi): `id`, `response.clientDataJSON`,
+/// Result of `navigator.credentials.create()` (`toJSON()` form): `id`, `response.clientDataJSON`,
 /// `response.attestationObject` (base64url).
 pub fn verify_registration(
     rp: &RelyingParty,
@@ -326,7 +328,7 @@ pub fn verify_registration(
 ) -> Result<Credential, Error> {
     let s = |v: &Json, k: &str| v.get(k).and_then(Json::as_str).map(unb64);
     if response.get("type").and_then(Json::as_str) != Some("public-key") {
-        return Err(Error::Malformed("type public-key olmalı"));
+        return Err(Error::Malformed("type must be public-key"));
     }
     let r = response
         .get("response")
@@ -343,13 +345,11 @@ pub fn verify_registration(
         .and_then(cbor::Value::bytes)
         .ok_or(Error::Malformed("authData"))?;
     let a = parse_auth_data(auth, rp, true)?;
-    let (id, key) = a
-        .credential
-        .ok_or(Error::Malformed("kimlik bilgisi yok (AT)"))?;
+    let (id, key) = a.credential.ok_or(Error::Malformed("no credential (AT)"))?;
     if let Some(claimed) = s(response, "id")
         && claimed? != id
     {
-        return Err(Error::Rejected("kimlik bilgisi kimliği uyuşmuyor"));
+        return Err(Error::Rejected("credential ID mismatch"));
     }
     let (alg, _) = parse_cose(key)?;
     Ok(Credential {
@@ -362,7 +362,7 @@ pub fn verify_registration(
     })
 }
 
-/// Giriş yanıtından kimlik bilgisi kimliği ve (varsa) kullanıcı tutamacı; kaydı bulmak için.
+/// Credential ID and (if present) user handle from a sign-in response, to look up the record.
 pub fn assertion_ids(response: &Json) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
     let id = response
         .get("id")
@@ -378,14 +378,14 @@ pub fn assertion_ids(response: &Json) -> Result<(Vec<u8>, Option<Vec<u8>>), Erro
     Ok((id, handle))
 }
 
-/// Doğrulanmış giriş: yeni sayaç ve yedek durumu.
+/// A verified sign-in: the new counter and backup state.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Assertion {
     pub sign_count: u32,
     pub backed_up: bool,
 }
 
-/// `navigator.credentials.get()` sonucu (`toJSON()` biçimi). `stored`: kayıtlı kimlik bilgisi.
+/// Result of `navigator.credentials.get()` (`toJSON()` form). `stored`: the stored credential.
 pub fn verify_assertion(
     rp: &RelyingParty,
     challenge: &[u8],
@@ -394,7 +394,7 @@ pub fn verify_assertion(
 ) -> Result<Assertion, Error> {
     let (id, _) = assertion_ids(response)?;
     if id != stored.id {
-        return Err(Error::Rejected("kimlik bilgisi kimliği uyuşmuyor"));
+        return Err(Error::Rejected("credential ID mismatch"));
     }
     let r = response
         .get("response")
@@ -402,7 +402,7 @@ pub fn verify_assertion(
     let field = |k: &str| {
         r.get(k)
             .and_then(Json::as_str)
-            .ok_or(Error::Malformed("response alanı eksik"))
+            .ok_or(Error::Malformed("response field missing"))
             .and_then(unb64)
     };
     let client = field("clientDataJSON")?;
@@ -412,14 +412,14 @@ pub fn verify_assertion(
     let a = parse_auth_data(&auth, rp, true)?;
     let (alg, key) = parse_cose(&stored.public_key)?;
     if alg != stored.alg {
-        return Err(Error::Rejected("algoritma değişmiş"));
+        return Err(Error::Rejected("algorithm changed"));
     }
     let mut msg = auth.clone();
     msg.extend_from_slice(digest(&SHA256, &client).as_ref());
     verify_sig(&key, &msg, &sig)?;
-    // Sayaç kullanan doğrulayıcıda geriye gitmek kopyalanmış anahtar demektir.
+    // On an authenticator that uses a counter, going backwards means a cloned key.
     if (a.sign_count != 0 || stored.sign_count != 0) && a.sign_count <= stored.sign_count {
-        return Err(Error::Rejected("imza sayacı geriye gitti"));
+        return Err(Error::Rejected("signature counter went backwards"));
     }
     Ok(Assertion {
         sign_count: a.sign_count,

@@ -1,5 +1,5 @@
-//! İstek bağlamı. Bağlamın durumu (anon / oturumlu / servis) veritabanı rolünü belirler;
-//! rol hiçbir zaman istemcinin gönderdiği bir claim'den okunmaz.
+//! Request context. The context state (anon / signed in / service) decides the database role;
+//! the role is never read from a claim sent by the client.
 
 use qala_types::{ApiKeyId, ProjectId, ProjectRoles, RequestId, RoleName, UserId, VerifiedClaims};
 
@@ -9,27 +9,27 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Bağlam durumu. Mühürlüdür: başka crate kendi durumunu tanımlayıp
-/// keyfi bir role (ör. `service`) geçemez.
+/// Context state. It is sealed: another crate cannot define its own state and switch to an
+/// arbitrary role (e.g. `service`).
 pub trait RoleState: sealed::Sealed + Send + Sync {
-    /// Transaction'ın geçeceği rol.
+    /// The role the transaction switches to.
     fn role<'r>(&self, roles: &'r ProjectRoles) -> &'r RoleName;
-    /// `request.jwt.claims` değeri; `None` boş metin olarak yazılır. `auth.uid()` boş metni
-    /// jsonb'ye çevirmeden önce NULL'a indirger, bu yüzden NULL döner.
+    /// The `request.jwt.claims` value; `None` is written as empty text. `auth.uid()` turns empty
+    /// text into NULL before casting to jsonb, so it returns NULL.
     fn claims_json(&self) -> Option<String>;
 }
 
-/// `pk_` anahtarıyla gelen, oturumsuz istek.
+/// A request without a session, made with a `pk_` key.
 #[derive(Debug, Clone, Copy)]
 pub struct Anon;
 
-/// Geçerli JWT'si olan kullanıcı.
+/// A user with a valid JWT.
 #[derive(Debug, Clone)]
 pub struct Authed {
     claims: VerifiedClaims,
 }
 
-/// Doğrulanmış, kapsamlı `sk_` anahtarı. `BYPASSRLS` rolüne geçer.
+/// A verified, scoped `sk_` key. Switches to the `BYPASSRLS` role.
 #[derive(Debug, Clone)]
 pub struct Service {
     project: ProjectId,
@@ -37,8 +37,8 @@ pub struct Service {
 }
 
 impl Service {
-    /// **Yalnızca anahtar doğrulayıcısı (`qala-auth`) çağırır** (`qala-it` testi denetler),
-    /// anahtarın hash'i, projesi, kapsamı ve süresi doğrulandıktan sonra.
+    /// **Only the key verifier (`qala-auth`) calls this** (a `qala-it` test checks it), after the
+    /// key's hash, project, scope and expiry have been verified.
     pub fn from_verified_key(project: ProjectId, key: ApiKeyId) -> Self {
         Self { project, key }
     }
@@ -66,7 +66,7 @@ impl RoleState for Authed {
         roles.user()
     }
     fn claims_json(&self) -> Option<String> {
-        // `role` claim'i bilerek yazılmaz.
+        // The `role` claim is deliberately not written.
         Some(
             serde_json::json!({
                 "sub": self.claims.sub(),
@@ -87,7 +87,7 @@ impl RoleState for Service {
     }
 }
 
-/// Bir isteğin bağlamı. Kurucular proje eşleşmesini denetler.
+/// The context of a request. The constructors check that the project matches.
 #[derive(Debug, Clone)]
 pub struct Ctx<S: RoleState> {
     project: ProjectId,
@@ -106,7 +106,7 @@ impl Ctx<Anon> {
 }
 
 impl Ctx<Authed> {
-    /// Token başka projeye aitse reddedilir.
+    /// Rejected if the token belongs to another project.
     pub fn authed(project: ProjectId, claims: VerifiedClaims) -> Result<Self, DbError> {
         if claims.project() != project {
             return Err(DbError::ProjectMismatch {
@@ -131,7 +131,7 @@ impl Ctx<Authed> {
 }
 
 impl Ctx<Service> {
-    /// Anahtar başka projeye aitse reddedilir.
+    /// Rejected if the key belongs to another project.
     pub fn service(project: ProjectId, service: Service) -> Result<Self, DbError> {
         if service.project != project {
             return Err(DbError::ProjectMismatch {
@@ -148,7 +148,7 @@ impl Ctx<Service> {
 }
 
 impl<S: RoleState> Ctx<S> {
-    /// `application_name` olarak SQL'e taşınır (loglarda istekle eşleşme).
+    /// Carried to SQL as `application_name` (to match log lines with the request).
     pub fn with_request_id(mut self, id: RequestId) -> Self {
         self.request_id = Some(id);
         self

@@ -1,13 +1,13 @@
-//! Realtime (Faz 5, ilk dilim): `GET /p/{id}/v1/realtime/{tablo}`, Server-Sent Events.
+//! Realtime (Phase 5, first slice): `GET /p/{id}/v1/realtime/{table}`, Server-Sent Events.
 //!
-//! Kimlik Data API ile aynı (`apikey` + isteğe bağlı Bearer); satırlar dinleyicinin rolüyle,
-//! RLS altında okunur (`qala_db::realtime`). Olay: `id` günlük kimliği, `event` `insert` /
-//! `update` / `delete`, `data` `{"pk", "record"}`. Kopan istemci `Last-Event-ID` başlığıyla (veya
-//! `?after=`) kaldığı yerden devam eder; ikisi de yoksa yalnızca yeni değişiklikler gelir.
+//! Auth is the same as the Data API (`apikey` + optional Bearer); rows are read with the listener's
+//! role, under RLS (`qala_db::realtime`). Event: `id` is the log ID, `event` is `insert` /
+//! `update` / `delete`, `data` is `{"pk", "record"}`. A disconnected client resumes where it left
+//! off with the `Last-Event-ID` header (or `?after=`); without either, only new changes arrive.
 //!
-//! shortcut: dinleyici başına saniyede bir kısa sorgu (yoklama). NOTIFY ile yayma ve
-//! kanal yetkilendirmesi sonraki dilimde. Akış en çok `MAX_STREAM` sürer; token iptali en geç
-//! o zaman etkili olur, istemci yeniden bağlanır.
+//! shortcut: one short query per listener per second (polling). Fan-out via NOTIFY and channel
+//! authorization come in a later slice. A stream lasts at most `MAX_STREAM`; token revocation takes
+//! effect by then at the latest, and the client reconnects.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,10 +48,10 @@ pub(crate) async fn subscribe(
         .and_then(|v| v.to_str().ok())
         .map(|v| {
             v.parse::<i64>()
-                .map_err(|_| ApiError::InvalidInput("Last-Event-ID sayı olmalı".into()))
+                .map_err(|_| ApiError::InvalidInput("Last-Event-ID must be a number".into()))
         })
         .transpose()?;
-    // Tablo denetimi (404 / 400) akış başlamadan yapılır.
+    // The table check (404 / 400) runs before the stream starts.
     let head = with_caller!(&caller, |ctx| realtime::head(&pool, ctx, &table).await?);
     with_caller!(&caller, |ctx| realtime::changes(
         &pool, ctx, &table, head, 0, deletes
@@ -81,15 +81,15 @@ pub(crate) async fn subscribe(
                 Ok(batch) => {
                     let more = batch.cursor > cursor;
                     cursor = batch.cursor;
-                    // Kuyruk sondan tüketilir: ters sırada doldurulur.
+                    // The queue is consumed from the end, so it is filled in reverse order.
                     queue = batch.changes.iter().rev().map(event).collect();
                     if !more {
                         tokio::time::sleep(POLL).await;
                     }
                 }
                 Err(e) => {
-                    // Tablo kaldırıldı, yetki geri alındı vb.: akış biter, istemci yeniden dener.
-                    tracing::info!(error = %e, "realtime akışı kapandı");
+                    // Table dropped, grant revoked, etc.: the stream ends and the client retries.
+                    tracing::info!(error = %e, "realtime stream closed");
                     return None;
                 }
             }

@@ -1,7 +1,7 @@
-//! Veri API'si: tek tabloda filtreli okuma (keyset veya offset sayfalama), ekleme, güncelleme, silme.
-//! Değerler hiçbir zaman SQL metnine girmez: JSON parametresi `json_populate_record` ile
-//! tablonun satır tipine çevrilir, kolon adları yalnızca katalogdan gelen `Ident`'lerdir.
-//! Yanıt PostgreSQL'in ürettiği JSON metnidir; Rust ayrıştırmadan iletir.
+//! Data API: filtered reads on a single table (keyset or offset pagination), insert, update,
+//! delete. Values never enter the SQL text: the JSON parameter is converted to the table's row
+//! type with `json_populate_record`, and column names are only `Ident`s from the catalog.
+//! The response is JSON text produced by PostgreSQL; Rust passes it on without parsing.
 
 use std::borrow::Cow;
 
@@ -17,20 +17,20 @@ use crate::scoped_tx::ScopedTx;
 pub const DEFAULT_LIMIT: u32 = 100;
 pub const MAX_LIMIT: u32 = 1000;
 
-/// `?kolon=op.değer&order=kolon.desc,diğer&limit=n&offset=m` biçimindeki sorgu parametreleri.
+/// Query parameters of the form `?column=op.value&order=column.desc,other&limit=n&offset=m`.
 ///
-/// Sayfalama: büyük tablolarda `offset` yerine keyset (`order=id&id=gt.<son id>&limit=n`);
-/// `offset` atlanan satırları yine okur.
+/// Pagination: on large tables use keyset (`order=id&id=gt.<last id>&limit=n`) instead of
+/// `offset`; `offset` still reads the skipped rows.
 #[derive(Debug, Default)]
 pub struct Select {
     pub filters: Vec<Filter>,
-    /// `(kolon, azalan mı)`
+    /// `(column, descending)`
     pub order: Vec<(String, bool)>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
 
-/// Tek kolon koşulu. Değer metin olarak gelir, kolonun tipine PostgreSQL çevirir.
+/// A single column condition. The value arrives as text; PostgreSQL casts it to the column type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     pub column: String,
@@ -50,7 +50,7 @@ pub enum Op {
 }
 
 impl Op {
-    /// PostgREST biçimi: `eq.`, `neq.`, `gt.`, `gte.`, `lt.`, `lte.`, `is.null`, `not.is.null`.
+    /// PostgREST format: `eq.`, `neq.`, `gt.`, `gte.`, `lt.`, `lte.`, `is.null`, `not.is.null`.
     fn parse(v: &str) -> Option<Self> {
         if v == "is.null" {
             return Some(Self::IsNull);
@@ -71,7 +71,7 @@ impl Op {
         })
     }
 
-    /// `(SQL işleci, değer)`; değersiz işleçlerde değer `None`.
+    /// `(SQL operator, value)`; the value is `None` for operators without one.
     fn sql(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Eq(v) => ("=", Some(v)),
@@ -86,7 +86,7 @@ impl Op {
     }
 }
 
-/// Bir istekte en çok bu kadar filtre (her biri bir `json_populate_record` çağrısı).
+/// Maximum filters per request (each is one `json_populate_record` call).
 pub const MAX_FILTERS: usize = 32;
 
 impl Select {
@@ -99,21 +99,23 @@ impl Select {
                     let desc = match dir {
                         "asc" => false,
                         "desc" => true,
-                        _ => return Err(invalid("sıra yönü asc veya desc olmalı")),
+                        _ => return Err(invalid("sort direction must be asc or desc")),
                     };
                     s.order.push((col.to_owned(), desc));
                 }
             } else if k == "offset" {
-                s.offset = Some(v.parse().map_err(|_| invalid("offset sayı olmalı"))?);
+                s.offset = Some(v.parse().map_err(|_| invalid("offset must be a number"))?);
             } else if k == "limit" {
-                let n: u32 = v.parse().map_err(|_| invalid("limit sayı olmalı"))?;
+                let n: u32 = v.parse().map_err(|_| invalid("limit must be a number"))?;
                 s.limit = Some(n.clamp(1, MAX_LIMIT));
             } else {
                 let op = Op::parse(&v).ok_or_else(|| {
-                    invalid("filtre biçimi: kolon=eq|neq|gt|gte|lt|lte.değer, is.null, not.is.null")
+                    invalid(
+                        "filter format: column=eq|neq|gt|gte|lt|lte.value, is.null, not.is.null",
+                    )
                 })?;
                 if s.filters.len() == MAX_FILTERS {
-                    return Err(invalid("çok fazla filtre"));
+                    return Err(invalid("too many filters"));
                 }
                 s.filters.push(Filter { column: k, op });
             }
@@ -123,18 +125,18 @@ impl Select {
 }
 
 impl Select {
-    /// Yazma uçları yalnızca filtre alır: `limit` / `order` / `offset` sessizce yok sayılırsa
-    /// istemci tüm eşleşen satırları değiştirdiğini fark etmez.
+    /// Write endpoints accept filters only: if `limit` / `order` / `offset` were silently
+    /// ignored, the client would not notice that it changed every matching row.
     fn only_filters(&self) -> Result<(), DbError> {
         if self.limit.is_some() || self.offset.is_some() || !self.order.is_empty() {
             return Err(invalid(
-                "güncelleme ve silme yalnızca kolon filtresi alır (limit, order, offset yok)",
+                "update and delete only accept column filters (no limit, order, offset)",
             ));
         }
         Ok(())
     }
 
-    /// ` ORDER BY ...` (kolonlar katalogdan doğrulanır) veya boş metin.
+    /// ` ORDER BY ...` (columns are validated against the catalog) or empty text.
     fn order_sql(&self, t: &Table) -> Result<String, DbError> {
         let parts = self
             .order
@@ -158,12 +160,13 @@ fn invalid(msg: impl Into<Cow<'static, str>>) -> DbError {
 fn column<'t>(table: &'t Table, name: &str) -> Result<&'t Ident, DbError> {
     table
         .column(name)
-        .ok_or_else(|| invalid(format!("bilinmeyen kolon: {name}")))
+        .ok_or_else(|| invalid(format!("unknown column: {name}")))
 }
 
-/// Filtreler: JSON dizi parametresi (her filtrenin değeri kendi nesnesinde) ve
-/// `_t.kolon > (json_populate_record(NULL::tablo, $p -> i)).kolon` koşulları. Değer satır tipine
-/// PostgreSQL tarafından çevrilir; ifade sabit olduğu için indeksle eşleşir (keyset sayfalama).
+/// Filters: a JSON array parameter (each filter's value in its own object) and
+/// `_t.column > (json_populate_record(NULL::table, $p -> i)).column` conditions. PostgreSQL casts
+/// the value to the row type; the expression is constant, so it matches an index (keyset
+/// pagination).
 pub(crate) fn filters_sql(
     t: &Table,
     filters: &[Filter],
@@ -191,7 +194,8 @@ pub(crate) fn filters_sql(
     Ok((Value::Array(values), conds))
 }
 
-/// Bağlamın rolünün erişebildiği açık tablolar ve kolonları (MCP `list_tables`, şema kaynağı).
+/// Exposed tables and columns the context's role can access (MCP `list_tables`, schema
+/// resource).
 pub async fn tables<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -203,9 +207,10 @@ pub async fn tables<S: RoleState>(
     Ok(out)
 }
 
-/// Satırlar, JSON dizi metni olarak.
-// shortcut: satır sınırı var, yanıt bayt sınırı yok (büyük kolonlu 1000 satır tek JSON değeri olur);
-// büyük satırlı tablolar görülünce bayt bütçesi. PATCH / DELETE de eşleşen tüm satırları döndürür.
+/// Rows as JSON array text.
+// shortcut: there is a row limit but no response byte limit (1000 rows with large columns become
+// one JSON value); add a byte budget once tables with large rows show up. PATCH / DELETE also
+// return every matching row.
 pub async fn select<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -232,10 +237,10 @@ pub async fn select<S: RoleState>(
     Ok(rows)
 }
 
-/// Tek satır ekler; eklenen satır (RLS'in gösterdiği haliyle) JSON nesne metni olarak döner.
-/// `RETURNING` için rolün tabloda `SELECT` yetkisi ve politikası da olmalı.
-// Not: benzersizlik kısıtı RLS'ten bağımsız denetlenir; 409, gizli bir satırda değerin varlığını
-// gösterir. Hassas değerlerde benzersizlik sahiplik kolonuyla birlikte tanımlanmalı.
+/// Inserts one row; returns the inserted row (as visible under RLS) as JSON object text.
+/// For `RETURNING` the role also needs `SELECT` privilege and a policy on the table.
+// Note: unique constraints are checked independently of RLS; a 409 reveals that the value exists
+// in a hidden row. For sensitive values, define uniqueness together with the owner column.
 pub async fn insert<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -248,14 +253,16 @@ pub async fn insert<S: RoleState>(
     Ok(out)
 }
 
-/// [`insert`], açık transaction içinde (commit çağırana kalır).
+/// [`insert`] inside an open transaction (the caller commits).
 pub async fn insert_in(
     tx: &mut ScopedTx,
     table: &str,
     row: &Map<String, Value>,
 ) -> Result<String, DbError> {
     if row.is_empty() {
-        return Err(invalid("gövde en az bir kolon içeren JSON nesnesi olmalı"));
+        return Err(invalid(
+            "body must be a JSON object with at least one column",
+        ));
     }
     let t = exposed_table(tx, table).await?;
     let cols = row
@@ -277,8 +284,8 @@ pub async fn insert_in(
         .await?)
 }
 
-/// Filtreyi sağlayan satırları günceller; güncellenen satırlar JSON dizi metni olarak döner.
-/// Filtresiz çağrı reddedilir: yanlışlıkla tüm tabloyu ezmek istenmez.
+/// Updates the rows matching the filter; returns the updated rows as JSON array text.
+/// A call without a filter is rejected, so the whole table is not overwritten by mistake.
 pub async fn update<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -292,7 +299,7 @@ pub async fn update<S: RoleState>(
     Ok(out)
 }
 
-/// [`update`], açık transaction içinde (commit çağırana kalır).
+/// [`update`] inside an open transaction (the caller commits).
 pub async fn update_in(
     tx: &mut ScopedTx,
     table: &str,
@@ -300,11 +307,13 @@ pub async fn update_in(
     row: &Map<String, Value>,
 ) -> Result<String, DbError> {
     if row.is_empty() {
-        return Err(invalid("gövde en az bir kolon içeren JSON nesnesi olmalı"));
+        return Err(invalid(
+            "body must be a JSON object with at least one column",
+        ));
     }
     q.only_filters()?;
     if q.filters.is_empty() {
-        return Err(invalid("güncelleme için en az bir filtre gerekli"));
+        return Err(invalid("update requires at least one filter"));
     }
     let t = exposed_table(tx, table).await?;
     let sets = row
@@ -329,7 +338,7 @@ pub async fn update_in(
         .await?)
 }
 
-/// Filtreyi sağlayan satırları siler; silinen satırlar JSON dizi metni olarak döner.
+/// Deletes the rows matching the filter; returns the deleted rows as JSON array text.
 pub async fn delete<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -342,11 +351,11 @@ pub async fn delete<S: RoleState>(
     Ok(out)
 }
 
-/// [`delete`], açık transaction içinde (commit çağırana kalır).
+/// [`delete`] inside an open transaction (the caller commits).
 pub async fn delete_in(tx: &mut ScopedTx, table: &str, q: &Select) -> Result<String, DbError> {
     q.only_filters()?;
     if q.filters.is_empty() {
-        return Err(invalid("silme için en az bir filtre gerekli"));
+        return Err(invalid("delete requires at least one filter"));
     }
     let t = exposed_table(tx, table).await?;
     let (filter, conds) = filters_sql(&t, &q.filters, 1)?;

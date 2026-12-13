@@ -1,7 +1,8 @@
-//! Access token: yalnızca EdDSA (Ed25519), `kid` zorunlu, `aud` = proje.
+//! Access token: EdDSA (Ed25519) only, `kid` required, `aud` = project.
 //!
-//! Tek algoritma kabul edildiği için `alg: none` / algoritma karıştırma saldırıları
-//! yapısal olarak yoktur. Kripto `ring`'dedir; burada yalnızca JWS kompakt biçimi var.
+//! Only one algorithm is accepted, so `alg: none` / algorithm confusion attacks are
+//! structurally impossible. The crypto lives in `ring`; this module only has the JWS
+//! compact format.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::AuthError;
 
-/// Access token ömrü (saniye).
+/// Access token lifetime (seconds).
 pub const ACCESS_TTL_SECS: i64 = 15 * 60;
 const MAX_TOKEN_LEN: usize = 4096;
 
@@ -34,12 +35,13 @@ struct Claims {
     tv: u32,
 }
 
-// shortcut: iss sunucu adresini içermiyor; harici JWKS doğrulaması (Faz 1 sonu) gelince `https://<host>/p/<id>`.
+// shortcut: iss does not contain the server address; once external JWKS verification lands
+// (end of Phase 1) it becomes `https://<host>/p/<id>`.
 fn issuer(project: ProjectId) -> String {
     format!("qala/p/{}", project.get())
 }
 
-/// Projenin imza anahtarı.
+/// The project's signing key.
 #[derive(Debug)]
 pub struct SigningKey {
     kid: KeyId,
@@ -47,21 +49,21 @@ pub struct SigningKey {
 }
 
 impl SigningKey {
-    /// Yeni anahtar: `(kid, PKCS#8)`. PKCS#8 zarf şifrelenip meta'ya yazılır.
+    /// New key: `(kid, PKCS#8)`. The PKCS#8 is envelope-encrypted and written to meta.
     pub fn generate() -> Result<(KeyId, Vec<u8>), AuthError> {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|_| AuthError::Internal("Ed25519 anahtarı üretilemedi"))?;
+            .map_err(|_| AuthError::Internal("failed to generate Ed25519 key"))?;
         let mut kid = [0u8; 9];
         rng.fill(&mut kid)
-            .map_err(|_| AuthError::Internal("rastgele kid üretilemedi"))?;
+            .map_err(|_| AuthError::Internal("failed to generate random kid"))?;
         let kid = KeyId::parse(&URL_SAFE_NO_PAD.encode(kid)).ok_or(AuthError::Internal("kid"))?;
         Ok((kid, pkcs8.as_ref().to_vec()))
     }
 
     pub fn from_pkcs8(kid: KeyId, pkcs8: &[u8]) -> Result<Self, AuthError> {
         let pair = Ed25519KeyPair::from_pkcs8(pkcs8)
-            .map_err(|_| AuthError::Internal("imza anahtarı okunamadı"))?;
+            .map_err(|_| AuthError::Internal("failed to read signing key"))?;
         Ok(Self { kid, pair })
     }
 
@@ -69,7 +71,7 @@ impl SigningKey {
         &self.kid
     }
 
-    /// Açık anahtar, JWK (RFC 8037) biçiminde: harici servisler token'ı bununla doğrular.
+    /// Public key in JWK (RFC 8037) form: external services verify tokens with it.
     pub fn public_jwk(&self) -> serde_json::Value {
         serde_json::json!({
             "kty": "OKP",
@@ -100,7 +102,7 @@ impl SigningKey {
         format!("{input}.{sig}")
     }
 
-    /// İmza, `alg`, `kid`, `iss`, `aud == project` ve `exp` denetlenir.
+    /// Checks the signature, `alg`, `kid`, `iss`, `aud == project` and `exp`.
     pub fn verify(
         &self,
         token: &str,
@@ -146,7 +148,7 @@ impl SigningKey {
 }
 
 fn b64_json(v: &impl Serialize) -> String {
-    URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).expect("sabit yapı JSON'a yazılır"))
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).expect("fixed struct serializes to JSON"))
 }
 
 #[cfg(test)]
@@ -181,18 +183,18 @@ mod tests {
         assert!(k.verify(&t, pid(2), NOW).is_err());
         let later = UnixTime::from_secs(NOW.as_secs() + ACCESS_TTL_SECS);
         assert!(k.verify(&t, pid(1), later).is_err());
-        // başka anahtarın imzası
+        // signature from another key
         assert!(key().verify(&t, pid(1), NOW).is_err());
 
         let (h, rest) = t.split_once('.').unwrap();
         let (p, s) = rest.split_once('.').unwrap();
-        // gövde değişirse imza tutmaz
+        // the signature fails if the payload changes
         let mut claims: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap();
         claims["sub"] = Uuid::from_u128(9).to_string().into();
         let forged = format!("{h}.{}.{s}", b64_json(&claims));
         assert!(k.verify(&forged, pid(1), NOW).is_err());
-        // alg: none, imzasız
+        // alg: none, unsigned
         let none = b64_json(&serde_json::json!({"alg": "none", "kid": k.kid().as_str()}));
         assert!(k.verify(&format!("{none}.{p}."), pid(1), NOW).is_err());
         assert!(k.verify(&format!("{h}.{p}"), pid(1), NOW).is_err());

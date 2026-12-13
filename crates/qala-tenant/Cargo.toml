@@ -1,6 +1,6 @@
 [package]
 name = "qala-tenant"
-description = "Rol ve veritabanı provisioning ve silme adımları"
+description = "Role and database provisioning and deletion steps"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,13 @@ workspace = true
 [dependencies]
 qala-types.workspace = true
 qala-db.workspace = true
-# Yönetim bağlantısı (küme yönetimi; tenant verisine ScopedTx ile gidilir)
+# Admin connection (cluster management; tenant data is accessed through ScopedTx)
 sqlx.workspace = true
 futures-util.workspace = true
 ring.workspace = true
 base64.workspace = true
 thiserror.workspace = true
-# Migration süre sınırı
+# Migration time limit
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true

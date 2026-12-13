@@ -1,4 +1,4 @@
-//! Storage uçtan uca: yükleme, indirme, listeleme, silme; erişim `storage.objects` RLS'iyle.
+//! Storage end to end: upload, download, listing, deletion; access via `storage.objects` RLS.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -54,7 +54,7 @@ async fn storage_follows_rls_and_limits() {
     let pk = st.key(p).await;
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let app = &st.app;
-    // Kullanıcı yalnızca `docs` bucket'ında kendi klasörüne (`<uid>/...`) yazar ve onu okur.
+    // A user only writes to and reads their own folder (`<uid>/...`) in the `docs` bucket.
     st.prov
         .run_user_sql(
             p,
@@ -87,12 +87,12 @@ async fn storage_follows_rls_and_limits() {
             )
         }
     };
-    let (ali, ali_id) = signup("ali@ornek.com").await;
-    let (ayse, _) = signup("ayse@ornek.com").await;
+    let (alice, alice_id) = signup("alice@example.com").await;
+    let (bob, _) = signup("bob@example.com").await;
     let base = format!("/p/{n}/v1/storage");
-    let own = format!("{base}/docs/{ali_id}/not.txt");
+    let own = format!("{base}/docs/{alice_id}/note.txt");
 
-    // Yükleme: anon yazamaz, Ayşe Ali'nin klasörüne yazamaz, Ali yazar.
+    // Upload: anon cannot write, Bob cannot write to Alice's folder, Alice can.
     let r = req(
         app,
         "PUT",
@@ -100,7 +100,7 @@ async fn storage_follows_rls_and_limits() {
         &pk,
         None,
         Some("text/plain"),
-        b"selam".to_vec(),
+        b"hello".to_vec(),
     )
     .await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
@@ -109,7 +109,7 @@ async fn storage_follows_rls_and_limits() {
         "PUT",
         &own,
         &pk,
-        Some(&ayse),
+        Some(&bob),
         Some("text/plain"),
         b"x".to_vec(),
     )
@@ -120,41 +120,41 @@ async fn storage_follows_rls_and_limits() {
         "PUT",
         &own,
         &pk,
-        Some(&ali),
+        Some(&alice),
         Some("text/plain"),
-        b"selam".to_vec(),
+        b"hello".to_vec(),
     )
     .await;
     assert_eq!(r.status(), StatusCode::CREATED);
     let row = json(r).await;
     assert_eq!(row["size"], 5);
-    assert_eq!(row["owner"], ali_id.as_str());
-    // Aynı ad: 409, üzerine yazılmaz.
-    let r = req(app, "PUT", &own, &pk, Some(&ali), None, b"yeni".to_vec()).await;
+    assert_eq!(row["owner"], alice_id.as_str());
+    // Same name: 409, no overwrite.
+    let r = req(app, "PUT", &own, &pk, Some(&alice), None, b"new".to_vec()).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
 
-    // İndirme: sahibi okur, başkası ve anon görmez (404, var olduğu sızmaz).
-    let r = req(app, "GET", &own, &pk, Some(&ali), None, vec![]).await;
+    // Download: the owner reads it, others and anon do not (404, existence does not leak).
+    let r = req(app, "GET", &own, &pk, Some(&alice), None, vec![]).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CONTENT_TYPE], "text/plain");
     assert_eq!(r.headers()[header::CACHE_CONTROL], "private, no-store");
     assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    assert_eq!(bytes(r).await, b"selam");
-    for bearer in [Some(ayse.as_str()), None] {
+    assert_eq!(bytes(r).await, b"hello");
+    for bearer in [Some(bob.as_str()), None] {
         let r = req(app, "GET", &own, &pk, bearer, None, vec![]).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
-    // Listeleme: herkes kendi görebildiğini görür.
-    let list = format!("{base}/docs?prefix={ali_id}/");
-    let v = json(req(app, "GET", &list, &pk, Some(&ali), None, vec![]).await).await;
+    // Listing: everyone sees what they are allowed to see.
+    let list = format!("{base}/docs?prefix={alice_id}/");
+    let v = json(req(app, "GET", &list, &pk, Some(&alice), None, vec![]).await).await;
     assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(v[0]["name"], format!("{ali_id}/not.txt"));
-    let v = json(req(app, "GET", &list, &pk, Some(&ayse), None, vec![]).await).await;
+    assert_eq!(v[0]["name"], format!("{alice_id}/note.txt"));
+    let v = json(req(app, "GET", &list, &pk, Some(&bob), None, vec![]).await).await;
     assert_eq!(v, json!([]));
 
-    // Herkese açık bucket'a gizli anahtar (service) yazar; anon okur, HTML indirme olarak gelir.
-    let page = format!("{base}/pub/sayfa.html");
+    // The secret key (service) writes to a public bucket; anon reads, HTML comes as a download.
+    let page = format!("{base}/pub/page.html");
     let r = req(
         app,
         "PUT",
@@ -170,7 +170,7 @@ async fn storage_follows_rls_and_limits() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CONTENT_DISPOSITION], "attachment");
     assert_eq!(r.headers()[header::CACHE_CONTROL], "public, max-age=60");
-    // anon herkese açık bucket'a yazamaz (INSERT politikası yok).
+    // anon cannot write to the public bucket (no INSERT policy).
     let r = req(
         app,
         "PUT",
@@ -183,17 +183,26 @@ async fn storage_follows_rls_and_limits() {
     .await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
-    // Sınırlar: bucket sınırı (4 bayt), sunucu sınırı, geçersiz ad, olmayan bucket.
-    let tiny = format!("{base}/tiny/{ali_id}/a.bin");
-    let r = req(app, "PUT", &tiny, &pk, Some(&ali), None, b"12345".to_vec()).await;
+    // Limits: the bucket limit (4 bytes), the server limit, an invalid name, a missing bucket.
+    let tiny = format!("{base}/tiny/{alice_id}/a.bin");
+    let r = req(
+        app,
+        "PUT",
+        &tiny,
+        &pk,
+        Some(&alice),
+        None,
+        b"12345".to_vec(),
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let big = vec![0u8; usize::try_from(STORAGE_MAX_BYTES).unwrap() + 1];
     let r = req(
         app,
         "PUT",
-        &format!("{base}/docs/{ali_id}/big"),
+        &format!("{base}/docs/{alice_id}/big"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         None,
         big,
     )
@@ -202,9 +211,9 @@ async fn storage_follows_rls_and_limits() {
     let r = req(
         app,
         "PUT",
-        &format!("{base}/docs/{ali_id}/../x"),
+        &format!("{base}/docs/{alice_id}/../x"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         None,
         vec![],
     )
@@ -213,16 +222,16 @@ async fn storage_follows_rls_and_limits() {
     let r = req(
         app,
         "PUT",
-        &format!("{base}/yok/{ali_id}/a"),
+        &format!("{base}/missing/{alice_id}/a"),
         &pk,
-        Some(&ali),
+        Some(&alice),
         None,
         vec![],
     )
     .await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 
-    // Diskte yalnızca kaydı olan iki dosya kalır (reddedilen yüklemeler temizlenir).
+    // Only the two files with rows remain on disk (rejected uploads are cleaned up).
     let dir = st.storage_dir.join(n.to_string());
     let files = |d: std::path::PathBuf| {
         std::fs::read_dir(d)
@@ -233,12 +242,12 @@ async fn storage_follows_rls_and_limits() {
     assert_eq!(files(dir.clone()), 2);
     assert_eq!(files(dir.join(".tmp")), 0);
 
-    // Silme: başkası silemez (404), sahibi siler, dosya diskten kalkar.
-    let r = req(app, "DELETE", &own, &pk, Some(&ayse), None, vec![]).await;
+    // Delete: others cannot (404), the owner can, and the file leaves the disk.
+    let r = req(app, "DELETE", &own, &pk, Some(&bob), None, vec![]).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    let r = req(app, "DELETE", &own, &pk, Some(&ali), None, vec![]).await;
+    let r = req(app, "DELETE", &own, &pk, Some(&alice), None, vec![]).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    let r = req(app, "GET", &own, &pk, Some(&ali), None, vec![]).await;
+    let r = req(app, "GET", &own, &pk, Some(&alice), None, vec![]).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(files(dir), 1);
     let _ = std::fs::remove_dir_all(&st.storage_dir);

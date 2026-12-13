@@ -1,4 +1,4 @@
-//! Ana anahtar rotasyonu: DEK'ler yeniden sarılır, sırlar değişmez, yeni anahtar tek başına yeter.
+//! Master key rotation: DEKs are rewrapped, secrets stay the same, the new key alone is enough.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,7 @@ async fn rotation_rewraps_every_secret_and_old_key_can_be_dropped() {
     let meta = TestMeta::create(&admin).await;
     let old = MasterKeys::single(key(1, 11));
 
-    // Gerçek proje: rotasyondan sonra yalnızca yeni anahtarla havuz açılabilmeli.
+    // A real project: after rotation a pool must open with the new key alone.
     let p = TestProject::create(&admin).await;
     meta.register(&p, ProjectStatus::Active, Some(&old)).await;
     let sk =
@@ -35,7 +35,7 @@ async fn rotation_rewraps_every_secret_and_old_key_can_be_dropped() {
         .await
         .unwrap();
 
-    // Parti sınırını aşmak için birkaç yalnızca-meta proje daha.
+    // A few more meta-only projects to exceed the batch size.
     let mut others = Vec::new();
     for _ in 0..4 {
         let id = next_project_id();
@@ -46,7 +46,7 @@ async fn rotation_rewraps_every_secret_and_old_key_can_be_dropped() {
         meta.put_secret(id, &s).await;
         others.push(id);
     }
-    // Halkada olmayan sürümle sarılı satır: dokunulmamalı.
+    // A row wrapped with a version not in the ring: must not be touched.
     let stray = next_project_id();
     meta.register_id(stray, ProjectStatus::Active).await;
     let stray_secret = envelope::seal_login_password(
@@ -62,10 +62,10 @@ async fn rotation_rewraps_every_secret_and_old_key_can_be_dropped() {
     let both = ring(vec![key(1, 11), key(2, 22)]);
     assert_eq!(meta.db.rewrap_master_keys(&both, 2).await.unwrap(), 6);
     assert_eq!(meta.db.master_key_usage().await.unwrap(), [(2, 6), (9, 1)]);
-    // tekrar çalıştırmak bir şey değiştirmez
+    // running it again changes nothing
     assert_eq!(meta.db.rewrap_master_keys(&both, 2).await.unwrap(), 0);
 
-    // Eski anahtar halkadan çıktı: her sır yalnızca yeni anahtarla çözülür.
+    // The old key left the ring: every secret decrypts with the new key alone.
     let new_only = Arc::new(MasterKeys::single(key(2, 22)));
     for id in &others {
         let sealed = meta
@@ -81,13 +81,16 @@ async fn rotation_rewraps_every_secret_and_old_key_can_be_dropped() {
     }
     let (kid, sk2) = meta.db.signing_key(p.id).await.unwrap().unwrap();
     assert_eq!(kid, "k1");
-    assert_eq!(sk2.ciphertext, sk.ciphertext, "sır yeniden şifrelenmez");
+    assert_eq!(
+        sk2.ciphertext, sk.ciphertext,
+        "the secret is not re-encrypted"
+    );
     assert_eq!(
         envelope::open_project_secret(&new_only, p.id, SecretPurpose::SigningKey, &sk2).unwrap(),
         b"pkcs8"
     );
 
-    // Gerçek bağlantı: havuz kaydı yeni anahtarla projenin login şifresini çözüp bağlanır.
+    // A real connection: the pool registry decrypts the login password with the new key.
     let reg = PoolRegistry::new(
         meta.db.clone(),
         new_only,
@@ -124,16 +127,16 @@ async fn wrong_old_key_stops_without_partial_batch() {
         .await;
     }
 
-    // Sürüm 1 diye yanlış anahtar yüklenmiş.
+    // The wrong key was loaded as version 1.
     let wrong = ring(vec![key(1, 12), key(2, 22)]);
     assert!(matches!(
         meta.db.rewrap_master_keys(&wrong, 10).await,
         Err(DbError::Crypto(CryptoError::Open))
     ));
-    // Parti geri alındı: hiçbir satır yarım kalmadı.
+    // The batch was rolled back: no row was left half done.
     assert_eq!(meta.db.master_key_usage().await.unwrap(), [(1, 3)]);
 
-    // Doğru anahtarla tekrar çalıştırılabilir.
+    // It can be rerun with the right key.
     let right = ring(vec![key(1, 11), key(2, 22)]);
     assert_eq!(meta.db.rewrap_master_keys(&right, 10).await.unwrap(), 3);
     assert_eq!(meta.db.master_key_usage().await.unwrap(), [(2, 3)]);

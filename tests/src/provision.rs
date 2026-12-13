@@ -1,5 +1,5 @@
-//! `qala-tenant` provisioning: tasarımdaki roller ve veritabanı, yönetim rolü superuser
-//! değilken; yeniden çalıştırma, yarım kalmış kurulumun düzelmesi, silme.
+//! `qala-tenant` provisioning: the designed roles and database while the management role is not
+//! a superuser; rerunning, repairing a half-finished setup, deletion.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +115,7 @@ async fn provision_follows_design_and_is_idempotent() {
     let env = Env::new(admin_or_skip!()).await;
     let (a, b) = (env.new_project().await, env.new_project().await);
     env.prov.provision(a).await.unwrap();
-    env.prov.provision(a).await.unwrap(); // aktif: hiçbir şey yapmaz
+    env.prov.provision(a).await.unwrap(); // active: does nothing
     env.prov.provision(b).await.unwrap();
     assert_eq!(
         env.meta.db.project_status(a).await.unwrap(),
@@ -124,7 +124,7 @@ async fn provision_follows_design_and_is_idempotent() {
 
     let mut c = env.admin_conn("postgres").await;
     let n = |s: &str| format!("p_{}_{s}", a.get());
-    // (ad, login, inherit, bağlantı limiti, bypassrls, superuser)
+    // (name, login, inherit, connection limit, bypassrls, superuser)
     assert_eq!(
         role_attrs(&mut c, a).await,
         vec![
@@ -139,7 +139,7 @@ async fn provision_follows_design_and_is_idempotent() {
         ]
     );
 
-    // üyelikler: login → anon/user/service; migrator → owner (INHERIT FALSE, SET TRUE)
+    // memberships: login → anon/user/service; migrator → owner (INHERIT FALSE, SET TRUE)
     let members: Vec<(String, String, bool, bool)> = sqlx::query_as(
         "SELECT r.rolname::text, m.rolname::text, am.inherit_option, am.set_option
          FROM pg_auth_members am
@@ -174,7 +174,7 @@ async fn provision_follows_design_and_is_idempotent() {
     );
     assert_eq!((members[3].2, members[3].3), (false, true));
 
-    // şifre sunucuya SCRAM doğrulayıcısı olarak gitti
+    // the password reached the server as a SCRAM verifier
     let rolpassword: String =
         sqlx::query_scalar("SELECT rolpassword FROM pg_authid WHERE rolname = $1")
             .bind(&login)
@@ -193,7 +193,7 @@ async fn provision_follows_design_and_is_idempotent() {
     assert!(!public_connect);
     c.close().await.unwrap();
 
-    // şema sahipleri
+    // schema owners
     let mut c = env.admin_conn(&db).await;
     let owners: Vec<(String, String)> = sqlx::query_as(
         "SELECT nspname::text, pg_get_userbyid(nspowner)::text FROM pg_namespace
@@ -214,7 +214,7 @@ async fn provision_follows_design_and_is_idempotent() {
     );
     c.close().await.unwrap();
 
-    // uçtan uca: kayıt meta'daki sırla havuzu açar
+    // end to end: the registry opens the pool with the secret from meta
     let reg = PoolRegistry::new(
         env.meta.db.clone(),
         env.master.clone(),
@@ -236,11 +236,11 @@ async fn provision_follows_design_and_is_idempotent() {
     assert_eq!(
         code(r).as_deref(),
         Some("42501"),
-        "anon public'te tablo açamaz"
+        "anon cannot create a table in public"
     );
     drop(tx);
 
-    // claim'siz bağlamlarda auth.uid() hata değil NULL döner (fail-closed)
+    // without claims, auth.uid() returns NULL rather than an error (fail-closed)
     let key = Service::from_verified_key(a, ApiKeyId::from_uuid(Uuid::from_u128(9)));
     let mut anon_tx = pool.begin(&Ctx::anon(a)).await.unwrap();
     let mut svc_tx = pool.begin(&Ctx::service(a, key).unwrap()).await.unwrap();
@@ -271,7 +271,7 @@ async fn provision_follows_design_and_is_idempotent() {
     drop(pool);
     reg.evict(a).await;
 
-    // login rolü owner / system'e geçemez
+    // the login role cannot switch to owner / system
     let pw = env.password(a).await;
     let mut lc = PgConnection::connect_with(&env.login(a, &db, pw.expose_secret()))
         .await
@@ -284,12 +284,12 @@ async fn provision_follows_design_and_is_idempotent() {
     }
     lc.close().await.unwrap();
 
-    // B'nin login rolü A'nın veritabanına bağlanamaz
+    // B's login role cannot connect to A's database
     let pw_b = env.password(b).await;
     let r = PgConnection::connect_with(&env.login(b, &db, pw_b.expose_secret())).await;
     assert_eq!(code(r).as_deref(), Some("42501"));
 
-    // silme ve tekrar silme
+    // delete and delete again
     env.remove(a).await;
     env.prov.deprovision(a).await.unwrap();
     assert_eq!(
@@ -313,15 +313,15 @@ async fn provision_follows_design_and_is_idempotent() {
     env.meta.cleanup().await;
 }
 
-/// Önceki çalışma yarıda kalmış: şifre meta'ya yazılmış, roller yanlış özellikte,
-/// veritabanı PUBLIC CONNECT ile açılmış. Tekrar çalıştırma hepsini düzeltir.
+/// A previous run stopped halfway: the password was written to meta, roles have wrong attributes,
+/// the database was created with PUBLIC CONNECT. Rerunning fixes all of it.
 #[tokio::test]
 async fn provision_converges_after_partial_run() {
     let env = Env::new(admin_or_skip!()).await;
     let id = env.new_project().await;
     let p = format!("p_{}", id.get());
 
-    let known = SecretString::from("bilinen-sifre-1");
+    let known = SecretString::from("known-password-1");
     let sealed = envelope::seal_login_password(&env.master, id, &known).unwrap();
     assert!(
         env.meta
@@ -332,7 +332,7 @@ async fn provision_converges_after_partial_run() {
     );
     let mut m = PgConnection::connect_with(&env.mgmt).await.unwrap();
     sqlx::raw_sql(AssertSqlSafe(format!(
-        "CREATE ROLE {p}_login LOGIN INHERIT CONNECTION LIMIT 99 PASSWORD 'yanlis';
+        "CREATE ROLE {p}_login LOGIN INHERIT CONNECTION LIMIT 99 PASSWORD 'wrong';
          CREATE ROLE {p}_anon LOGIN BYPASSRLS;"
     )))
     .execute(&mut m)
@@ -366,12 +366,12 @@ async fn provision_converges_after_partial_run() {
     assert!(!public_connect);
     c.close().await.unwrap();
 
-    // meta'daki ilk şifre kazanır; eski şifre geçmez
-    let ok = PgConnection::connect_with(&env.login(id, &p, "bilinen-sifre-1"))
+    // the first password in meta wins; the old password does not work
+    let ok = PgConnection::connect_with(&env.login(id, &p, "known-password-1"))
         .await
         .unwrap();
     ok.close().await.unwrap();
-    let r = PgConnection::connect_with(&env.login(id, &p, "yanlis")).await;
+    let r = PgConnection::connect_with(&env.login(id, &p, "wrong")).await;
     assert_eq!(code(r).as_deref(), Some("28P01"));
 
     env.remove(id).await;
@@ -382,7 +382,7 @@ async fn provision_converges_after_partial_run() {
 async fn deprovision_ends_open_sessions_and_states_are_enforced() {
     let env = Env::new(admin_or_skip!()).await;
 
-    // meta kimliği üretir, slug denetlenir
+    // meta generates the ID, the slug is validated
     let created = env.meta.db.create_project("demo-app").await.unwrap();
     assert_eq!(
         env.meta.db.project_status(created).await.unwrap(),
@@ -406,7 +406,7 @@ async fn deprovision_ends_open_sessions_and_states_are_enforced() {
         })
     ));
 
-    // açık oturum varken silme (yönetim rolü superuser değil: pg_signal_backend)
+    // deletion with an open session (the management role is not a superuser: pg_signal_backend)
     let db = format!("p_{}", id.get());
     let pw = env.password(id).await;
     let mut held = PgConnection::connect_with(&env.login(id, &db, pw.expose_secret()))
@@ -438,10 +438,11 @@ async fn upgrade_restores_missing_objects_on_active_project() {
     ));
     env.prov.provision(id).await.unwrap();
 
-    // Eski sürümden kalma proje: sonradan eklenen fonksiyon yok.
+    // A project from an older version: a function added later is missing.
     let db = format!("p_{}", id.get());
     let mut c = env.admin_conn(&db).await;
-    // E-posta küçük harfi kümenin dilinden bağımsız ve giriş sayacının (Rust) anahtarıyla aynı.
+    // Email lowercasing does not depend on the cluster's locale and matches the login counter's
+    // (Rust) key.
     for s in ["İSTANBUL@X.COM", "Iğdır@x.az", "ΟΔΟΣ@x.gr", "STRAẞE@x.de"] {
         let pg: String = sqlx::query_scalar("SELECT lower($1)")
             .bind(s)
@@ -463,7 +464,7 @@ async fn upgrade_restores_missing_objects_on_active_project() {
     );
 
     env.prov.upgrade(id).await.unwrap();
-    env.prov.upgrade(id).await.unwrap(); // tekrar çalıştırılabilir
+    env.prov.upgrade(id).await.unwrap(); // idempotent
     assert!(
         sqlx::query_scalar::<_, bool>(has_fn)
             .fetch_one(&mut c)
@@ -484,11 +485,11 @@ async fn migration_timeout_ends_the_session() {
     let prov = Provisioner::new(env.mgmt.clone(), env.meta.db.clone(), env.master.clone())
         .with_migration_timeout(Duration::from_secs(1));
 
-    // Kullanıcı SQL'i oturumdaki süre sınırlarını kaldırır; CLI tarafındaki sınır yine keser.
+    // User SQL lifts the session's time limits; the limit on the CLI side still cuts it off.
     let r = prov
         .run_user_sql(
             id,
-            "SET transaction_timeout = 0; SET lock_timeout = 0; CREATE TABLE yarim (id int); SELECT pg_sleep(60);",
+            "SET transaction_timeout = 0; SET lock_timeout = 0; CREATE TABLE partial (id int); SELECT pg_sleep(60);",
         )
         .await;
     assert!(matches!(r, Err(TenantError::MigrationTimeout)), "{r:?}");
@@ -497,7 +498,7 @@ async fn migration_timeout_ends_the_session() {
     let (sessions, can_login, table): (i64, bool, bool) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM pg_stat_activity WHERE usename = $1),
                 (SELECT rolcanlogin FROM pg_roles WHERE rolname = $1),
-                to_regclass('public.yarim') IS NOT NULL",
+                to_regclass('public.partial') IS NOT NULL",
     )
     .bind(format!("p_{}_migrator", id.get()))
     .fetch_one(&mut c)

@@ -1,9 +1,9 @@
-//! Outbox işçisi ve uzlaştırıcı.
+//! Outbox worker and reconciler.
 //!
-//! İşler `pending_ops`'ta durur (bkz. `qala_db::ops`). Her süreç işçi çalıştırabilir: iş
-//! `SKIP LOCKED` ile kiralandığı için iki işçi aynı işi almaz. Uzlaştırıcı ise tek liderde
-//! (`pg_try_advisory_lock`) çalışır. İşler tekrar çalıştırılabilir (provisioning ve silme
-//! adımları idempotent): kira dolup iş iki kez çalışsa da sonuç aynıdır.
+//! Jobs live in `pending_ops` (see `qala_db::ops`). Any process can run a worker: jobs are
+//! leased with `SKIP LOCKED`, so two workers never take the same job. The reconciler runs on a
+//! single leader (`pg_try_advisory_lock`). Jobs can be rerun (provisioning and delete steps are
+//! idempotent): if a lease expires and a job runs twice, the result is the same.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,32 +13,33 @@ use qala_tenant::{Provisioner, TenantError};
 use qala_types::ProjectId;
 use tokio::sync::watch;
 
-/// Kira süresi: kurulum bu sürede bitmezse iş başka işçiye geçer.
+/// Lease duration: if provisioning does not finish in this time, the job moves to another worker.
 pub const DEFAULT_LEASE: Duration = Duration::from_secs(10 * 60);
-/// Kuyruk boşken bekleme.
+/// Wait while the queue is empty.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Uzlaştırıcı turu aralığı.
+/// Interval between reconciler rounds.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
-/// Bu süreden yeni kayıtlara uzlaştırıcı dokunmaz.
+/// The reconciler does not touch records newer than this.
 pub const RECONCILE_GRACE: Duration = Duration::from_secs(60);
 
-/// Bir işin sonucu.
+/// The outcome of a job.
 #[derive(Debug)]
 pub enum Outcome {
     Done(Op),
-    /// İş artık geçersiz (proje bu arada silindi / kuruldu); kuyruktan çıkarıldı.
+    /// The job is obsolete (the project was deleted / provisioned meanwhile); removed from the
+    /// queue.
     Obsolete(Op),
-    /// Hata; geri çekilmeyle yeniden denenecek.
+    /// Error; will be retried with backoff.
     Retry {
         op: Op,
         error: String,
     },
-    /// Deneme hakkı bitti: dead-letter.
+    /// Out of attempts: dead-letter.
     Dead {
         op: Op,
         error: String,
     },
-    /// Kira bu arada başka işçiye geçti; sonuç yazılmadı.
+    /// The lease moved to another worker meanwhile; the result was not recorded.
     Lost(Op),
 }
 
@@ -62,7 +63,8 @@ impl Outcome {
 pub struct Worker {
     meta: MetaDb,
     provisioner: Provisioner,
-    /// Silmeden önce bu süreçteki havuz kapatılır (diğer süreçler `evict_inactive` ile kapatır).
+    /// Before deleting, this process's pool is closed (other processes close theirs via
+    /// `evict_inactive`).
     registry: Option<Arc<PoolRegistry>>,
     lease: Duration,
 }
@@ -87,7 +89,7 @@ impl Worker {
         self
     }
 
-    /// Zamanı gelmiş bir işi kiralayıp çalıştırır; iş yoksa `None`.
+    /// Leases and runs a due job; `None` if there is none.
     pub async fn run_one(&self, project: Option<ProjectId>) -> Result<Option<Outcome>, DbError> {
         let Some(op) = self.meta.claim_op(self.lease, project).await? else {
             return Ok(None);
@@ -107,11 +109,11 @@ impl Worker {
                 let error = e.to_string();
                 if self.meta.fail_op(&op, &error).await? {
                     tracing::error!(id = op.id, kind = %op.kind, project = %op.project, %error,
-                        "iş dead-letter'a düştü; `qala jobs retry` ile yeniden denenebilir");
+                        "job moved to dead-letter; it can be retried with `qala jobs retry`");
                     Outcome::Dead { op, error }
                 } else {
                     tracing::warn!(id = op.id, kind = %op.kind, project = %op.project, %error,
-                        attempts = op.attempts, "iş başarısız, yeniden denenecek");
+                        attempts = op.attempts, "job failed, will be retried");
                     Outcome::Retry { op, error }
                 }
             }
@@ -119,8 +121,8 @@ impl Worker {
         Ok(Some(outcome))
     }
 
-    /// Projenin şu an çalıştırılabilir işlerini sırayla çalıştırır (CLI: `project create`).
-    /// Başarısız iş kuyrukta kalır; sonuçlar döner.
+    /// Runs the project's currently runnable jobs in order (CLI: `project create`).
+    /// A failed job stays in the queue; returns the outcomes.
     pub async fn drain_project(&self, project: ProjectId) -> Result<Vec<Outcome>, DbError> {
         let mut out = Vec::new();
         while let Some(o) = self.run_one(Some(project)).await? {
@@ -133,7 +135,7 @@ impl Worker {
         Ok(out)
     }
 
-    /// `Ok(false)`: iş geçersizdi (projenin durumu artık bu işi gerektirmiyor).
+    /// `Ok(false)`: the job was obsolete (the project's state no longer needs it).
     async fn execute(&self, op: &Op) -> Result<bool, TenantError> {
         let r = match op.kind {
             OpKind::Provision => self.provisioner.provision(op.project).await,
@@ -142,17 +144,18 @@ impl Worker {
                 self.provisioner.deprovision(op.project).await
             }
             OpKind::Migrate => {
-                // `warming` sırasında bu süreç havuzu açık tutmasın (diğerleri 60 sn içinde kapatır).
+                // Do not keep this process's pool open during `warming` (others close theirs within
+                // 60 s).
                 self.evict(op.project).await;
                 self.provisioner.migrate(op.project).await.map(|_| ())
             }
         };
         match r {
             Ok(()) => Ok(true),
-            // Kurulum işi silinmekte olan proje için, silme işi geri alınmış proje için.
+            // A provision job for a project being deleted, or a delete job for a restored project.
             Err(TenantError::WrongState { status, .. }) if obsolete(op.kind, status) => {
                 tracing::info!(id = op.id, kind = %op.kind, project = %op.project, %status,
-                    "iş geçersiz, kuyruktan çıkarıldı");
+                    "job obsolete, removed from the queue");
                 Ok(false)
             }
             Err(TenantError::NotFound(_)) => Ok(false),
@@ -166,7 +169,7 @@ impl Worker {
         }
     }
 
-    /// Lider ise bir uzlaştırıcı turu çalıştırır; değilse `None`.
+    /// Runs one reconciler round if this process is the leader; `None` otherwise.
     pub async fn reconcile_once(&self) -> Result<Option<Reconciled>, DbError> {
         let Some(lock) = self.meta.try_leader_lock().await? else {
             return Ok(None);
@@ -182,13 +185,14 @@ impl Worker {
                 expired = r.expired,
                 requeued = r.requeued,
                 outdated = r.outdated,
-                "uzlaştırıcı işleri kuyruğa ekledi"
+                "reconciler queued jobs"
             );
         }
         Ok(Some(r))
     }
 
-    /// İşçi ve uzlaştırıcı döngüsü; `shutdown` `true` olunca eldeki işi bitirip döner.
+    /// Worker and reconciler loop; when `shutdown` becomes `true` it finishes the current job and
+    /// returns.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let mut reconcile = tokio::time::interval(RECONCILE_INTERVAL);
         reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -199,16 +203,16 @@ impl Worker {
             tokio::select! {
                 _ = reconcile.tick() => {
                     if let Err(e) = self.reconcile_once().await {
-                        tracing::warn!(error = %e, "uzlaştırıcı turu başarısız");
+                        tracing::warn!(error = %e, "reconciler round failed");
                     }
                     continue;
                 }
                 _ = shutdown.changed() => return,
                 r = self.run_one(None) => match r {
-                    // İş vardı: kuyruk boşalana kadar beklemeden devam.
+                    // There was a job: keep going without waiting until the queue is empty.
                     Ok(Some(_)) => continue,
                     Ok(None) => {}
-                    Err(e) => tracing::warn!(error = %e, "iş kuyruğu okunamadı"),
+                    Err(e) => tracing::warn!(error = %e, "could not read the job queue"),
                 },
             }
             tokio::select! {
@@ -229,7 +233,8 @@ fn obsolete(kind: OpKind, status: ProjectStatus) -> bool {
             status,
             ProjectStatus::Active | ProjectStatus::SoftDeleted | ProjectStatus::Provisioning
         ),
-        // Kurulum zaten son sürümü uygular; silinen projenin şeması güncellenmez.
+        // Provisioning already applies the latest version; a deleted project's schema is not
+        // updated.
         OpKind::Migrate => matches!(
             status,
             ProjectStatus::Provisioning

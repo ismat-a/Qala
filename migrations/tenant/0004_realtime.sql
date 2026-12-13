@@ -1,11 +1,11 @@
--- Realtime (Faz 5, ilk dilim): değişiklik günlüğü. Proje sahibi izlemek istediği tabloya
--- tetikleyiciyi kendisi bağlar (`qala db push`):
+-- Realtime (Phase 5, first slice): change log. The project owner attaches the trigger to each
+-- table it wants to watch (`qala db push`):
 --   CREATE TRIGGER notes_realtime AFTER INSERT OR UPDATE OR DELETE ON notes
 --       FOR EACH ROW EXECUTE FUNCTION qala.capture_change();
--- Günlükte yalnızca tablo adı, işlem ve birincil anahtar durur; satırın kendisi yayın anında
--- dinleyicinin rolüyle (RLS altında) okunur, böylece kimse göremediği satırı almaz.
--- Birincil anahtar tek kolon olmalı. Günlük kendini sınırlar: her 1000 kayıtta bir, son
--- 100 000 kayıttan eskileri silinir.
+-- The log holds only the table name, operation and primary key; the row itself is read at
+-- broadcast time with the listener's role (under RLS), so nobody receives a row they cannot see.
+-- The primary key must be a single column. The log bounds itself: once every 1000 entries,
+-- entries older than the last 100 000 are deleted.
 CREATE TABLE IF NOT EXISTS qala.changes (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     table_name name NOT NULL,
@@ -27,14 +27,14 @@ DECLARE
     new_id  bigint;
 BEGIN
     IF TG_TABLE_SCHEMA <> 'public' OR TG_LEVEL <> 'ROW' OR TG_WHEN <> 'AFTER' THEN
-        RAISE EXCEPTION 'qala.capture_change: public şemasında AFTER ... FOR EACH ROW olmalı';
+        RAISE EXCEPTION 'qala.capture_change: must be AFTER ... FOR EACH ROW in the public schema';
     END IF;
     SELECT min(a.attname), count(*) INTO col, n
     FROM pg_index i
     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
     WHERE i.indrelid = TG_RELID AND i.indisprimary;
     IF n <> 1 THEN
-        RAISE EXCEPTION 'qala.capture_change: % tablosunun tek kolonlu birincil anahtarı olmalı',
+        RAISE EXCEPTION 'qala.capture_change: table % must have a single-column primary key',
             TG_TABLE_NAME;
     END IF;
     IF TG_OP = 'DELETE' THEN

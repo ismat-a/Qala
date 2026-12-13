@@ -1,5 +1,5 @@
-//! Test projesi kurulumu. Tasarımdaki provisioning'in test için yeterli alt kümesidir;
-//! gerçek provisioning `qala-tenant`'ta yazılacak.
+//! Test project setup. A subset of the designed provisioning that is enough for tests;
+//! the real provisioning lives in `qala-tenant`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,22 +11,22 @@ use qala_db::{
 use qala_types::ProjectId;
 use qala_types::secret::SecretString;
 use sqlx::postgres::PgConnectOptions;
-// Adlar test içinde üretilir (p_<sayı>), kullanıcı girdisi değildir.
+// Names are generated inside the test (p_<number>), they are not user input.
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
-/// `DATABASE_URL` (superuser) yoksa `None`: veritabanı testleri atlanır.
+/// `None` when `DATABASE_URL` (superuser) is unset: database tests are skipped.
 pub fn admin_options() -> Option<PgConnectOptions> {
     let url = std::env::var("DATABASE_URL").ok()?;
-    Some(url.parse().expect("DATABASE_URL geçersiz"))
+    Some(url.parse().expect("invalid DATABASE_URL"))
 }
 
-/// `DATABASE_URL` yoksa testten çıkar.
+/// Returns from the test when `DATABASE_URL` is unset.
 macro_rules! admin_or_skip {
     () => {
         match $crate::support::admin_options() {
             Some(a) => a,
             None => {
-                eprintln!("DATABASE_URL yok, test atlandı");
+                eprintln!("DATABASE_URL not set, test skipped");
                 return;
             }
         }
@@ -34,8 +34,8 @@ macro_rules! admin_or_skip {
 }
 pub(crate) use admin_or_skip;
 
-/// Tasarımdaki yönetim rolü: superuser değil; CREATEROLE + CREATEDB + BYPASSRLS +
-/// `pg_signal_backend`. Küme genelidir; süreç başına bir kez (yeniden çalıştırılabilir) kurulur.
+/// The management role from the design: not a superuser; CREATEROLE + CREATEDB + BYPASSRLS +
+/// `pg_signal_backend`. Cluster-wide; set up once per process (idempotent).
 pub const MGMT_ROLE: &str = "qala_mgmt_test";
 
 pub async fn mgmt_options(admin: &PgConnectOptions) -> PgConnectOptions {
@@ -61,7 +61,7 @@ pub async fn mgmt_options(admin: &PgConnectOptions) -> PgConnectOptions {
     admin.clone().username(MGMT_ROLE).password(MGMT_ROLE)
 }
 
-/// Paralel testlerde çakışmayan proje kimliği.
+/// A project ID that does not collide across parallel tests.
 pub fn next_project_id() -> ProjectId {
     static NEXT: AtomicI64 = AtomicI64::new(0);
     if NEXT.load(Ordering::Relaxed) == 0 {
@@ -87,7 +87,7 @@ pub struct TestProject {
 }
 
 impl TestProject {
-    /// Roller (login, anon, user, service), veritabanı ve RLS'li `public.notes` tablosu.
+    /// Roles (login, anon, user, service), the database and the RLS-protected `public.notes` table.
     pub async fn create(admin: &PgConnectOptions) -> Self {
         let id = next_project_id();
         let p = format!("p_{}", id.get());
@@ -103,7 +103,7 @@ impl TestProject {
         .execute(&mut c)
         .await
         .unwrap();
-        // CREATE DATABASE transaction bloğunda çalışmaz: ayrı ifade
+        // CREATE DATABASE cannot run inside a transaction block: separate statement
         sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {p} TEMPLATE template0 ENCODING 'UTF8'"
         )))
@@ -171,14 +171,14 @@ impl TestProject {
         TenantPool::connect_lazy(self.id, &self.connect_options(max_connections), budget)
     }
 
-    /// Proje veritabanına superuser bağlantısı (test verisi için).
+    /// Superuser connection to the project database (for test data).
     pub async fn admin_db(&self) -> PgConnection {
         PgConnection::connect_with(&self.admin.clone().database(&self.name()))
             .await
             .unwrap()
     }
 
-    /// Ham login bağlantısı seçenekleri (`p_<id>_login`, verilen veritabanına).
+    /// Raw login connection options (`p_<id>_login`, to the given database).
     pub fn login_options(&self, database: &str) -> PgConnectOptions {
         PgConnectOptions::new_without_pgpass()
             .host(self.admin.get_host())
@@ -207,7 +207,7 @@ impl TestProject {
     }
 }
 
-/// Test başına ayrı, migration'ları uygulanmış meta veritabanı.
+/// A separate, migrated meta database per test.
 #[derive(Debug)]
 pub struct TestMeta {
     pub db: MetaDb,
@@ -236,7 +236,8 @@ impl TestMeta {
         &self.name
     }
 
-    /// Projeyi meta'ya kimliğiyle kaydeder; `master` verilirse login şifresini şifreleyip yazar.
+    /// Registers the project in meta by ID; with `master`, also encrypts and stores the login
+    /// password.
     pub async fn register(
         &self,
         p: &TestProject,
@@ -250,7 +251,7 @@ impl TestMeta {
         }
     }
 
-    /// Durumu doğrudan yazar (durum makinesini atlar; yalnızca test kurulumu).
+    /// Writes the status directly (bypasses the state machine; test setup only).
     pub async fn set_status(&self, id: ProjectId, status: ProjectStatus) {
         let mut c = self.conn().await;
         sqlx::query("UPDATE projects SET status = $2 WHERE id = $1")
@@ -262,7 +263,7 @@ impl TestMeta {
         c.close().await.unwrap();
     }
 
-    /// Login sırrını yazar, varsa üzerine yazar.
+    /// Writes the login secret, overwriting any existing one.
     pub async fn put_secret(&self, id: ProjectId, s: &SealedSecret) {
         let mut c = self.conn().await;
         sqlx::query(
@@ -287,7 +288,7 @@ impl TestMeta {
             .unwrap()
     }
 
-    /// Yalnızca meta satırı (paralel testlerde çakışmasın diye açık kimlikle).
+    /// Meta row only (with an explicit ID so parallel tests do not collide).
     pub async fn register_id(&self, id: ProjectId, status: ProjectStatus) {
         let mut c = PgConnection::connect_with(&self.admin.clone().database(&self.name))
             .await

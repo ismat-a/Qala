@@ -1,20 +1,20 @@
-//! TOTP ikinci adımı. Kullanıcı faktörü kendisi kurar (`totp_enroll` → `totp_confirm`); onaylı
-//! faktörü olan kullanıcının parola girişi oturum yerine kısa ömürlü bir ikinci adım token'ı
-//! döner, oturum `mfa_verify` ile alınır. Kurtarma kodları ikinci adımda ve faktörü kapatırken
-//! TOTP kodunun yerine geçer.
-// shortcut: access token'da `aal` / `amr` iddiası yok; faktör açılmadan önce başlamış oturumlar
-// sürer. Adım adım doğrulama (step-up) gelince iddia eklenir.
+//! TOTP second factor. Users set up the factor themselves (`totp_enroll` → `totp_confirm`); for a
+//! user with a confirmed factor, password sign-in returns a short-lived second-factor token
+//! instead of a session, and the session is obtained with `mfa_verify`. Recovery codes can stand
+//! in for the TOTP code in the second step and when disabling the factor.
+// shortcut: the access token has no `aal` / `amr` claim; sessions started before the factor was
+// enabled continue. The claim is added when step-up authentication arrives.
 
 use super::*;
 use crate::totp::{self, TotpSecret};
 
-/// İkinci adım token'ının ömrü.
+/// Lifetime of the second-factor token.
 pub const MFA_CHALLENGE_TTL_SECS: i64 = 300;
-/// Bir ikinci adım token'ıyla en çok deneme.
+/// Maximum attempts with one second-factor token.
 pub const MFA_CHALLENGE_ATTEMPTS: i32 = 5;
 const ISSUER: &str = "Qala";
 
-/// Parola doğru, ikinci adım bekleniyor.
+/// The password is correct; the second factor is pending.
 #[derive(Debug, Serialize)]
 pub struct MfaRequired {
     pub mfa_required: bool,
@@ -22,7 +22,7 @@ pub struct MfaRequired {
     pub expires_in: i64,
 }
 
-/// Parola girişinin sonucu.
+/// The result of a password sign-in.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum LoginResult {
@@ -30,18 +30,18 @@ pub enum LoginResult {
     MfaRequired(MfaRequired),
 }
 
-/// Yarım TOTP kaydı: sır kullanıcıya bir kez gösterilir.
+/// An unfinished TOTP enrollment: the secret is shown to the user once.
 #[derive(Debug, Serialize)]
 pub struct TotpEnrollment {
-    /// Base32; uygulamaya elle girmek için.
+    /// Base32; for typing into the app by hand.
     pub secret: String,
-    /// `otpauth://` adresi; QR kod olarak gösterilir.
+    /// The `otpauth://` URI; shown as a QR code.
     pub uri: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct MfaStatus {
-    /// `none`, `pending` ya da `active`.
+    /// `none`, `pending` or `active`.
     pub totp: &'static str,
     pub recovery_codes_left: i64,
 }
@@ -67,7 +67,8 @@ impl Auth {
         })
     }
 
-    /// Yeni sır üretir; onaylanana kadar girişi etkilemez. Önceki yarım kaydın yerine geçer.
+    /// Generates a new secret; it does not affect sign-in until confirmed. Replaces any earlier
+    /// unfinished enrollment.
     pub async fn totp_enroll(&self, ctx: &Ctx<Authed>) -> Result<TotpEnrollment, AuthError> {
         let project = ctx.project();
         let user = self.user(ctx).await?;
@@ -91,7 +92,8 @@ impl Auth {
         })
     }
 
-    /// Uygulamanın ürettiği ilk kodla kaydı onaylar; kurtarma kodlarını (bir kez) döner.
+    /// Confirms the enrollment with the first code from the app; returns the recovery codes
+    /// (once).
     pub async fn totp_confirm(
         &self,
         ctx: &Ctx<Authed>,
@@ -118,7 +120,7 @@ impl Auth {
         Ok(codes.iter().map(|c| c.expose_secret().to_owned()).collect())
     }
 
-    /// Faktörü kapatır; geçerli bir TOTP ya da kurtarma kodu ister.
+    /// Disables the factor; requires a valid TOTP or recovery code.
     pub async fn totp_disable(&self, ctx: &Ctx<Authed>, code: &str) -> Result<(), AuthError> {
         let project = ctx.project();
         let user = self.user(ctx).await?;
@@ -134,7 +136,8 @@ impl Auth {
         Ok(())
     }
 
-    /// Parolası doğrulanmış kullanıcı için: faktör onaylıysa ikinci adım token'ı, değilse oturum.
+    /// For a user whose password was verified: a second-factor token if the factor is confirmed,
+    /// otherwise a session.
     pub(super) async fn after_password(
         &self,
         project: ProjectId,
@@ -153,7 +156,7 @@ impl Auth {
             ));
         }
         let token = totp::challenge_token()?;
-        let tv = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?;
+        let tv = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version overflowed"))?;
         self.meta
             .create_mfa_challenge(
                 project,
@@ -170,8 +173,9 @@ impl Auth {
         }))
     }
 
-    /// İkinci adım: token + TOTP ya da kurtarma kodu → oturum. Token beş denemede, beş dakikada
-    /// ya da ilk başarıda tükenir; arada çıkış / parola değişikliği olduysa geçmez.
+    /// Second step: token + TOTP or recovery code → session. The token is used up after five
+    /// attempts, five minutes or the first success; it fails if a sign-out / password change
+    /// happened in between.
     pub async fn mfa_verify(
         &self,
         project: ProjectId,
@@ -200,7 +204,7 @@ impl Auth {
             return Err(AuthError::InvalidToken);
         }
         let tv = u32::try_from(ch.token_version)
-            .map_err(|_| AuthError::Internal("token_version negatif"))?;
+            .map_err(|_| AuthError::Internal("token_version is negative"))?;
         let current = self
             .token_version_call(project, ch.user, "auth.current_token_version")
             .await?;
@@ -211,7 +215,7 @@ impl Auth {
             .await
     }
 
-    /// Kullanıcı başına sınırlı deneme; onaylı faktörde kurtarma kodu da geçer.
+    /// Limited attempts per user; with a confirmed factor a recovery code is accepted too.
     pub(super) async fn second_factor(
         &self,
         project: ProjectId,
@@ -252,7 +256,7 @@ impl Auth {
         )
         .unwrap_or(i64::MAX);
         if let Some(step) = secret.verify(code, now) {
-            // Daha önce kabul edilmiş adım (aynı kodun tekrarı) geçmez.
+            // A step that was already accepted (the same code replayed) fails.
             return if self
                 .meta
                 .accept_totp_step(project, user, step, !factor.confirmed)

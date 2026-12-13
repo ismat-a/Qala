@@ -1,4 +1,4 @@
-//! `qala` komut satırı.
+//! `qala` command line.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use std::path::PathBuf;
 #[command(
     name = "qala",
     version,
-    about = "Qala: açık kaynak PostgreSQL backend platformu"
+    about = "Qala: open source PostgreSQL backend platform"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,83 +34,83 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// HTTP sunucusunu başlatır.
+    /// Starts the HTTP server.
     Serve {
-        /// Dinlenecek adres.
+        /// Address to listen on.
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
     },
-    /// Meta veritabanı migration'larını çalıştırır (`QALA_META_URL`).
+    /// Runs the meta database migrations (`QALA_META_URL`).
     Migrate,
-    /// API anahtarları: yayımlanabilir (`pk`, istemci) ve gizli (`sk`, sunucu, RLS atlar).
+    /// API keys: publishable (`pk`, client) and secret (`sk`, server, bypasses RLS).
     #[command(subcommand)]
     Keys(KeysCommand),
-    /// Gizli bilgi denetimi.
+    /// Secret scanning.
     #[command(subcommand)]
     Secrets(SecretsCommand),
-    /// Projenin günlük kullanımı (UTC): Data API, auth ve hız sınırına takılan istekler.
+    /// Daily project usage (UTC): Data API, auth and rate-limited requests.
     Usage {
         project: i64,
         #[arg(long, default_value_t = 30)]
         days: u16,
     },
-    /// Storage bucket'ları.
+    /// Storage buckets.
     #[command(subcommand)]
     Storage(StorageCommand),
-    /// WASM eklentileri: hook'lar ve `/v1/fn/{ad}` uç noktaları (`docs/plugins.md`).
+    /// WASM plugins: hooks and `/v1/fn/{name}` endpoints (`docs/plugins.md`).
     #[command(subcommand)]
     Plugin(PluginCommand),
-    /// Çalışan sunucu düğümleri (son bir saatte kalp atışı yazanlar; `docs/cluster.md`).
+    /// Running server nodes (those that wrote a heartbeat in the last hour; `docs/cluster.md`).
     Nodes,
-    /// Giden webhook'lar (Standard Webhooks imzası) ve teslim geçmişi.
+    /// Outgoing webhooks (Standard Webhooks signature) and delivery history.
     #[command(subcommand)]
     Webhooks(WebhooksCommand),
-    /// Kullanıcı hesabı işlemleri.
+    /// User account operations.
     #[command(subcommand)]
     Auth(AuthCommand),
-    /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
+    /// Applies SQL to the project database (tables, RLS policies, grants) as `p_<id>_owner`.
     #[command(subcommand)]
     Db(DbCommand),
-    /// Proje işlemleri.
+    /// Project operations.
     #[command(subcommand)]
     Project(ProjectCommand),
-    /// Mantıksal proje yedeği: oluşturma, yeni projeye geri yükleme, geri yükleme tatbikatı.
-    /// Storage dosyaları `QALA_STORAGE_DIR` verilmişse dahil edilir.
+    /// Logical project backup: create, restore into a new project, restore drill.
+    /// Storage files are included if `QALA_STORAGE_DIR` is set.
     #[command(subcommand)]
     Backup(BackupCommand),
-    /// Ana anahtar halkası: durum, yeni anahtar, rotasyon.
+    /// Master key ring: status, new key, rotation.
     #[command(subcommand)]
     MasterKey(MasterKeyCommand),
-    /// Arka plan işleri (outbox): kurulum ve silme kuyruğu.
+    /// Background jobs (outbox): provisioning and deletion queue.
     #[command(subcommand)]
     Jobs(JobsCommand),
-    /// Kurulum ve küme sağlığını denetler.
+    /// Checks the installation and cluster health.
     Doctor,
 }
 
 #[derive(Debug, Subcommand)]
 enum JobsCommand {
-    /// Kuyruktaki işler (dead-letter dahil).
+    /// Queued jobs (including dead-letter).
     List,
-    /// Dead-letter'daki işi kuyruğa döndürür.
+    /// Returns a dead-letter job to the queue.
     Retry { id: i64 },
-    /// Kuyruk boşalana kadar işleri bu süreçte çalıştırır (sunucu çalışmıyorken).
+    /// Runs jobs in this process until the queue is empty (while the server is not running).
     Run,
 }
 
 #[derive(Debug, Subcommand)]
 enum MasterKeyCommand {
-    /// Hangi ana anahtar sürümünün kaç sırrı sardığını gösterir.
+    /// Shows how many secrets each master key version wraps.
     Status,
-    /// Yeni rastgele anahtar üretir; çıktı satırı anahtar dosyasına eklenir.
+    /// Generates a new random key; append the output line to the key file.
     Generate {
-        /// Yeni sürüm; halkadaki en yüksek sürümden büyük olmalı.
+        /// New version; must be greater than the highest version in the ring.
         id: i16,
     },
-    /// Eski sürümlerle sarılı proje veri anahtarlarını etkin anahtarla yeniden sarar
-    /// (tekrar çalıştırılabilir). Önce tüm sunucular yeni halkayla yeniden başlatılmalı.
+    /// Rewraps project data keys wrapped with older versions using the active key
+    /// (can be re-run). Restart all servers with the new ring first.
     Rotate {
-        /// Transaction başına satır.
+        /// Rows per transaction.
         #[arg(long, default_value_t = 500)]
         batch: i64,
     },
@@ -118,7 +118,7 @@ enum MasterKeyCommand {
 
 #[derive(Debug, Subcommand)]
 enum DbCommand {
-    /// SQL dosyasını tek transaction'da çalıştırır.
+    /// Runs an SQL file in a single transaction.
     Push {
         project: i64,
         file: std::path::PathBuf,
@@ -127,15 +127,16 @@ enum DbCommand {
 
 #[derive(Debug, Subcommand)]
 enum StorageCommand {
-    /// Bucket açar. Nesne erişimi `storage.objects` üzerindeki RLS politikalarıyla verilir
-    /// (`qala db push`); `--public` bucket'taki nesneleri herkes okuyabilir.
+    /// Creates a bucket. Object access is granted with RLS policies on `storage.objects`
+    /// (`qala db push`); anyone can read objects in a `--public` bucket.
     Bucket {
         project: i64,
-        /// Küçük harf, rakam, `.`, `_`, `-`; en çok 63 karakter.
+        /// Lowercase letters, digits, `.`, `_`, `-`; at most 63 characters.
         name: String,
         #[arg(long)]
         public: bool,
-        /// Tek dosyanın üst sınırı (bayt); sunucu sınırı (`QALA_STORAGE_MAX_BYTES`) yine geçerli.
+        /// Maximum size of a single file (bytes); the server limit (`QALA_STORAGE_MAX_BYTES`)
+        /// still applies.
         #[arg(long)]
         max_bytes: Option<u64>,
     },
@@ -143,23 +144,23 @@ enum StorageCommand {
 
 #[derive(Debug, Subcommand)]
 enum WebhooksCommand {
-    /// Uç nokta ekler; imza sırrı (`whsec_...`) yalnızca bir kez yazdırılır.
+    /// Adds an endpoint; the signing secret (`whsec_...`) is printed only once.
     Create {
         project: i64,
-        /// `https://...`; yerel / özel ağ adresleri reddedilir.
+        /// `https://...`; local / private network addresses are rejected.
         url: String,
-        /// Virgülle: user.created, user.deleted, storage.object.created, storage.object.deleted,
-        /// form.submitted, webhook.test, `app.<ad>` ya da `*`.
+        /// Comma-separated: user.created, user.deleted, storage.object.created,
+        /// storage.object.deleted, form.submitted, webhook.test, `app.<name>` or `*`.
         #[arg(long, default_value = "*")]
         events: String,
     },
-    /// Projenin uç noktaları.
+    /// The project's endpoints.
     List { project: i64 },
-    /// Uç noktayı ve teslim geçmişini siler.
+    /// Deletes the endpoint and its delivery history.
     Delete { project: i64, id: uuid::Uuid },
-    /// Art arda başarısızlıkla askıya alınmış uç noktayı yeniden açar.
+    /// Re-enables an endpoint suspended after consecutive failures.
     Enable { project: i64, id: uuid::Uuid },
-    /// Son teslimler (14 gün saklanır).
+    /// Recent deliveries (kept for 14 days).
     Deliveries {
         project: i64,
         #[arg(long)]
@@ -167,38 +168,39 @@ enum WebhooksCommand {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
-    /// Teslimi aynı kimlik ve gövdeyle yeniden gönderir.
+    /// Resends a delivery with the same ID and body.
     Replay { project: i64, delivery: String },
-    /// Uç noktaya `webhook.test` olayı gönderir (çalışan sunucunun işçisi teslim eder).
+    /// Sends a `webhook.test` event to the endpoint (the running server's worker delivers it).
     Test { project: i64, id: uuid::Uuid },
 }
 
 #[derive(Debug, Subcommand)]
 enum KeysCommand {
-    /// Projeye yeni anahtar açar; anahtar yalnızca bir kez yazdırılır.
+    /// Creates a new key for the project; the key is printed only once.
     Create {
         project: i64,
-        /// Gizli (`sk`) anahtar: `service` rolü, RLS'yi atlar. Yalnızca sunucuda tutulmalı.
+        /// Secret (`sk`) key: `service` role, bypasses RLS. Keep it on the server only.
         #[arg(long)]
         secret: bool,
-        /// Kaç gün sonra kendiliğinden geçersizleşir (verilmezse süresiz).
+        /// Number of days after which it expires (no expiry if not given).
         #[arg(long)]
         expires_days: Option<u32>,
     },
-    /// Projenin anahtarları (değerleri değil, yalnızca kayıtları).
+    /// The project's keys (only the records, not the values).
     List { project: i64 },
-    /// Aynı türde yeni anahtar üretir; eskisi `--overlap-hours` (en çok 24) daha geçerli kalır.
+    /// Generates a new key of the same type; the old one stays valid for `--overlap-hours`
+    /// more (at most 24).
     Rotate {
         key: String,
         #[arg(long, default_value_t = 1)]
         overlap_hours: u32,
     },
-    /// Anahtarı iptal eder; çalışan sunucular en geç 60 sn içinde reddetmeye başlar.
+    /// Revokes a key; running servers start rejecting it within 60 s.
     Revoke {
-        /// Anahtarın kendisi.
+        /// The key itself.
         #[arg(required_unless_present = "id", conflicts_with = "id")]
         key: Option<String>,
-        /// Anahtar elde yoksa `keys list`'teki kimliği.
+        /// Its ID from `keys list`, if you do not have the key.
         #[arg(long)]
         id: Option<ApiKeyId>,
     },
@@ -206,55 +208,59 @@ enum KeysCommand {
 
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
-    /// Telefonunu ve kurtarma kodlarını kaybeden kullanıcının TOTP faktörünü siler; kullanıcı
-    /// bir sonraki girişte yalnızca parolayla girer. Kimliği doğrulandıktan sonra çalıştırın.
+    /// Deletes the TOTP factor of a user who lost their phone and recovery codes; the user
+    /// signs in with only the password next time. Run this after verifying their identity.
     MfaReset { project: i64, user: uuid::Uuid },
-    /// Dış kimlik sağlayıcıları (GitHub, Google, OIDC) ile giriş.
+    /// Sign-in with external identity providers (GitHub, Google, OIDC).
     #[command(subcommand)]
     Oauth(OauthCommand),
 }
 
 #[derive(Debug, Subcommand)]
 enum OauthCommand {
-    /// Sağlayıcıyı ekler ya da günceller (istemci sırrı zarf şifrelemesiyle saklanır). Dönüş adresi
-    /// `{QALA_PUBLIC_URL}/p/{proje}/v1/auth/oauth/{ad}/callback`; sağlayıcı konsoluna bu yazılır.
+    /// Adds or updates a provider (the client secret is stored with envelope encryption). The
+    /// callback URL is `{QALA_PUBLIC_URL}/p/{project}/v1/auth/oauth/{name}/callback`; enter
+    /// this in the provider console.
     Set {
         project: i64,
-        /// Uçtaki ad (`github`, `google`, `sirket-sso` …): küçük harfle başlar; harf, rakam, `-`, `_`.
+        /// Name in the endpoint (`github`, `google`, `company-sso` …): starts with a lowercase
+        /// letter; letters, digits, `-`, `_`.
         name: String,
-        /// `github`, `google` ya da `oidc`.
+        /// `github`, `google` or `oidc`.
         #[arg(long)]
         kind: String,
         #[arg(long)]
         client_id: String,
-        /// İstemci sırrının bulunduğu dosya (komut satırında sır yazılmaz); `-` standart girdi.
+        /// File containing the client secret (secrets are not passed on the command line);
+        /// `-` for standard input.
         #[arg(long)]
         client_secret_file: PathBuf,
-        /// `oidc` için zorunlu; `github` / `google` hazır değerlerini değiştirir.
+        /// Required for `oidc`; overrides the `github` / `google` presets.
         #[arg(long)]
         authorize_url: Option<String>,
         #[arg(long)]
         token_url: Option<String>,
         #[arg(long)]
         userinfo_url: Option<String>,
-        /// Boşlukla ayrılmış kapsamlar; verilmezse türün varsayılanı.
+        /// Space-separated scopes; defaults to the kind's default if not given.
         #[arg(long)]
         scopes: Option<String>,
     },
-    /// Projenin sağlayıcıları.
+    /// The project's providers.
     List { project: i64 },
-    /// Sağlayıcıyı siler (bağlı kimlikler kalır; aynı adla yeniden eklenirse çalışır).
+    /// Deletes a provider (linked identities stay; they work again if re-added with the same
+    /// name).
     Rm { project: i64, name: String },
-    /// Sağlayıcıyı açar.
+    /// Enables a provider.
     Enable { project: i64, name: String },
-    /// Sağlayıcıyı kapatır (silmeden).
+    /// Disables a provider (without deleting it).
     Disable { project: i64, name: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum SecretsCommand {
-    /// Dizindeki dosyalarda Qala anahtarı arar (`.git`, `target`, `node_modules` atlanır).
-    /// Gizli (`sk`) anahtar bulunursa çıkış kodu 1; `pk` yalnızca bildirilir.
+    /// Searches files in a directory for Qala keys (`.git`, `target`, `node_modules` are skipped).
+    /// Exit code 1 if a secret (`sk`) key is found; `pk` keys are only reported.
     Scan {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -263,52 +269,53 @@ enum SecretsCommand {
 
 #[derive(Debug, Subcommand)]
 enum PluginCommand {
-    /// Modülü manifestiyle yükler (aynı adlı eklenti varsa değiştirir). Modül derlenir ve ABI ile
-    /// izinler denetlenir; manifestte izin verilmeyen içe aktarım isteyen modül yüklenmez.
+    /// Uploads a module with its manifest (replaces a plugin with the same name). The module is
+    /// compiled and its ABI and permissions are checked; a module that needs an import not
+    /// allowed in the manifest is not loaded.
     Add {
         project: i64,
-        /// `.wasm` dosyası (`wasm32-unknown-unknown`).
+        /// `.wasm` file (`wasm32-unknown-unknown`).
         wasm: PathBuf,
-        /// Manifest; verilmezse modülün yanındaki `qala-plugin.toml`.
+        /// Manifest; defaults to the `qala-plugin.toml` next to the module.
         #[arg(long)]
         manifest: Option<PathBuf>,
     },
-    /// Projenin eklentileri.
+    /// The project's plugins.
     List { project: i64 },
-    /// Eklentiyi siler.
+    /// Deletes a plugin.
     Rm { project: i64, name: String },
-    /// Eklentiyi açar.
+    /// Enables a plugin.
     Enable { project: i64, name: String },
-    /// Eklentiyi kapatır (silmeden).
+    /// Disables a plugin (without deleting it).
     Disable { project: i64, name: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum BackupCommand {
-    /// Projeyi tek anlık görüntüden boş bir dizine yedekler (şema, kullanıcılar, Storage,
-    /// formlar, `public` tabloları).
+    /// Backs up the project from a single snapshot into an empty directory (schema, users,
+    /// Storage, forms, `public` tables).
     Create {
         id: i64,
-        /// Hedef dizin (boş ya da olmayan).
+        /// Target directory (empty or missing).
         #[arg(long)]
         out: PathBuf,
-        /// Tablo özetlerini de yazar; geri yükleme bunları doğrular (büyük tablolarda yavaş).
+        /// Also writes table digests; restore verifies them (slow on large tables).
         #[arg(long)]
         verify: bool,
     },
-    /// Yedeği yeni bir projeye yükler. Anahtarlar, imza anahtarları ve webhook'lar yeni
-    /// projede yeniden kurulur; eski oturumlar geçersizdir.
+    /// Loads a backup into a new project. Keys, signing keys and webhooks are set up again in
+    /// the new project; old sessions are invalid.
     Restore {
         dir: PathBuf,
-        /// Yeni projenin slug'ı.
+        /// Slug of the new project.
         #[arg(long = "as-project")]
         as_project: String,
     },
-    /// Geri yükleme tatbikatı: doğrulamalı yedek alır, geçici projeye yükler, tablo özetlerini
-    /// karşılaştırır, süreleri raporlar ve geçici projeyi siler.
+    /// Restore drill: takes a verified backup, loads it into a temporary project, compares the
+    /// table digests, reports timings and deletes the temporary project.
     Drill {
         id: i64,
-        /// Geçici projeyi silmez (incelemek için).
+        /// Keeps the temporary project (for inspection).
         #[arg(long)]
         keep: bool,
     },
@@ -316,68 +323,69 @@ enum BackupCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
-    /// Proje kaydı açar ve veritabanını, rollerini kurar. Kurulum işi kuyruğa yazılır ve bu
-    /// süreçte çalıştırılır; başarısız olursa sunucunun işçisi yeniden dener.
+    /// Creates a project record and sets up its database and roles. The provisioning job is
+    /// queued and run in this process; if it fails, the server's worker retries it.
     Create {
-        /// Küçük harf, rakam ve `-`; 3-40 karakter.
+        /// Lowercase letters, digits and `-`; 3-40 characters.
         slug: String,
     },
-    /// Projeler (silinmişler hariç).
+    /// Projects (excluding deleted ones).
     List,
-    /// Projeyi geri dönüşüm kutusuna taşır: API 410 döner, süre dolunca kalıcı silinir.
+    /// Moves a project to the recycle bin: the API returns 410, and it is deleted permanently
+    /// when the period ends.
     Delete {
         id: i64,
-        /// Geri dönüşüm kutusunda kalacağı gün (en az 1).
+        /// Days to keep it in the recycle bin (at least 1).
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
-        /// Geri dönüşüm kutusunu atlar; veritabanı hemen silinir (geri alınamaz).
+        /// Skips the recycle bin; the database is deleted right away (cannot be undone).
         #[arg(long)]
         now: bool,
     },
-    /// Geri dönüşüm kutusundaki projeyi geri alır.
+    /// Restores a project from the recycle bin.
     Restore { id: i64 },
-    /// Projenin kopyasını yeni bir projede açar: şema (`qala db push` geçmişi), kullanıcılar,
-    /// bucket'lar ve `public` tabloları. Dosyalar ve oturumlar kopyalanmaz.
+    /// Copies a project into a new project: schema (`qala db push` history), users, buckets
+    /// and `public` tables. Files and sessions are not copied.
     Branch {
-        /// Kaynak proje.
+        /// Source project.
         from: i64,
-        /// Yeni projenin slug'ı.
+        /// Slug of the new project.
         slug: String,
-        /// Kişisel veriyi maskeler (e-posta, ad, telefon, adres, IP...; kolon yorumu
-        /// `qala:mask=email|name|phone|text|null|keep` ile ayarlanır). Parolalar geçersiz olur.
+        /// Masks personal data (email, name, phone, address, IP...; set per column with the
+        /// comment `qala:mask=email|name|phone|text|null|keep`). Passwords become invalid.
         #[arg(long)]
         anonymize: bool,
-        /// Maskeleme tohumu: aynı tohum aynı sonucu verir. Verilmezse rastgele.
+        /// Masking seed: the same seed gives the same result. Random if not given.
         #[arg(long, requires = "anonymize")]
         seed: Option<String>,
     },
-    /// Yarım kalmış kurulumu tamamlar (tekrar çalıştırılabilir).
+    /// Finishes an incomplete provisioning (can be re-run).
     Provision { id: i64 },
-    /// Projeyi son tenant şema sürümüne getirir (tekrar çalıştırılabilir). Sunucunun işçisi bunu
-    /// geride kalan projelere kendiliğinden yapar.
+    /// Brings the project to the latest tenant schema version (can be re-run). The server's
+    /// worker does this automatically for projects that fall behind.
     Upgrade { id: i64 },
-    /// Projenin tarayıcı (CORS) izin listesi; çalışan sunucu en geç 60 sn içinde uygular.
+    /// The project's browser (CORS) allowlist; running servers apply it within 60 s.
     Cors {
         id: i64,
         /// `https://a.com,https://b.com`
         #[arg(required_unless_present = "clear")]
         origins: Option<String>,
-        /// Listeyi siler; `QALA_CORS_ORIGINS` geçerli olur.
+        /// Clears the list; `QALA_CORS_ORIGINS` applies.
         #[arg(long, conflicts_with = "origins")]
         clear: bool,
     },
-    /// MCP yazma araçlarını (`insert_rows`, `update_rows`, `delete_rows`) açar ya da kapatır.
-    /// Varsayılan kapalı. Açıkken bile her yazma önizleme + tek kullanımlık onay ister.
+    /// Turns the MCP write tools (`insert_rows`, `update_rows`, `delete_rows`) on or off.
+    /// Off by default. Even when on, every write needs a preview + single-use confirmation.
     McpWrites {
         id: i64,
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// pgvector'ü açar (`vector(n)` kolonları, `POST /rest/{tablo}/search`). Superuser ister;
-    /// yönetim rolü superuser değilse çalıştırılacak SQL'i yazdırır.
+    /// Enables pgvector (`vector(n)` columns, `POST /rest/{table}/search`). Needs a superuser;
+    /// if the admin role is not a superuser, prints the SQL to run.
     Vector { id: i64 },
-    /// Passkey girişini ayarlar: RP kimliği (alan adı) ve izinli origin'ler. `--off` kapatır.
-    /// Örnek: `qala project passkeys 3 --rp-id example.com --origin https://app.example.com`
+    /// Configures passkey sign-in: RP ID (domain name) and allowed origins. `--off` disables it.
+    /// Example: `qala project passkeys 3 --rp-id example.com --origin https://app.example.com`
     Passkeys {
         id: i64,
         #[arg(long, required_unless_present = "off")]
@@ -399,8 +407,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { listen } => serve(listen).await,
         Command::Migrate => {
             let meta = meta()?;
-            meta.migrate().await.context("meta migration başarısız")?;
-            println!("meta migration'ları güncel");
+            meta.migrate().await.context("meta migration failed")?;
+            println!("meta migrations are up to date");
             Ok(())
         }
         Command::Project(ProjectCommand::Cors { id, origins, .. }) => cors(id, origins).await,
@@ -410,15 +418,15 @@ async fn main() -> anyhow::Result<()> {
         Command::Nodes => {
             let nodes = meta()?.nodes().await?;
             if nodes.is_empty() {
-                println!("kayıtlı düğüm yok");
+                println!("no registered nodes");
             }
             for n in nodes {
                 println!(
-                    "{}  {:<24} {:<10} {} başladı: {}  son: {} sn önce",
+                    "{}  {:<24} {:<10} {} started: {}  last seen: {} s ago",
                     n.id,
                     n.name,
                     n.version,
-                    if n.alive { "canlı " } else { "sessiz" },
+                    if n.alive { "alive " } else { "silent" },
                     n.started_at,
                     n.last_seen_secs
                 );
@@ -426,15 +434,15 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Db(DbCommand::Push { project, file }) => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(project).context("project id must be positive")?;
             let sql = std::fs::read_to_string(&file)
-                .with_context(|| format!("{} okunamadı", file.display()))?;
+                .with_context(|| format!("could not read {}", file.display()))?;
             let meta = meta()?;
             Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta, master_key()?)
                 .run_user_sql(id, &sql)
                 .await
-                .with_context(|| format!("{} uygulanamadı", file.display()))?;
-            println!("{} proje {id} veritabanına uygulandı", file.display());
+                .with_context(|| format!("could not apply {}", file.display()))?;
+            println!("{} applied to the project {id} database", file.display());
             Ok(())
         }
         Command::Storage(StorageCommand::Bucket {
@@ -443,23 +451,23 @@ async fn main() -> anyhow::Result<()> {
             public,
             max_bytes,
         }) => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(project).context("project id must be positive")?;
             let sql = bucket_sql(&name, public, max_bytes)?;
             Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta()?, master_key()?)
                 .run_user_sql(id, &sql)
                 .await
-                .context("bucket açılamadı")?;
-            println!("bucket {name} açıldı (proje {id})");
+                .context("could not create bucket")?;
+            println!("bucket {name} created (project {id})");
             Ok(())
         }
         Command::Keys(cmd) => keys(cmd).await,
         Command::Webhooks(cmd) => webhooks(cmd).await,
         Command::Auth(AuthCommand::MfaReset { project, user }) => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(project).context("project id must be positive")?;
             if meta()?.delete_totp(id, user).await? {
-                println!("TOTP kaldırıldı (proje {id}, kullanıcı {user})");
+                println!("TOTP removed (project {id}, user {user})");
             } else {
-                println!("kullanıcının TOTP faktörü yok (proje {id}, kullanıcı {user})");
+                println!("user has no TOTP factor (project {id}, user {user})");
             }
             Ok(())
         }
@@ -472,7 +480,8 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Bucket ekleme SQL'i; ad yalnızca güvenli karakterlerden oluştuğu için metne gömülür.
+/// SQL that adds a bucket; the name is embedded in the text because it contains only safe
+/// characters.
 fn bucket_sql(name: &str, public: bool, max_bytes: Option<u64>) -> anyhow::Result<String> {
     let ok = (1..=63).contains(&name.len())
         && name
@@ -480,12 +489,15 @@ fn bucket_sql(name: &str, public: bool, max_bytes: Option<u64>) -> anyhow::Resul
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
         && name.as_bytes()[0].is_ascii_alphanumeric();
     if !ok {
-        bail!("geçersiz bucket adı {name:?}: küçük harf, rakam, . _ -; harf/rakamla başlar");
+        bail!(
+            "invalid bucket name {name:?}: lowercase letters, digits, . _ -; \
+             starts with a letter/digit"
+        );
     }
     let max = match max_bytes {
-        Some(0) => bail!("--max-bytes sıfır olamaz"),
+        Some(0) => bail!("--max-bytes cannot be zero"),
         Some(n) => i64::try_from(n)
-            .context("--max-bytes çok büyük")?
+            .context("--max-bytes is too large")?
             .to_string(),
         None => "NULL".into(),
     };
@@ -498,13 +510,14 @@ async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
     match cmd {
         MasterKeyCommand::Generate { id } => {
             if id <= 0 {
-                bail!("sürüm pozitif olmalı");
+                bail!("version must be positive");
             }
-            // Halka yüklenebiliyorsa yeni sürüm ondan büyük olmalı: aksi halde etkin olmaz.
+            // If the ring can be loaded, the new version must be greater: otherwise it would not
+            // become active.
             if let Ok(keys) = master_key() {
                 let active = keys.active().id();
                 if id <= active {
-                    bail!("sürüm {id}, etkin sürüm {active}'den büyük olmalı");
+                    bail!("version {id} must be greater than the active version {active}");
                 }
             }
             let mut key = qala_db::envelope::generate_key()?;
@@ -519,7 +532,7 @@ async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
             let missing = unloaded_versions(&keys, &usage);
             if !missing.is_empty() {
                 bail!(
-                    "sürüm {} yüklü değil: bu sırlar çözülemez",
+                    "version {} is not loaded: these secrets cannot be decrypted",
                     join_ids(&missing)
                 );
             }
@@ -530,17 +543,17 @@ async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
             let meta = meta()?;
             let active = keys.active().id();
             let rewrapped = meta.rewrap_master_keys(&keys, batch).await.context(
-                "yeniden sarma durdu; anahtar dosyasındaki eski anahtar yanlış olabilir \
-                 (tamamlanan partiler kaldı, komut tekrar çalıştırılabilir)",
+                "rewrapping stopped; an old key in the key file may be wrong \
+                 (completed batches were kept, the command can be re-run)",
             )?;
-            println!("{rewrapped} sır sürüm {active} ile yeniden sarıldı");
+            println!("{rewrapped} secrets rewrapped with version {active}");
             let usage = meta.master_key_usage().await?;
             print_usage(&keys, &usage);
             let missing = unloaded_versions(&keys, &usage);
             if !missing.is_empty() {
                 bail!(
-                    "halkada olmayan sürümlerle sarılı sırlar var (sürüm {}); \
-                     bu sürümleri anahtar dosyasına ekleyip tekrar çalıştırın",
+                    "some secrets are wrapped with versions not in the ring (version {}); \
+                     add these versions to the key file and run again",
                     join_ids(&missing)
                 );
             }
@@ -550,8 +563,8 @@ async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
                 .collect();
             if !unused.is_empty() {
                 println!(
-                    "sürüm {} artık hiçbir sırda kullanılmıyor: tüm sunucular yeniden \
-                     başladıktan sonra anahtar dosyasından çıkarılabilir (yedeğini saklayın)",
+                    "version {} is no longer used by any secret: it can be removed from the \
+                     key file after all servers restart (keep a backup of it)",
                     join_ids(&unused)
                 );
             }
@@ -568,12 +581,12 @@ fn print_usage(keys: &MasterKeys, usage: &[(i16, i64)]) {
     for id in ids {
         let n = usage.iter().find(|&&(v, _)| v == id).map_or(0, |&(_, n)| n);
         let state = match (id == active, keys.get(id).is_some(), n) {
-            (true, _, _) => "etkin",
-            (false, true, 0) => "yüklü, kullanılmıyor",
-            (false, true, _) => "yüklü, rotasyon bekliyor",
-            (false, false, _) => "YÜKLÜ DEĞİL",
+            (true, _, _) => "active",
+            (false, true, 0) => "loaded, unused",
+            (false, true, _) => "loaded, awaiting rotation",
+            (false, false, _) => "NOT LOADED",
         };
-        println!("sürüm {id}: {n} sır ({state})");
+        println!("version {id}: {n} secrets ({state})");
     }
 }
 
@@ -584,7 +597,7 @@ fn join_ids(ids: &[i16]) -> String {
         .join(", ")
 }
 
-/// Meta'da kullanılan ama halkada olmayan sürümler.
+/// Versions used in meta but missing from the ring.
 fn unloaded_versions(keys: &MasterKeys, usage: &[(i16, i64)]) -> Vec<i16> {
     usage
         .iter()
@@ -593,7 +606,7 @@ fn unloaded_versions(keys: &MasterKeys, usage: &[(i16, i64)]) -> Vec<i16> {
         .collect()
 }
 
-/// `qala doctor` çıktısı: her denetim bir satır, başarısızsa altında ne yapılacağı.
+/// `qala doctor` output: one line per check, and below a failed one, what to do.
 #[derive(Default)]
 struct Report {
     failed: u32,
@@ -601,7 +614,7 @@ struct Report {
 
 impl Report {
     fn check(&mut self, ok: bool, label: &str, hint: &str) {
-        println!("[{}] {label}", if ok { "ok" } else { "HATA" });
+        println!("[{}] {label}", if ok { "ok" } else { "FAIL" });
         if !ok {
             println!("       -> {hint}");
             self.failed += 1;
@@ -613,8 +626,8 @@ impl Report {
     }
 }
 
-/// Kurulumu denetler: ortam değişkenleri, bağlantılar, migration'lar, yönetim rolünün yetkileri.
-/// Hata varsa sıfırdan farklı çıkış kodu verir.
+/// Checks the installation: environment variables, connections, migrations, the admin role's
+/// privileges. Exits with a non-zero code on failure.
 async fn doctor() -> anyhow::Result<()> {
     let mut r = Report::default();
     let meta_opts = pg_env("QALA_META_URL").ok();
@@ -622,38 +635,38 @@ async fn doctor() -> anyhow::Result<()> {
     r.check(
         meta_opts.is_some(),
         "QALA_META_URL",
-        "ör. postgres://qala_mgmt:...@localhost:5432/qala_meta",
+        "e.g. postgres://qala_mgmt:...@localhost:5432/qala_meta",
     );
     r.check(
         admin_opts.is_some(),
         "QALA_ADMIN_URL",
-        "ör. postgres://qala_mgmt:...@localhost:5432/postgres",
+        "e.g. postgres://qala_mgmt:...@localhost:5432/postgres",
     );
     let keys = master_key();
     r.check(
         keys.is_ok(),
-        "ana anahtar (QALA_MASTER_KEY veya QALA_MASTER_KEY_FILE)",
+        "master key (QALA_MASTER_KEY or QALA_MASTER_KEY_FILE)",
         &keys
             .as_ref()
             .err()
-            .map(|e| format!("{e:#}; anahtar üretmek için: qala master-key generate 1"))
+            .map(|e| format!("{e:#}; to generate a key: qala master-key generate 1"))
             .unwrap_or_default(),
     );
     if let Some(path) = key_file_path()
         && key_file_too_open(&path)
     {
-        r.note("anahtar dosyasını başka kullanıcılar okuyabiliyor: chmod 600 önerilir");
+        r.note("other users can read the key file: chmod 600 is recommended");
     }
 
     if let Some(opts) = meta_opts {
         match PgConnection::connect_with(&opts).await {
             Ok(mut c) => {
-                r.check(true, "meta veritabanına bağlanıldı", "");
+                r.check(true, "connected to the meta database", "");
                 let migrated = sqlx::query("SELECT cors_origins FROM projects LIMIT 1")
                     .execute(&mut c)
                     .await
                     .is_ok();
-                r.check(migrated, "meta migration'ları uygulanmış", "qala migrate");
+                r.check(migrated, "meta migrations applied", "qala migrate");
                 if let (true, Ok(keys)) = (migrated, &keys) {
                     let usage = MetaDb::connect_lazy(opts.clone(), 1)
                         .master_key_usage()
@@ -661,9 +674,9 @@ async fn doctor() -> anyhow::Result<()> {
                     let missing = unloaded_versions(keys, &usage);
                     r.check(
                         missing.is_empty(),
-                        "tüm sırların ana anahtarı yüklü",
+                        "master keys for all secrets are loaded",
                         &format!(
-                            "eksik sürüm {}: anahtar dosyasına geri ekleyin",
+                            "missing version {}: add it back to the key file",
                             join_ids(&missing)
                         ),
                     );
@@ -675,20 +688,20 @@ async fn doctor() -> anyhow::Result<()> {
                         .sum();
                     if pending > 0 {
                         r.note(&format!(
-                            "{pending} sır eski ana anahtar sürümünde: qala master-key rotate"
+                            "{pending} secrets on an old master key version: qala master-key rotate"
                         ));
                     }
                 }
             }
-            Err(e) => r.check(false, "meta veritabanına bağlanıldı", &e.to_string()),
+            Err(e) => r.check(false, "connected to the meta database", &e.to_string()),
         }
     }
 
     if let Some(opts) = admin_opts {
         match PgConnection::connect_with(&opts).await {
             Ok(mut c) => {
-                r.check(true, "yönetim bağlantısı açıldı", "");
-                // (superuser, createrole, createdb, bypassrls, pg_signal_backend üyesi, sürüm)
+                r.check(true, "admin connection opened", "");
+                // (superuser, createrole, createdb, bypassrls, pg_signal_backend member, version)
                 let (sup, role, db, rls, signal, ver): (bool, bool, bool, bool, bool, i32) =
                     sqlx::query_as(
                         "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls,
@@ -700,22 +713,25 @@ async fn doctor() -> anyhow::Result<()> {
                     .await?;
                 r.check(
                     ver >= 190_000,
-                    "PostgreSQL 19 veya üstü",
-                    "Qala yalnızca PostgreSQL 19'da test edilir",
+                    "PostgreSQL 19 or later",
+                    "Qala is only tested on PostgreSQL 19",
                 );
-                r.check(role, "CREATEROLE", "ALTER ROLE <rol> CREATEROLE");
-                r.check(db, "CREATEDB", "ALTER ROLE <rol> CREATEDB");
-                r.check(rls || sup, "BYPASSRLS", "ALTER ROLE <rol> BYPASSRLS");
+                r.check(role, "CREATEROLE", "ALTER ROLE <role> CREATEROLE");
+                r.check(db, "CREATEDB", "ALTER ROLE <role> CREATEDB");
+                r.check(rls || sup, "BYPASSRLS", "ALTER ROLE <role> BYPASSRLS");
                 r.check(
                     signal || sup,
-                    "pg_signal_backend üyeliği",
-                    "GRANT pg_signal_backend TO <rol>",
+                    "pg_signal_backend membership",
+                    "GRANT pg_signal_backend TO <role>",
                 );
                 if sup {
-                    r.note("yönetim rolü superuser: çalışır ama superuser olmayan rol önerilir (docs/deploy.md)");
+                    r.note(
+                        "admin role is a superuser: works, but a non-superuser role is \
+                         recommended (docs/deploy.md)",
+                    );
                 }
             }
-            Err(e) => r.check(false, "yönetim bağlantısı açıldı", &e.to_string()),
+            Err(e) => r.check(false, "admin connection opened", &e.to_string()),
         }
     }
 
@@ -728,31 +744,42 @@ async fn doctor() -> anyhow::Result<()> {
     }
     let origins = std::env::var("QALA_CORS_ORIGINS");
     match (&origins, production) {
-        (Ok(csv), _) => r.check(qala_server::parse_origins(csv).is_ok(), "QALA_CORS_ORIGINS biçimi", "https://uygulama.com,... (yol, * ve sondaki / yok)"),
-        (Err(_), true) => r.check(false, "QALA_CORS_ORIGINS", "QALA_ENV=production iken zorunlu"),
-        (Err(_), false) => r.note("QALA_CORS_ORIGINS yok: her origin'den tarayıcı çağrısına açık (yalnızca geliştirme için)"),
+        (Ok(csv), _) => r.check(
+            qala_server::parse_origins(csv).is_ok(),
+            "QALA_CORS_ORIGINS format",
+            "https://app.example.com,... (no path, no *, no trailing /)",
+        ),
+        (Err(_), true) => r.check(
+            false,
+            "QALA_CORS_ORIGINS",
+            "required when QALA_ENV=production",
+        ),
+        (Err(_), false) => r.note(
+            "QALA_CORS_ORIGINS not set: open to browser calls from any origin (development only)",
+        ),
     }
 
     if r.failed > 0 {
-        bail!("{} denetim başarısız", r.failed);
+        bail!("{} checks failed", r.failed);
     }
-    println!("her şey yolunda");
+    println!("all good");
     Ok(())
 }
 
-// shortcut: bütçe ve havuz sınırları sabit; ayar modülü (qala-settings) gelince yapılandırılır.
-/// Tüm projelerin aynı anda kullanabileceği bağlantı (PG `max_connections` 100 varsayımıyla).
+// shortcut: budget and pool limits are fixed; they become configurable with the settings module
+// (qala-settings).
+/// Connections all projects can use at once (assuming PG `max_connections` is 100).
 const BUDGET: usize = 40;
 const CONNECTIONS_PER_POOL: u32 = 5;
-/// API anahtarı `last_used_at` toplu yazım aralığı.
+/// Batch write interval for API key `last_used_at`.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
-/// Düğüm kalp atışı aralığı (`qala_db::cluster::ALIVE_SECS` içinde birkaç kez).
+/// Node heartbeat interval (several times within `qala_db::cluster::ALIVE_SECS`).
 const NODE_HEARTBEAT: Duration = Duration::from_secs(10);
-/// Webhook'u olan projelerde bekleyen olayların taranma aralığı.
+/// Interval for sweeping pending events in projects that have webhooks.
 const EVENT_SWEEP: Duration = Duration::from_secs(5);
 
-/// `QALA_PUBLIC_URL`: sunucunun dışarıdan görünen kökü; OAuth dönüş adresi bundan kurulur.
-/// Verilmezse OAuth uçları 404 döner.
+/// `QALA_PUBLIC_URL`: the server's externally visible root; the OAuth callback URL is built
+/// from it. If not set, the OAuth endpoints return 404.
 fn public_url() -> anyhow::Result<Option<String>> {
     let Ok(url) = std::env::var("QALA_PUBLIC_URL") else {
         return Ok(None);
@@ -768,11 +795,11 @@ fn public_url() -> anyhow::Result<Option<String>> {
     {
         r
     } else {
-        bail!("QALA_PUBLIC_URL https olmalı (yerel deneme için QALA_WEBHOOK_ALLOW_PRIVATE=1)");
+        bail!("QALA_PUBLIC_URL must be https (QALA_WEBHOOK_ALLOW_PRIVATE=1 for local testing)");
     };
     if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
     {
-        bail!("QALA_PUBLIC_URL yalnızca köktür (ör. https://api.ornek.com), yol içermez");
+        bail!("QALA_PUBLIC_URL is only the root (e.g. https://api.example.com), without a path");
     }
     Ok(Some(url))
 }
@@ -789,11 +816,11 @@ fn parse_events(s: &str) -> anyhow::Result<Vec<String>> {
         .map(str::to_owned)
         .collect();
     if events.is_empty() || events.len() > 32 {
-        bail!("en az bir, en çok 32 olay");
+        bail!("at least one and at most 32 events");
     }
     if let Some(bad) = events.iter().find(|e| !qala_webhooks::known_event(e)) {
         bail!(
-            "bilinmeyen olay {bad:?}; geçerli: {}, app.<ad> ya da *",
+            "unknown event {bad:?}; valid: {}, app.<name> or *",
             qala_webhooks::EVENTS.join(", ")
         );
     }
@@ -801,7 +828,7 @@ fn parse_events(s: &str) -> anyhow::Result<Vec<String>> {
 }
 
 async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
-    let pid = |p: i64| ProjectId::new(p).context("proje kimliği pozitif olmalı");
+    let pid = |p: i64| ProjectId::new(p).context("project id must be positive");
     let meta = meta()?;
     match cmd {
         WebhooksCommand::Create {
@@ -811,7 +838,7 @@ async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
         } => {
             let project = pid(project)?;
             qala_webhooks::validate_url(&url, webhook_allow_private())
-                .with_context(|| format!("{url} kabul edilmedi"))?;
+                .with_context(|| format!("{url} was not accepted"))?;
             let events = parse_events(&events)?;
             let secret = qala_webhooks::WebhookSecret::generate()?;
             let sealed = qala_db::envelope::seal_project_secret(
@@ -821,33 +848,32 @@ async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
                 secret.as_bytes(),
             )?;
             let id = meta.create_webhook(project, &url, &events, &sealed).await?;
-            println!("webhook {id} eklendi ({})", events.join(","));
-            println!(
-                "imza sırrı (yalnızca şimdi gösterilir): {}",
-                secret.reveal()
-            );
+            println!("webhook {id} added ({})", events.join(","));
+            println!("signing secret (shown only now): {}", secret.reveal());
         }
         WebhooksCommand::List { project } => {
             for w in meta.list_webhooks(pid(project)?).await? {
                 let state = match w.disabled_at {
-                    Some(_) => format!("askıda ({} ardışık hata)", w.failures),
-                    None if w.failures > 0 => format!("etkin ({} ardışık hata)", w.failures),
-                    None => "etkin".into(),
+                    Some(_) => format!("suspended ({} consecutive failures)", w.failures),
+                    None if w.failures > 0 => {
+                        format!("enabled ({} consecutive failures)", w.failures)
+                    }
+                    None => "enabled".into(),
                 };
                 println!("{}  {}  [{}]  {state}", w.id, w.url, w.events.join(","));
             }
         }
         WebhooksCommand::Delete { project, id } => {
             if !meta.delete_webhook(pid(project)?, id).await? {
-                bail!("webhook {id} bu projede yok");
+                bail!("webhook {id} not found in this project");
             }
-            println!("webhook {id} silindi");
+            println!("webhook {id} deleted");
         }
         WebhooksCommand::Enable { project, id } => {
             if !meta.enable_webhook(pid(project)?, id).await? {
-                bail!("webhook {id} bu projede yok");
+                bail!("webhook {id} not found in this project");
             }
-            println!("webhook {id} etkin");
+            println!("webhook {id} enabled");
         }
         WebhooksCommand::Deliveries {
             project,
@@ -864,7 +890,7 @@ async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
                     (None, None) => "-".into(),
                 };
                 println!(
-                    "{}  {}  {}  deneme {}  {last}",
+                    "{}  {}  {}  attempts {}  {last}",
                     d.id, d.event, d.status, d.attempts
                 );
             }
@@ -874,9 +900,9 @@ async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
                 .replay_webhook_delivery(pid(project)?, &delivery)
                 .await?
             {
-                bail!("teslim {delivery} bu projede yok");
+                bail!("delivery {delivery} not found in this project");
             }
-            println!("teslim {delivery} yeniden kuyrukta");
+            println!("delivery {delivery} queued again");
         }
         WebhooksCommand::Test { project, id } => {
             let n = meta
@@ -888,9 +914,9 @@ async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
                 )
                 .await?;
             if n == 0 {
-                bail!("webhook {id} bu projede yok ya da askıda");
+                bail!("webhook {id} not found in this project or suspended");
             }
-            println!("webhook.test kuyrukta; `qala webhooks deliveries {project}` ile izleyin");
+            println!("webhook.test queued; follow it with `qala webhooks deliveries {project}`");
         }
     }
     Ok(())
@@ -905,7 +931,7 @@ async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
             secret,
             expires_days,
         } => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(project).context("project id must be positive")?;
             let kind = if secret {
                 KeyKind::Secret
             } else {
@@ -914,30 +940,30 @@ async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
             let ttl = expires_days.map(|d| Duration::from_secs(u64::from(d) * 86_400));
             let (key_id, key) = apikey::create(&meta, id, kind, ttl)
                 .await
-                .context("anahtar yazılamadı (proje var mı?)")?;
-            eprintln!("kimlik: {key_id}");
+                .context("could not write the key (does the project exist?)")?;
+            eprintln!("id: {key_id}");
             if secret {
-                eprintln!("gizli anahtar: yalnızca sunucuda tutun, istemciye veya repoya koymayın");
+                eprintln!("secret key: keep it on the server only, never in a client or a repo");
             }
             println!("{}", key.expose_secret());
         }
         KeysCommand::List { project } => {
-            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(project).context("project id must be positive")?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64);
             println!(
-                "{:<36}  tür  durum      oluşturma         son kullanım      bitiş",
-                "kimlik"
+                "{:<36}  kind  status     created           last used         expires",
+                "id"
             );
             for k in apikey::list(&meta, id).await? {
                 let state = match (k.revoked_at, k.expires_at) {
-                    (Some(_), _) => "iptal",
-                    (None, Some(e)) if e <= now => "süresi doldu",
-                    _ => "geçerli",
+                    (Some(_), _) => "revoked",
+                    (None, Some(e)) if e <= now => "expired",
+                    _ => "valid",
                 };
                 println!(
-                    "{:<36}  {:<3}  {:<9}  {:<16}  {:<16}  {}",
+                    "{:<36}  {:<4}  {:<9}  {:<16}  {:<16}  {}",
                     k.id,
                     k.kind,
                     state,
@@ -952,10 +978,10 @@ async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
             let Some((key_id, new)) =
                 apikey::rotate(&meta, &SecretString::from(key), overlap).await?
             else {
-                bail!("anahtar bulunamadı, iptal edilmiş veya süresi dolmuş");
+                bail!("key not found, revoked or expired");
             };
             eprintln!(
-                "yeni kimlik: {key_id}; eski anahtar {} saat daha geçerli",
+                "new id: {key_id}; the old key stays valid for {} more hours",
                 overlap.min(apikey::MAX_ROTATION_OVERLAP).as_secs() / 3600
             );
             println!("{}", new.expose_secret());
@@ -964,27 +990,27 @@ async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
             let done = match (key, id) {
                 (Some(k), _) => apikey::revoke(&meta, &SecretString::from(k)).await?,
                 (None, Some(id)) => meta.revoke_api_key_id(id).await?,
-                (None, None) => unreachable!("clap en az birini ister"),
+                (None, None) => unreachable!("clap requires at least one"),
             };
             if !done {
-                bail!("anahtar bulunamadı veya zaten iptal edilmiş");
+                bail!("key not found or already revoked");
             }
-            println!("anahtar iptal edildi");
+            println!("key revoked");
         }
     }
     Ok(())
 }
 
 async fn usage(project: i64, days: u16) -> anyhow::Result<()> {
-    let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+    let id = ProjectId::new(project).context("project id must be positive")?;
     let rows = meta()?.usage(id, i32::from(days)).await?;
     if rows.is_empty() {
-        println!("son {days} günde kayıt yok");
+        println!("no records in the last {days} days");
         return Ok(());
     }
     println!(
         "{:<10}  {:>12}  {:>12}  {:>12}",
-        "gün", "rest", "auth", "429"
+        "day", "rest", "auth", "429"
     );
     let mut i = 0;
     while i < rows.len() {
@@ -1003,7 +1029,7 @@ async fn usage(project: i64, days: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Unix saniyesi → `YYYY-MM-DD HH:MM` (UTC).
+/// Unix seconds → `YYYY-MM-DD HH:MM` (UTC).
 fn utc(secs: Option<i64>) -> String {
     let Some(secs) = secs else {
         return "-".into();
@@ -1026,7 +1052,7 @@ fn utc(secs: Option<i64>) -> String {
     )
 }
 
-/// `qala secrets scan`: anahtarlar maskelenerek yazılır, değerleri asla çıktıya düşmez.
+/// `qala secrets scan`: keys are printed masked; their values never reach the output.
 fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
     use qala_auth::apikey::{KeyKind, find_keys};
     const SKIP: &[&str] = &[".git", "target", "node_modules"];
@@ -1035,7 +1061,7 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let entries =
-            std::fs::read_dir(&d).with_context(|| format!("{} okunamadı", d.display()))?;
+            std::fs::read_dir(&d).with_context(|| format!("could not read {}", d.display()))?;
         for e in entries {
             let e = e?;
             let path = e.path();
@@ -1059,7 +1085,7 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
                 let label = match found.kind {
                     KeyKind::Secret => {
                         secret += 1;
-                        "GİZLİ"
+                        "SECRET"
                     }
                     KeyKind::Publishable => {
                         public += 1;
@@ -1067,7 +1093,7 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
                     }
                 };
                 println!(
-                    "{}:{line}: {label} anahtar, proje {} (qala_{}_…)",
+                    "{}:{line}: {label} key, project {} (qala_{}_…)",
                     path.display(),
                     found.project,
                     found.kind.as_str()
@@ -1075,17 +1101,18 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
             }
         }
     }
-    eprintln!("{files} dosya tarandı: {secret} gizli, {public} yayımlanabilir anahtar");
+    eprintln!("{files} files scanned: {secret} secret, {public} publishable keys");
     if secret > 0 {
-        bail!("gizli anahtar bulundu: iptal edin (`qala keys revoke`) ve dosyadan çıkarın");
+        bail!("secret key found: revoke it (`qala keys revoke`) and remove it from the file");
     }
     Ok(())
 }
 
-/// `QALA_STORAGE_DIR` verilmişse Storage uçları açılır; dosyalar bu dizinde (tek düğüm).
+/// If `QALA_STORAGE_DIR` is set, the Storage endpoints are enabled; files live in this
+/// directory (single node).
 fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
     let Ok(dir) = std::env::var("QALA_STORAGE_DIR") else {
-        tracing::info!("QALA_STORAGE_DIR yok: Storage uçları kapalı");
+        tracing::info!("QALA_STORAGE_DIR not set: Storage endpoints disabled");
         return Ok(None);
     };
     let max = match std::env::var("QALA_STORAGE_MAX_BYTES") {
@@ -1093,21 +1120,21 @@ fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
             .parse::<u64>()
             .ok()
             .filter(|n| *n > 0)
-            .context("QALA_STORAGE_MAX_BYTES pozitif bir sayı olmalı")?,
+            .context("QALA_STORAGE_MAX_BYTES must be a positive number")?,
         Err(_) => qala_server::DEFAULT_STORAGE_MAX_BYTES,
     };
     let storage = qala_server::Storage::new(dir, max);
     Ok(Some(match scanner()? {
         Some(s) => {
-            tracing::info!(scanner = s.name(), "yüklemeler virüs taramasından geçer");
+            tracing::info!(scanner = s.name(), "uploads are virus scanned");
             storage.with_scanner(s)
         }
         None => storage,
     }))
 }
 
-/// `QALA_CLAMAV=host:port` → ClamAV (`clamd`); `QALA_SCAN=eicar` → yalnızca EICAR test dizesini
-/// tanıyan yerel tarayıcı (geliştirme). İkisi yoksa tarama yok.
+/// `QALA_CLAMAV=host:port` → ClamAV (`clamd`); `QALA_SCAN=eicar` → a local scanner that only
+/// recognizes the EICAR test string (development). Without either, no scanning.
 fn scanner() -> anyhow::Result<Option<Arc<dyn qala_server::scan::VirusScanner>>> {
     if let Ok(addr) = std::env::var("QALA_CLAMAV") {
         let secs = match std::env::var("QALA_CLAMAV_TIMEOUT_SECS") {
@@ -1115,7 +1142,7 @@ fn scanner() -> anyhow::Result<Option<Arc<dyn qala_server::scan::VirusScanner>>>
                 .parse::<u64>()
                 .ok()
                 .filter(|n| *n > 0)
-                .context("QALA_CLAMAV_TIMEOUT_SECS pozitif bir sayı olmalı")?,
+                .context("QALA_CLAMAV_TIMEOUT_SECS must be a positive number")?,
             Err(_) => 30,
         };
         return Ok(Some(Arc::new(qala_server::scan::Clamd::new(
@@ -1125,7 +1152,7 @@ fn scanner() -> anyhow::Result<Option<Arc<dyn qala_server::scan::VirusScanner>>>
     }
     match std::env::var("QALA_SCAN").as_deref() {
         Ok("eicar") => Ok(Some(Arc::new(qala_server::scan::Eicar))),
-        Ok(other) => bail!("QALA_SCAN: bilinmeyen tarayıcı {other:?} (yalnızca eicar)"),
+        Ok(other) => bail!("QALA_SCAN: unknown scanner {other:?} (only eicar)"),
         Err(_) => Ok(None),
     }
 }
@@ -1134,7 +1161,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let problems = production_problems();
     if !problems.is_empty() {
         bail!(
-            "QALA_ENV=production denetimi:\n  - {}",
+            "QALA_ENV=production check:\n  - {}",
             problems.join("\n  - ")
         );
     }
@@ -1146,9 +1173,10 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let master = master_key()?;
     let master_for_hooks = master.clone();
     let master_for_oauth = master.clone();
-    // Proje veritabanları meta ile aynı kümede.
-    // shortcut: yalnızca host / port / sslmode taşınır, sslrootcert gibi TLS ayarları proje
-    // havuzlarına geçmez; özel CA ile verify-full gereken kurulumda meta seçeneklerinden türetilir.
+    // Project databases are on the same cluster as meta.
+    // shortcut: only host / port / sslmode carry over; TLS settings such as sslrootcert do not
+    // reach the project pools; derive them from the meta options for setups that need
+    // verify-full with a custom CA.
     let registry = Arc::new(PoolRegistry::new(
         meta.clone(),
         master.clone(),
@@ -1166,18 +1194,19 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let rps = match std::env::var("QALA_PROJECT_RPS") {
         Ok(v) => v
             .parse::<u32>()
-            .context("QALA_PROJECT_RPS bir sayı olmalı (0: sınır yok)")?,
+            .context("QALA_PROJECT_RPS must be a number (0: no limit)")?,
         Err(_) => qala_auth::DEFAULT_PROJECT_RPS,
     };
     let auth = Arc::new(
         Auth::new(meta.clone(), master.clone(), registry.clone(), hashes)?
             .with_project_rate(rps, rps.saturating_mul(2))
-            // Giriş / ikinci adım deneme sayaçları meta'da: birden çok düğüm aynı sınırı görür.
+            // Sign-in / second-factor attempt counters live in meta: all nodes see the same
+            // limit.
             .with_shared_limits(true),
     );
 
-    // API anahtarı kullanım zamanları ve proje kullanım sayaçları bellekte toplanır,
-    // birkaç saniyede bir topluca yazılır.
+    // API key usage times and project usage counters are collected in memory and written in
+    // batches every few seconds.
     {
         let auth = auth.clone();
         tokio::spawn(async move {
@@ -1185,16 +1214,16 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             loop {
                 tick.tick().await;
                 if let Err(e) = auth.flush_key_usage().await {
-                    tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
+                    tracing::warn!(error = %e, "could not write key usage times");
                 }
                 if let Err(e) = auth.flush_usage().await {
-                    tracing::warn!(error = %e, "kullanım sayaçları yazılamadı");
+                    tracing::warn!(error = %e, "could not write usage counters");
                 }
             }
         });
     }
 
-    // Çok düğüm: önbellek geçersizleştirme kanalı ve düğüm kalp atışı (docs/cluster.md).
+    // Multi-node: cache invalidation channel and node heartbeat (docs/cluster.md).
     let (stop_cluster, cluster_stopped) = tokio::sync::watch::channel(false);
     let node = uuid::Uuid::now_v7();
     let node_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "qala".into());
@@ -1207,7 +1236,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         cluster_stopped,
     ));
 
-    // Outbox işçisi: yönetim rolü (`QALA_ADMIN_URL`) verilmişse bu süreçte çalışır.
+    // Outbox worker: runs in this process if the admin role (`QALA_ADMIN_URL`) is set.
     let (stop_jobs, jobs_stopped) = tokio::sync::watch::channel(false);
     let jobs = match std::env::var("QALA_ADMIN_URL") {
         Ok(_) => {
@@ -1217,13 +1246,14 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         }
         Err(_) => {
             tracing::warn!(
-                "QALA_ADMIN_URL yok: bu süreç arka plan işlerini (kurulum, silme) çalıştırmaz"
+                "QALA_ADMIN_URL not set: this process does not run background jobs \
+                 (provisioning, deletion)"
             );
             None
         }
     };
 
-    // Webhook teslim işçisi: her süreçte çalışır (teslimler `SKIP LOCKED` ile paylaşılır).
+    // Webhook delivery worker: runs in every process (deliveries are shared with `SKIP LOCKED`).
     let hooks = tokio::spawn(
         qala_webhooks::Dispatcher::new(
             meta.clone(),
@@ -1233,8 +1263,8 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         .run(stop_jobs.subscribe()),
     );
 
-    // Olay taşıyıcı: webhook'u olan projelerde `qala.events`'te kalanları (yazmadan hemen sonraki
-    // taşıma başarısızsa ya da olay sahibin kendi tetikleyicisinden geldiyse) kuyruğa alır.
+    // Event relay: in projects with webhooks, queues what is left in `qala.events` (if the relay
+    // right after the write failed, or the event came from the owner's own trigger).
     {
         let auth = auth.clone();
         let meta = meta.clone();
@@ -1249,7 +1279,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
                 let projects = match meta.projects_with_webhooks().await {
                     Ok(p) => p,
                     Err(e) => {
-                        tracing::warn!(error = %e, "webhook'lu projeler okunamadı");
+                        tracing::warn!(error = %e, "could not read projects with webhooks");
                         continue;
                     }
                 };
@@ -1260,39 +1290,39 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         });
     }
 
-    // Boştaki havuzlar kapanır; aksi halde tavan dolunca yeni projeler beklemeye girer.
-    // Süresi dolan refresh token'lar da silinir (geri dönmeyen kullanıcılarınki dahil).
+    // Idle pools are closed; otherwise new projects would wait once the ceiling is reached.
+    // Expired refresh tokens are also deleted (including those of users who never come back).
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
             let closed = registry.evict_idle().await;
             if closed > 0 {
-                tracing::debug!(closed, "boştaki proje havuzları kapatıldı");
+                tracing::debug!(closed, "closed idle project pools");
             }
-            // Başka süreçte silinmiş / geri dönüşüm kutusuna alınmış projeler.
+            // Projects deleted / moved to the recycle bin by another process.
             match registry.evict_inactive().await {
                 Ok(0) => {}
-                Ok(n) => tracing::info!(closed = n, "etkin olmayan projelerin havuzları kapatıldı"),
-                Err(e) => tracing::warn!(error = %e, "proje durumları okunamadı"),
+                Ok(n) => tracing::info!(closed = n, "closed pools of inactive projects"),
+                Err(e) => tracing::warn!(error = %e, "could not read project statuses"),
             }
             if let Err(e) = meta.delete_expired_refresh_tokens(10_000).await {
-                tracing::warn!(error = %e, "süresi dolan refresh token'lar silinemedi");
+                tracing::warn!(error = %e, "could not delete expired refresh tokens");
             }
             if let Err(e) = meta.delete_expired_idempotency(10_000).await {
-                tracing::warn!(error = %e, "eski idempotency kayıtları silinemedi");
+                tracing::warn!(error = %e, "could not delete old idempotency records");
             }
             if let Err(e) = meta.delete_old_webhook_deliveries(10_000).await {
-                tracing::warn!(error = %e, "eski webhook teslimleri silinemedi");
+                tracing::warn!(error = %e, "could not delete old webhook deliveries");
             }
             if let Err(e) = meta.delete_expired_rate_counters(10_000).await {
-                tracing::warn!(error = %e, "süresi dolan deneme sayaçları silinemedi");
+                tracing::warn!(error = %e, "could not delete expired attempt counters");
             }
             if let Err(e) = meta.delete_expired_mfa_challenges(10_000).await {
-                tracing::warn!(error = %e, "süresi dolan ikinci adım girişleri silinemedi");
+                tracing::warn!(error = %e, "could not delete expired second-factor challenges");
             }
             if let Err(e) = meta.delete_expired_oauth().await {
-                tracing::warn!(error = %e, "süresi dolan OAuth durumları silinemedi");
+                tracing::warn!(error = %e, "could not delete expired OAuth states");
             }
         }
     });
@@ -1300,11 +1330,11 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let origins = cors_origins()?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .with_context(|| format!("{listen} dinlenemedi"))?;
-    tracing::info!(%listen, "qala dinliyor");
+        .with_context(|| format!("could not listen on {listen}"))?;
+    tracing::info!(%listen, "qala listening");
     let mut router = qala_server::router_with(auth.clone(), origins, storage_config()?);
     if let Some(url) = public_url()? {
-        tracing::info!(%url, "OAuth girişi açık");
+        tracing::info!(%url, "OAuth sign-in enabled");
         router = qala_server::with_oauth(
             router,
             qala_server::OAuthWeb::new(
@@ -1318,15 +1348,15 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
-    // Kapanırken bellekte kalan sayaçlar kaybolmasın.
+    // Do not lose the counters still in memory on shutdown.
     if let Err(e) = auth.flush_usage().await {
-        tracing::warn!(error = %e, "kullanım sayaçları yazılamadı");
+        tracing::warn!(error = %e, "could not write usage counters");
     }
     if let Err(e) = auth.flush_key_usage().await {
-        tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
+        tracing::warn!(error = %e, "could not write key usage times");
     }
     let _ = stop_jobs.send(true);
-    // Kalp atışı döngüsü düğüm kaydını siler.
+    // The heartbeat loop deletes the node record.
     let _ = stop_cluster.send(true);
     let _ = cluster.await;
     let _ = heartbeat.await;
@@ -1341,8 +1371,9 @@ fn is_production() -> bool {
     std::env::var("QALA_ENV").is_ok_and(|e| e == "production")
 }
 
-/// `QALA_ENV=production` iken sunucunun başlamasını engelleyen eksikler (geliştirmede boş).
-/// CORS listesi `cors_origins`'te denetlenir. HTTPS önündeki vekilde (Caddy) sonlanır, SMTP henüz yok.
+/// Problems that keep the server from starting when `QALA_ENV=production` (empty in
+/// development). The CORS list is checked in `cors_origins`. HTTPS terminates at the proxy in
+/// front (Caddy); there is no SMTP yet.
 fn production_problems() -> Vec<String> {
     if !is_production() {
         return Vec::new();
@@ -1357,34 +1388,36 @@ fn production_problems() -> Vec<String> {
     }
     if std::env::var("QALA_SCAN").is_ok_and(|v| v == "eicar") {
         out.push(
-            "QALA_SCAN=eicar: yalnızca test dizesini tanır, gerçek koruma sağlamaz; \
-             QALA_CLAMAV=host:port kullanın"
+            "QALA_SCAN=eicar: only recognizes the test string and gives no real protection; \
+             use QALA_CLAMAV=host:port"
                 .into(),
         );
     }
     if webhook_allow_private() {
         out.push(
-            "QALA_WEBHOOK_ALLOW_PRIVATE: webhook'lar yerel ağa gönderilebilir (SSRF); \
-             yalnızca geliştirme içindir"
+            "QALA_WEBHOOK_ALLOW_PRIVATE: webhooks can be sent to the local network (SSRF); \
+             for development only"
                 .into(),
         );
     }
     out
 }
 
-/// Prodüksiyonda engellemeyen ama önerilmeyen ayarlar.
+/// Settings that do not block production but are not recommended.
 fn production_warnings() -> Vec<&'static str> {
     let mut out = Vec::new();
     if is_production() && std::env::var("QALA_MASTER_KEY").is_ok() {
         out.push(
-            "ana anahtar ortam değişkeninde (QALA_MASTER_KEY): süreç ortamı döküm ve hata \
-             raporlarına sızabilir; QALA_MASTER_KEY_FILE (izin 0600) önerilir",
+            "master key in an environment variable (QALA_MASTER_KEY): the process environment \
+             can leak into dumps and error reports; QALA_MASTER_KEY_FILE (mode 0600) is \
+             recommended",
         );
     }
     out
 }
 
-/// Ağ üzerinden bağlantı `sslmode=verify-full` olmalı; aynı makine (loopback, Unix soketi) muaf.
+/// Connections over the network must use `sslmode=verify-full`; the same machine (loopback,
+/// Unix socket) is exempt.
 fn tls_problem(opts: &PgConnectOptions) -> Option<String> {
     let host = opts.get_host();
     let local = host.starts_with('/')
@@ -1395,29 +1428,33 @@ fn tls_problem(opts: &PgConnectOptions) -> Option<String> {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     (!local && !matches!(opts.get_ssl_mode(), PgSslMode::VerifyFull)).then(|| {
-        format!("{host} ağ üzerinde; sslmode=verify-full gerekli (sertifika ve ana makine adı doğrulanır)")
+        format!(
+            "{host} is on the network; sslmode=verify-full is required \
+             (certificate and host name are verified)"
+        )
     })
 }
 
-/// `QALA_CORS_ORIGINS` yoksa her origin'e açık (geliştirme); `QALA_ENV=production` iken zorunlu.
+/// Without `QALA_CORS_ORIGINS`, open to every origin (development); required when
+/// `QALA_ENV=production`.
 fn cors_origins() -> anyhow::Result<Option<Vec<qala_server::HeaderValue>>> {
     match std::env::var("QALA_CORS_ORIGINS") {
         Ok(csv) => Ok(Some(
             qala_server::parse_origins(&csv).map_err(anyhow::Error::msg)?,
         )),
         Err(_) if is_production() => {
-            anyhow::bail!("QALA_ENV=production iken QALA_CORS_ORIGINS zorunlu")
+            anyhow::bail!("QALA_CORS_ORIGINS is required when QALA_ENV=production")
         }
         Err(_) => {
-            tracing::warn!("QALA_CORS_ORIGINS yok: her origin'den tarayıcı çağrısına açık");
+            tracing::warn!("QALA_CORS_ORIGINS not set: open to browser calls from any origin");
             Ok(None)
         }
     }
 }
 
-/// `origins` yoksa liste silinir.
+/// Without `origins`, the list is cleared.
 async fn cors(id: i64, origins: Option<String>) -> anyhow::Result<()> {
-    let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+    let id = ProjectId::new(id).context("project id must be positive")?;
     let list = origins
         .map(|csv| {
             let parsed = qala_server::parse_origins(&csv).map_err(anyhow::Error::msg)?;
@@ -1431,9 +1468,9 @@ async fn cors(id: i64, origins: Option<String>) -> anyhow::Result<()> {
         .set_project_cors_origins(id, list.as_deref())
         .await?
     {
-        bail!("proje {id} yok");
+        bail!("project {id} not found");
     }
-    println!("proje {id} CORS listesi güncellendi");
+    println!("project {id} CORS list updated");
     Ok(())
 }
 
@@ -1443,13 +1480,13 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
         ProjectCommand::Create { slug } => meta
             .create_project(&slug)
             .await
-            .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?,
+            .context("could not create the project record (the slug may be invalid or taken)")?,
         ProjectCommand::Provision { id } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             meta.enqueue_op(OpKind::Provision, id).await?;
             id
         }
-        ProjectCommand::Cors { .. } => unreachable!("main ayrı işler"),
+        ProjectCommand::Cors { .. } => unreachable!("handled separately in main"),
         ProjectCommand::Branch {
             from,
             slug,
@@ -1460,55 +1497,55 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
             for p in meta.list_projects().await? {
                 let note = p
                     .deletes_in_secs
-                    .map(|s| format!("  ({} sonra kalıcı silinir)", human_secs(s)))
+                    .map(|s| format!("  (deleted permanently in {})", human_secs(s)))
                     .unwrap_or_default();
                 println!("{:>6}  {:<40}  {}{note}", p.id, p.slug, p.status);
             }
             return Ok(());
         }
         ProjectCommand::Delete { id, days, now } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             if now {
                 if !meta.delete_project_now(id).await? {
-                    bail!("proje {id} yok veya zaten siliniyor");
+                    bail!("project {id} not found or already being deleted");
                 }
                 id
             } else {
                 let retention = Duration::from_secs(u64::from(days) * 24 * 3600);
                 if !meta.soft_delete_project(id, retention).await? {
-                    bail!("proje {id} yok veya etkin değil");
+                    bail!("project {id} not found or not active");
                 }
                 println!(
-                    "proje {id} geri dönüşüm kutusunda; {days} gün sonra kalıcı silinir \
-                     (`qala project restore {id}` ile geri alınır)"
+                    "project {id} is in the recycle bin; deleted permanently in {days} days \
+                     (restore it with `qala project restore {id}`)"
                 );
                 return Ok(());
             }
         }
         ProjectCommand::Restore { id } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             if !meta.restore_project(id).await? {
-                bail!("proje {id} geri dönüşüm kutusunda değil");
+                bail!("project {id} is not in the recycle bin");
             }
-            println!("proje {id} geri alındı");
+            println!("project {id} restored");
             return Ok(());
         }
         ProjectCommand::McpWrites { id, state } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             let on = state == "on";
             if !meta.set_project_mcp_writes(id, on).await? {
-                bail!("proje {id} yok");
+                bail!("project {id} not found");
             }
             println!(
-                "proje {id}: MCP yazma araçları {}",
-                if on { "açık" } else { "kapalı" }
+                "project {id}: MCP write tools {}",
+                if on { "on" } else { "off" }
             );
             return Ok(());
         }
         ProjectCommand::Vector { id } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             provisioner(&meta)?.enable_vector(id).await?;
-            println!("proje {id}: vector eklentisi açık");
+            println!("project {id}: vector extension enabled");
             return Ok(());
         }
         ProjectCommand::Passkeys {
@@ -1517,32 +1554,34 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
             origins,
             off,
         } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             let cfg = match (off, rp_id) {
                 (false, Some(rp)) => {
                     let rp = qala_webauthn::RelyingParty::new(&rp, &rp, origins)
-                        .map_err(|e| anyhow::anyhow!("geçersiz ayar: {e}"))?;
+                        .map_err(|e| anyhow::anyhow!("invalid settings: {e}"))?;
                     Some((rp.id, rp.origins))
                 }
                 _ => None,
             };
             let set = cfg.as_ref().map(|(r, o)| (r.as_str(), o.as_slice()));
             if !meta.set_project_webauthn(id, set).await? {
-                bail!("proje {id} yok");
+                bail!("project {id} not found");
             }
             match cfg {
-                Some((rp, o)) => println!("proje {id}: passkey açık (rp {rp}, {})", o.join(", ")),
-                None => println!("proje {id}: passkey kapalı"),
+                Some((rp, o)) => {
+                    println!("project {id}: passkey enabled (rp {rp}, {})", o.join(", "))
+                }
+                None => println!("project {id}: passkey disabled"),
             }
             return Ok(());
         }
         ProjectCommand::Upgrade { id } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             provisioner(&meta)?
                 .upgrade(id)
                 .await
-                .with_context(|| format!("proje {id} güncellenemedi"))?;
-            println!("proje {id} güncel");
+                .with_context(|| format!("could not upgrade project {id}"))?;
+            println!("project {id} is up to date");
             return Ok(());
         }
     };
@@ -1550,18 +1589,20 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
     let outcomes = worker.drain_project(id).await?;
     for o in &outcomes {
         match o {
-            Outcome::Done(op) | Outcome::Obsolete(op) => println!("proje {id}: {} tamam", op.kind),
+            Outcome::Done(op) | Outcome::Obsolete(op) => println!("project {id}: {} done", op.kind),
             Outcome::Retry { op, error } | Outcome::Dead { op, error } => bail!(
-                "proje {id}: {} başarısız: {error}\nİş kuyrukta; sunucunun işçisi yeniden dener \
-                 (`qala jobs list`, `qala jobs run`)",
+                "project {id}: {} failed: {error}\nThe job is queued; the server's worker will \
+                 retry it (`qala jobs list`, `qala jobs run`)",
                 op.kind
             ),
-            Outcome::Lost(op) => println!("proje {id}: {} başka işçide sürüyor", op.kind),
+            Outcome::Lost(op) => {
+                println!("project {id}: {} is running in another worker", op.kind)
+            }
         }
     }
     if outcomes.is_empty() {
         println!(
-            "proje {id}: çalıştırılacak iş yok (kuyrukta bekliyor olabilir: `qala jobs list`)"
+            "project {id}: no jobs to run (one may be waiting in the queue: `qala jobs list`)"
         );
     }
     Ok(())
@@ -1574,11 +1615,11 @@ async fn branch(
     anonymize: bool,
     seed: Option<String>,
 ) -> anyhow::Result<()> {
-    let src = ProjectId::new(from).context("proje kimliği pozitif olmalı")?;
+    let src = ProjectId::new(from).context("project id must be positive")?;
     let prov = provisioner(meta)?;
     prov.user_sql_history(src)
         .await
-        .with_context(|| format!("kaynak proje {src} okunamadı"))?;
+        .with_context(|| format!("could not read source project {src}"))?;
     let seed = match seed {
         Some(s) => s,
         None => qala_tenant::BranchOptions::random_seed()?,
@@ -1587,34 +1628,35 @@ async fn branch(
     let dst = new_project(meta, slug).await?;
     let copied = prov.branch_into(src, dst, &opts).await.with_context(|| {
         format!(
-            "kopya yarıda kaldı; proje {dst} eksik, `qala project delete {dst} --now` ile silip tekrar deneyin"
+            "copy stopped halfway; project {dst} is incomplete, delete it with \
+             `qala project delete {dst} --now` and try again"
         )
     })?;
     for t in &copied {
         let masked = if t.masked.is_empty() {
             String::new()
         } else {
-            format!("  maskeli: {}", t.masked.join(", "))
+            format!("  masked: {}", t.masked.join(", "))
         };
-        println!("{:<40} {:>10} satır{masked}", t.table, t.rows);
+        println!("{:<40} {:>10} rows{masked}", t.table, t.rows);
     }
     println!(
-        "proje {src} → proje {dst} ({slug}){}",
-        if anonymize { ", anonimleştirildi" } else { "" }
+        "project {src} → project {dst} ({slug}){}",
+        if anonymize { ", anonymized" } else { "" }
     );
     Ok(())
 }
 
-/// Proje kaydı açar ve kurulumunu bu süreçte tamamlar.
+/// Creates a project record and finishes its provisioning in this process.
 async fn new_project(meta: &MetaDb, slug: &str) -> anyhow::Result<ProjectId> {
     let id = meta
         .create_project(slug)
         .await
-        .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?;
+        .context("could not create the project record (the slug may be invalid or taken)")?;
     let worker = Worker::new(meta.clone(), provisioner(meta)?);
     for o in worker.drain_project(id).await? {
         if let Outcome::Retry { op, error } | Outcome::Dead { op, error } = o {
-            bail!("proje {id}: {} başarısız: {error}", op.kind);
+            bail!("project {id}: {} failed: {error}", op.kind);
         }
     }
     Ok(id)
@@ -1626,7 +1668,7 @@ fn storage_dir() -> Option<PathBuf> {
 
 fn print_tables(m: &qala_tenant::backup::Manifest) {
     for t in &m.tables {
-        println!("{:<40} {:>10} satır", t.table, t.rows);
+        println!("{:<40} {:>10} rows", t.table, t.rows);
     }
 }
 
@@ -1636,17 +1678,17 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
     let storage = storage_dir();
     match cmd {
         BackupCommand::Create { id, out, verify } => {
-            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let id = ProjectId::new(id).context("project id must be positive")?;
             let r = prov
                 .backup(id, &out, storage.as_deref(), verify)
                 .await
-                .with_context(|| format!("proje {id} yedeklenemedi"))?;
+                .with_context(|| format!("could not back up project {id}"))?;
             print_tables(&r.manifest);
             for m in &r.missing_files {
-                eprintln!("uyarı: nesne {m} kayıtlı ama dosyası depoda yok");
+                eprintln!("warning: object {m} is recorded but its file is missing from storage");
             }
             println!(
-                "proje {id} → {} ({} bayt, {} dosya, {:.1} sn; anlık görüntü {})",
+                "project {id} → {} ({} bytes, {} files, {:.1} s; snapshot {})",
                 out.display(),
                 r.bytes,
                 r.manifest.files,
@@ -1662,13 +1704,13 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
                 .await
                 .with_context(|| {
                     format!(
-                        "geri yükleme yarıda kaldı; proje {dst} eksik, \
-                         `qala project delete {dst} --now` ile silip tekrar deneyin"
+                        "restore stopped halfway; project {dst} is incomplete, delete it with \
+                         `qala project delete {dst} --now` and try again"
                     )
                 })?;
             print_tables(&r.manifest);
             println!(
-                "{} → proje {dst} ({as_project}): {} bayt, {} dosya, {:.1} sn. Yeni anahtar: \
+                "{} → project {dst} ({as_project}): {} bytes, {} files, {:.1} s. New key: \
                  `qala keys create {dst}`",
                 dir.display(),
                 r.bytes,
@@ -1677,7 +1719,7 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
             );
         }
         BackupCommand::Drill { id, keep } => {
-            let src = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            let src = ProjectId::new(id).context("project id must be positive")?;
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1704,7 +1746,7 @@ async fn drill(
     let b = prov
         .backup(src, dir, storage, true)
         .await
-        .with_context(|| format!("proje {src} yedeklenemedi"))?;
+        .with_context(|| format!("could not back up project {src}"))?;
     let slug = format!("drill-{}-{stamp}", src.get());
     let dst = new_project(meta, &slug).await?;
     let r = prov.restore(dir, dst, storage).await;
@@ -1714,7 +1756,8 @@ async fn drill(
             .drain_project(dst)
             .await?;
     }
-    let r = r.with_context(|| format!("tatbikat başarısız: yedek proje {dst}'e yüklenemedi"))?;
+    let r =
+        r.with_context(|| format!("drill failed: could not load the backup into project {dst}"))?;
     let rows: u64 = r.manifest.tables.iter().map(|t| t.rows).sum();
     Ok(serde_json::json!({
         "project": src.get(),
@@ -1726,9 +1769,9 @@ async fn drill(
         "backup_bytes": b.bytes,
         "files": b.manifest.files,
         "missing_files": b.missing_files.len(),
-        // RPO: bu tatbikatta yedeğin yaşı; zamanlanmış yedekte aralık kadardır.
+        // RPO: the age of the backup in this drill; with scheduled backups, up to the interval.
         "backup_secs": b.elapsed.as_secs_f64(),
-        // RTO: boş projeye geri yükleme süresi (proje kurulumu hariç).
+        // RTO: time to restore into an empty project (excluding project provisioning).
         "restore_secs": r.elapsed.as_secs_f64(),
         "kept_project": keep.then_some(dst.get()),
     }))
@@ -1742,24 +1785,24 @@ async fn jobs(cmd: JobsCommand) -> anyhow::Result<()> {
                 let state = if op.dead {
                     "dead-letter".to_owned()
                 } else if op.due_in_secs > 0 {
-                    format!("{} sonra", human_secs(op.due_in_secs))
+                    format!("in {}", human_secs(op.due_in_secs))
                 } else {
-                    "sırada".to_owned()
+                    "queued".to_owned()
                 };
                 println!(
-                    "{:>6}  {:<11}  proje {:<6}  deneme {}/{}  {state}",
+                    "{:>6}  {:<11}  project {:<6}  attempt {}/{}  {state}",
                     op.id, op.kind, op.project, op.attempts, op.max_attempts
                 );
                 if let Some(e) = op.last_error {
-                    println!("        son hata: {e}");
+                    println!("        last error: {e}");
                 }
             }
         }
         JobsCommand::Retry { id } => {
             if !meta.retry_op(id).await? {
-                bail!("iş {id} dead-letter'da değil veya aynı türden canlı iş var");
+                bail!("job {id} is not in dead-letter, or a live job of the same kind exists");
             }
-            println!("iş {id} kuyruğa döndü");
+            println!("job {id} returned to the queue");
         }
         JobsCommand::Run => {
             let worker = Worker::new(meta.clone(), provisioner(&meta)?);
@@ -1769,15 +1812,18 @@ async fn jobs(cmd: JobsCommand) -> anyhow::Result<()> {
                 n += 1;
                 let op = o.op();
                 let state = match &o {
-                    Outcome::Done(_) => "tamam".to_owned(),
-                    Outcome::Obsolete(_) => "geçersiz, çıkarıldı".to_owned(),
-                    Outcome::Retry { error, .. } => format!("yeniden denenecek: {error}"),
+                    Outcome::Done(_) => "done".to_owned(),
+                    Outcome::Obsolete(_) => "obsolete, removed".to_owned(),
+                    Outcome::Retry { error, .. } => format!("will retry: {error}"),
                     Outcome::Dead { error, .. } => format!("dead-letter: {error}"),
-                    Outcome::Lost(_) => "başka işçiye geçti".to_owned(),
+                    Outcome::Lost(_) => "taken over by another worker".to_owned(),
                 };
-                println!("iş {} ({} proje {}): {state}", op.id, op.kind, op.project);
+                println!(
+                    "job {} ({} project {}): {state}",
+                    op.id, op.kind, op.project
+                );
             }
-            println!("{n} iş çalıştı");
+            println!("{n} jobs ran");
         }
     }
     Ok(())
@@ -1785,10 +1831,10 @@ async fn jobs(cmd: JobsCommand) -> anyhow::Result<()> {
 
 fn human_secs(s: i64) -> String {
     match s {
-        s if s >= 86_400 => format!("{} gün", s / 86_400),
-        s if s >= 3_600 => format!("{} saat", s / 3_600),
-        s if s >= 60 => format!("{} dk", s / 60),
-        s => format!("{s} sn"),
+        s if s >= 86_400 => format!("{} days", s / 86_400),
+        s if s >= 3_600 => format!("{} hours", s / 3_600),
+        s if s >= 60 => format!("{} min", s / 60),
+        s => format!("{s} s"),
     }
 }
 
@@ -1800,10 +1846,10 @@ fn provisioner(meta: &MetaDb) -> anyhow::Result<Provisioner> {
     ))
 }
 
-/// Meta veritabanı (`QALA_META_URL`); CLI tek iş yaptığı için iki bağlantı yeter.
+/// Meta database (`QALA_META_URL`); two connections are enough because the CLI does one job.
 async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
     let meta = meta()?;
-    let pid = |id: i64| ProjectId::new(id).context("proje kimliği pozitif olmalı");
+    let pid = |id: i64| ProjectId::new(id).context("project id must be positive");
     match cmd {
         OauthCommand::Set {
             project,
@@ -1823,10 +1869,11 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
                     && name.bytes().all(|b| {
                         b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
                     }),
-                "sağlayıcı adı küçük harfle başlar; küçük harf, rakam, `-`, `_` (en çok 32)"
+                "provider name starts with a lowercase letter; lowercase letters, digits, `-`, \
+                 `_` (at most 32)"
             );
             let kind = qala_oauth::Kind::parse(&kind)
-                .with_context(|| format!("bilinmeyen tür: {kind} (github, google, oidc)"))?;
+                .with_context(|| format!("unknown kind: {kind} (github, google, oidc)"))?;
             let mut config = match kind {
                 qala_oauth::Kind::Github => qala_oauth::Config::github(client_id),
                 qala_oauth::Kind::Google => qala_oauth::Config::google(client_id),
@@ -1834,11 +1881,13 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
                     client_id,
                     authorize_url
                         .clone()
-                        .context("oidc için --authorize-url gerekli")?,
-                    token_url.clone().context("oidc için --token-url gerekli")?,
+                        .context("--authorize-url is required for oidc")?,
+                    token_url
+                        .clone()
+                        .context("--token-url is required for oidc")?,
                     userinfo_url
                         .clone()
-                        .context("oidc için --userinfo-url gerekli")?,
+                        .context("--userinfo-url is required for oidc")?,
                 ),
             };
             if let Some(u) = authorize_url {
@@ -1855,19 +1904,19 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
             }
             config
                 .validate(webhook_allow_private())
-                .context("sağlayıcı ayarı geçersiz")?;
+                .context("invalid provider settings")?;
             let secret = if client_secret_file.as_os_str() == "-" {
                 let mut s = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
                 s
             } else {
                 std::fs::read_to_string(&client_secret_file)
-                    .with_context(|| format!("{} okunamadı", client_secret_file.display()))?
+                    .with_context(|| format!("could not read {}", client_secret_file.display()))?
             };
             let secret = secret.trim();
             anyhow::ensure!(
                 !secret.is_empty() && secret.len() <= 4096,
-                "istemci sırrı boş ya da çok uzun"
+                "client secret is empty or too long"
             );
             let sealed = qala_db::envelope::seal_project_secret(
                 &*master_key()?,
@@ -1877,14 +1926,15 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
             )?;
             meta.put_oauth_provider(project, &name, &serde_json::to_value(&config)?, &sealed)
                 .await?;
-            println!("sağlayıcı {name} kaydedildi ({:?})", config.kind);
+            println!("provider {name} saved ({:?})", config.kind);
             match public_url()? {
                 Some(url) => println!(
-                    "sağlayıcı konsoluna dönüş adresi: {url}/p/{project}/v1/auth/oauth/{name}/callback"
+                    "callback URL for the provider console: \
+                     {url}/p/{project}/v1/auth/oauth/{name}/callback"
                 ),
                 None => println!(
-                    "dönüş adresi: {{QALA_PUBLIC_URL}}/p/{project}/v1/auth/oauth/{name}/callback \
-                     (QALA_PUBLIC_URL sunucuda da verilmeli)"
+                    "callback URL: {{QALA_PUBLIC_URL}}/p/{project}/v1/auth/oauth/{name}/callback \
+                     (QALA_PUBLIC_URL must also be set on the server)"
                 ),
             }
             Ok(())
@@ -1900,7 +1950,7 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
                 println!(
                     "{}\t{kind}\t{client}\t{}",
                     p.name,
-                    if p.enabled { "açık" } else { "kapalı" }
+                    if p.enabled { "enabled" } else { "disabled" }
                 );
             }
             Ok(())
@@ -1908,9 +1958,9 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
         OauthCommand::Rm { project, name } => {
             anyhow::ensure!(
                 meta.delete_oauth_provider(pid(project)?, &name).await?,
-                "sağlayıcı yok: {name}"
+                "provider not found: {name}"
             );
-            println!("sağlayıcı {name} silindi");
+            println!("provider {name} deleted");
             Ok(())
         }
         OauthCommand::Enable { project, name } => {
@@ -1925,18 +1975,18 @@ async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
 async fn set_oauth(meta: &MetaDb, id: ProjectId, name: &str, on: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         meta.set_oauth_provider_enabled(id, name, on).await?,
-        "sağlayıcı yok: {name}"
+        "provider not found: {name}"
     );
     println!(
-        "sağlayıcı {name} {}",
-        if on { "açıldı" } else { "kapatıldı" }
+        "provider {name} {}",
+        if on { "enabled" } else { "disabled" }
     );
     Ok(())
 }
 
 async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
     let meta = meta()?;
-    let pid = |id: i64| ProjectId::new(id).context("proje kimliği pozitif olmalı");
+    let pid = |id: i64| ProjectId::new(id).context("project id must be positive");
     match cmd {
         PluginCommand::Add {
             project,
@@ -1946,10 +1996,10 @@ async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
             let id = pid(project)?;
             let mpath = manifest.unwrap_or_else(|| wasm.with_file_name("qala-plugin.toml"));
             let text = std::fs::read_to_string(&mpath)
-                .with_context(|| format!("{} okunamadı", mpath.display()))?;
+                .with_context(|| format!("could not read {}", mpath.display()))?;
             let m = qala_plugins::Manifest::parse(&text)?;
-            let bytes =
-                std::fs::read(&wasm).with_context(|| format!("{} okunamadı", wasm.display()))?;
+            let bytes = std::fs::read(&wasm)
+                .with_context(|| format!("could not read {}", wasm.display()))?;
             qala_plugins::Runtime::new()?.validate(&bytes, &m.limits())?;
             let digest = qala_plugins::digest(&bytes);
             let mjson = serde_json::to_value(&m)?;
@@ -1968,14 +2018,15 @@ async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
             .await?;
             let l = m.limits();
             println!(
-                "eklenti {} {} yüklendi (proje {id}, {}): bellek {} KB, yakıt {}, süre {} ms, log {}",
+                "plugin {} {} uploaded (project {id}, {}): memory {} KB, fuel {}, time {} ms, \
+                 log {}",
                 m.name,
                 m.version,
                 m.kind.as_str(),
                 l.memory >> 10,
                 l.fuel,
                 l.timeout_ms,
-                if l.log { "açık" } else { "kapalı" }
+                if l.log { "on" } else { "off" }
             );
             Ok(())
         }
@@ -1992,7 +2043,7 @@ async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
                     p.name,
                     p.kind,
                     p.version,
-                    if p.enabled { "açık" } else { "kapalı" },
+                    if p.enabled { "enabled" } else { "disabled" },
                     p.size,
                     p.updated_at,
                     p.events.join(",")
@@ -2003,9 +2054,9 @@ async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
         PluginCommand::Rm { project, name } => {
             anyhow::ensure!(
                 meta.delete_plugin(pid(project)?, &name).await?,
-                "eklenti yok: {name}"
+                "plugin not found: {name}"
             );
-            println!("eklenti {name} silindi");
+            println!("plugin {name} deleted");
             Ok(())
         }
         PluginCommand::Enable { project, name } => {
@@ -2020,9 +2071,9 @@ async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
 async fn set_plugin(meta: &MetaDb, id: ProjectId, name: &str, on: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         meta.set_plugin_enabled(id, name, on).await?,
-        "eklenti yok: {name}"
+        "plugin not found: {name}"
     );
-    println!("eklenti {name} {}", if on { "açıldı" } else { "kapatıldı" });
+    println!("plugin {name} {}", if on { "enabled" } else { "disabled" });
     Ok(())
 }
 
@@ -2032,28 +2083,28 @@ fn meta() -> anyhow::Result<MetaDb> {
 
 fn pg_env(name: &str) -> anyhow::Result<PgConnectOptions> {
     std::env::var(name)
-        .with_context(|| format!("{name} ortam değişkeni yok"))?
+        .with_context(|| format!("{name} environment variable is not set"))?
         .parse()
-        .with_context(|| format!("{name} geçerli bir PostgreSQL adresi değil"))
+        .with_context(|| format!("{name} is not a valid PostgreSQL URL"))
 }
 
-/// Ana anahtar halkası. İki kaynaktan biri (ikisi birden hata):
+/// Master key ring. One of two sources (both at once is an error):
 ///
-/// - `QALA_MASTER_KEY_FILE`: her satırı `<sürüm> <32 baytın base64'ü>` olan dosya; `#` ile başlayan
-///   ve boş satırlar atlanır. En yüksek sürüm etkindir, diğerleri rotasyon için yüklü kalır.
-/// - `QALA_MASTER_KEY` (32 baytın base64'ü) ve isteğe bağlı `QALA_MASTER_KEY_ID` (varsayılan 1):
-///   tek anahtar. Rotasyon sırasında iki anahtar gerektiği için dosya kullanılır.
+/// - `QALA_MASTER_KEY_FILE`: a file where each line is `<version> <base64 of 32 bytes>`; lines
+///   starting with `#` and empty lines are skipped. The highest version is active, the others
+///   stay loaded for rotation.
+/// - `QALA_MASTER_KEY` (base64 of 32 bytes) and the optional `QALA_MASTER_KEY_ID` (default 1):
+///   a single key. Rotation needs two keys, so it uses the file.
 fn master_key() -> anyhow::Result<Arc<MasterKeys>> {
     let inline = std::env::var("QALA_MASTER_KEY").ok();
     let keys = match (key_file_path(), inline) {
         (Some(_), Some(_)) => {
-            bail!("QALA_MASTER_KEY ve QALA_MASTER_KEY_FILE birlikte verilemez; birini seçin")
+            bail!("QALA_MASTER_KEY and QALA_MASTER_KEY_FILE cannot both be set; pick one")
         }
         (Some(path), None) => {
             let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("anahtar dosyası {} okunamadı", path.display()))?;
-            parse_key_file(&text)
-                .with_context(|| format!("anahtar dosyası {} geçersiz", path.display()))?
+                .with_context(|| format!("could not read key file {}", path.display()))?;
+            parse_key_file(&text).with_context(|| format!("invalid key file {}", path.display()))?
         }
         (None, Some(raw)) => {
             let id = match std::env::var("QALA_MASTER_KEY_ID") {
@@ -2065,7 +2116,7 @@ fn master_key() -> anyhow::Result<Arc<MasterKeys>> {
             bytes.fill(0);
             MasterKeys::single(key)
         }
-        (None, None) => bail!("QALA_MASTER_KEY_FILE veya QALA_MASTER_KEY ortam değişkeni yok"),
+        (None, None) => bail!("neither QALA_MASTER_KEY_FILE nor QALA_MASTER_KEY is set"),
     };
     Ok(Arc::new(keys))
 }
@@ -2074,7 +2125,8 @@ fn key_file_path() -> Option<std::path::PathBuf> {
     std::env::var_os("QALA_MASTER_KEY_FILE").map(Into::into)
 }
 
-/// Dosyayı sahibinden başkası okuyabiliyor mu (yalnızca Unix; Windows'ta ACL denetlenmez).
+/// Whether anyone other than the owner can read the file (Unix only; ACLs are not checked on
+/// Windows).
 fn key_file_too_open(path: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -2088,7 +2140,7 @@ fn key_file_too_open(path: &std::path::Path) -> bool {
     }
 }
 
-/// `<sürüm> <base64>` satırları. Hata mesajı satır numarasını verir, anahtarı asla.
+/// `<version> <base64>` lines. Error messages give the line number, never the key.
 fn parse_key_file(text: &str) -> anyhow::Result<MasterKeys> {
     let mut keys = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -2099,10 +2151,10 @@ fn parse_key_file(text: &str) -> anyhow::Result<MasterKeys> {
         let n = n + 1;
         let mut parts = line.split_whitespace();
         let (Some(id), Some(raw), None) = (parts.next(), parts.next(), parts.next()) else {
-            bail!("satır {n}: `<sürüm> <base64>` bekleniyor");
+            bail!("line {n}: expected `<version> <base64>`");
         };
-        let id = parse_key_id(id).with_context(|| format!("satır {n}"))?;
-        let mut bytes = decode_key(raw).with_context(|| format!("satır {n}"))?;
+        let id = parse_key_id(id).with_context(|| format!("line {n}"))?;
+        let mut bytes = decode_key(raw).with_context(|| format!("line {n}"))?;
         keys.push(MasterKey::from_bytes(id, &bytes));
         bytes.fill(0);
     }
@@ -2114,9 +2166,9 @@ fn parse_key_id(raw: &str) -> anyhow::Result<i16> {
         .trim()
         .parse()
         .ok()
-        .with_context(|| "sürüm 1 ile 32767 arasında bir sayı olmalı".to_owned())?;
+        .with_context(|| "version must be a number between 1 and 32767".to_owned())?;
     if id <= 0 {
-        bail!("sürüm 1 ile 32767 arasında bir sayı olmalı");
+        bail!("version must be a number between 1 and 32767");
     }
     Ok(id)
 }
@@ -2125,11 +2177,11 @@ fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
     let bytes = STANDARD
         .decode(raw.trim())
         .ok()
-        .context("anahtar base64 değil")?;
+        .context("key is not base64")?;
     bytes
         .try_into()
         .ok()
-        .with_context(|| format!("anahtar {KEY_LEN} bayt olmalı"))
+        .with_context(|| format!("key must be {KEY_LEN} bytes"))
 }
 
 #[cfg(test)]
@@ -2174,7 +2226,7 @@ mod tests {
     #[test]
     fn key_file_highest_version_is_active() {
         let text = format!(
-            "# eski anahtar, rotasyondan sonra silinecek\n{}\n\n  {}  \n",
+            "# old key, to be removed after rotation\n{}\n\n  {}  \n",
             line(1, 1),
             line(2, 2)
         );
@@ -2188,13 +2240,16 @@ mod tests {
         let secret = STANDARD.encode([9u8; 31]);
         let err = parse_key_file(&format!("{}\n3 {secret}", line(1, 1))).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("satır 2"), "{msg}");
-        assert!(!msg.contains(&secret), "anahtar hata mesajına sızmamalı");
+        assert!(msg.contains("line 2"), "{msg}");
+        assert!(
+            !msg.contains(&secret),
+            "the key must not leak into the error message"
+        );
 
         assert!(parse_key_file("").is_err());
-        assert!(parse_key_file("# yalnızca yorum").is_err());
+        assert!(parse_key_file("# comment only").is_err());
         assert!(parse_key_file(&format!("0 {}", STANDARD.encode([1u8; 32]))).is_err());
-        assert!(parse_key_file(&format!("{} fazla", line(1, 1))).is_err());
+        assert!(parse_key_file(&format!("{} extra", line(1, 1))).is_err());
         assert!(parse_key_file(&format!("{}\n{}", line(1, 1), line(1, 2))).is_err());
         assert!(parse_key_file(&format!("{}\n{}", line(1, 1), line(2, 1))).is_err());
     }

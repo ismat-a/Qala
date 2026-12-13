@@ -1,4 +1,4 @@
-//! Herkese açık formlar uçtan uca: tanım (sk), görev + gönderim (pk), spam kutusu, olay.
+//! Public forms end to end: definition (sk), challenge + submission (pk), spam box, event.
 
 use std::time::Duration;
 
@@ -24,9 +24,9 @@ async fn task(st: &Stack, pk: &str, form: &str) -> (StatusCode, Value) {
     .await
 }
 
-/// Görevi alır ve çözer: (token, number).
+/// Fetches and solves the challenge: (token, number).
 async fn solved(st: &Stack, pk: &str) -> (String, u64) {
-    let (s, v) = task(st, pk, "iletisim").await;
+    let (s, v) = task(st, pk, "contact").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["algorithm"], "SHA-256");
     let n = qala_forms::solve(
@@ -42,7 +42,7 @@ async fn send(st: &Stack, pk: &str, token: &str, number: u64, data: Value) -> (S
     call(
         &st.app,
         "POST",
-        &format!("/p/{}/v1/forms/iletisim", st.projects[0].get()),
+        &format!("/p/{}/v1/forms/contact", st.projects[0].get()),
         pk,
         None,
         json!({ "token": token, "number": number, "data": data }),
@@ -59,15 +59,15 @@ async fn public_forms_take_submissions_and_catch_spam() {
     let url = |s: &str| format!("/p/{}/v1/forms{s}", p.get());
     let spec = json!({
         "fields": [
-            {"name": "ad", "type": "text", "required": true},
-            {"name": "eposta", "type": "email", "required": true},
-            {"name": "mesaj", "type": "long"}
+            {"name": "name", "type": "text", "required": true},
+            {"name": "email", "type": "email", "required": true},
+            {"name": "message", "type": "long"}
         ],
         "honeypot": "website",
         "pow_max": 2000
     });
 
-    // Bildirim: spam olmayan gönderimler web kancası kuyruğuna düşer.
+    // Notification: non-spam submissions land in the webhook queue.
     let master = MasterKeys::single(MasterKey::from_bytes(1, &[9; 32]));
     let secret = WebhookSecret::generate().unwrap();
     let sealed =
@@ -76,39 +76,39 @@ async fn public_forms_take_submissions_and_catch_spam() {
         .db
         .create_webhook(
             p,
-            "https://ornek.com/kanca",
+            "https://example.com/hook",
             &["form.submitted".into()],
             &sealed,
         )
         .await
         .unwrap();
 
-    // Tanım yalnızca gizli anahtarla.
-    let (s, _) = call(&st.app, "PUT", &url("/iletisim"), &pk, None, spec.clone()).await;
+    // Definition only with the secret key.
+    let (s, _) = call(&st.app, "PUT", &url("/contact"), &pk, None, spec.clone()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, v) = call(
         &st.app,
         "PUT",
-        &url("/iletisim"),
+        &url("/contact"),
         &sk,
         None,
         json!({"fields": []}),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    let (s, v) = call(&st.app, "PUT", &url("/iletisim"), &sk, None, spec.clone()).await;
+    let (s, v) = call(&st.app, "PUT", &url("/contact"), &sk, None, spec.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(task(&st, &pk, "yok").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(task(&st, &pk, "missing").await.0, StatusCode::NOT_FOUND);
 
-    // Hızlı gönderim kabul edilir ama spam kutusuna düşer.
+    // A fast submission is accepted but lands in the spam box.
     let (t, n) = solved(&st, &pk).await;
-    let good = json!({"ad": "Ayşe", "eposta": "ayse@ornek.com", "mesaj": "Merhaba"});
+    let good = json!({"name": "Alice", "email": "alice@example.com", "message": "Hello"});
     let (s, v) = send(
         &st,
         &pk,
         &t,
         n,
-        json!({"ad": "Hızlı", "eposta": "h@ornek.com"}),
+        json!({"name": "Fast", "email": "f@example.com"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -124,30 +124,30 @@ async fn public_forms_take_submissions_and_catch_spam() {
 
     let (s, v) = send(&st, &pk, &a.0, a.1, good.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
-    // Görev tek kullanımlık.
+    // A challenge is single use.
     let (s, _) = send(
         &st,
         &pk,
         &a.0,
         a.1,
-        json!({"ad": "x", "eposta": "x@ornek.com"}),
+        json!({"name": "x", "email": "x@example.com"}),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    // Yanlış çözüm görevi harcar.
+    // A wrong solution uses up the challenge.
     let (s, v) = send(&st, &pk, &b.0, b.1 + 1, good.clone()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(
         send(&st, &pk, &b.0, b.1, good.clone()).await.0,
         StatusCode::BAD_REQUEST
     );
-    // Bal küpü ve tekrar: kabul, spam kutusu.
+    // Honeypot and duplicate: accepted, spam box.
     let (s, _) = send(
         &st,
         &pk,
         &c.0,
         c.1,
-        json!({"ad": "Bot", "eposta": "b@ornek.com", "website": "http://x"}),
+        json!({"name": "Bot", "email": "b@example.com", "website": "http://x"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
@@ -155,25 +155,25 @@ async fn public_forms_take_submissions_and_catch_spam() {
         send(&st, &pk, &d.0, d.1, good.clone()).await.0,
         StatusCode::CREATED
     );
-    // Hatalı veri görevi harcamaz.
-    let (s, v) = send(&st, &pk, &e.0, e.1, json!({"ad": "Eksik"})).await;
+    // Invalid data does not use up the challenge.
+    let (s, v) = send(&st, &pk, &e.0, e.1, json!({"name": "Missing"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert!(v.to_string().contains("eposta gerekli"), "{v}");
+    assert!(v.to_string().contains("email is required"), "{v}");
     let (s, _) = send(
         &st,
         &pk,
         &e.0,
         e.1,
-        json!({"ad": "Veli", "eposta": "veli@ornek.com", "mesaj": "İkinci"}),
+        json!({"name": "Bob", "email": "bob@example.com", "message": "Second"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
 
-    // Gelen kutusu ve spam kutusu yalnızca gizli anahtarla.
+    // Inbox and spam box only with the secret key.
     let (s, _) = call(
         &st.app,
         "GET",
-        &url("/iletisim/submissions"),
+        &url("/contact/submissions"),
         &pk,
         None,
         Value::Null,
@@ -183,7 +183,7 @@ async fn public_forms_take_submissions_and_catch_spam() {
     let (_, inbox) = call(
         &st.app,
         "GET",
-        &url("/iletisim/submissions"),
+        &url("/contact/submissions"),
         &sk,
         None,
         Value::Null,
@@ -193,14 +193,14 @@ async fn public_forms_take_submissions_and_catch_spam() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["data"]["ad"].clone())
+        .map(|r| r["data"]["name"].clone())
         .collect();
-    assert_eq!(names, [json!("Veli"), json!("Ayşe")]);
+    assert_eq!(names, [json!("Bob"), json!("Alice")]);
     assert_eq!(inbox[1]["data"], good);
     let (_, spam) = call(
         &st.app,
         "GET",
-        &url("/iletisim/submissions?spam=true"),
+        &url("/contact/submissions?spam=true"),
         &sk,
         None,
         Value::Null,
@@ -220,13 +220,13 @@ async fn public_forms_take_submissions_and_catch_spam() {
             json!(["too_fast"])
         ]
     );
-    // Bal küpü alanı saklanmaz.
+    // The honeypot field is not stored.
     assert_eq!(
         spam[1]["data"],
-        json!({"ad": "Bot", "eposta": "b@ornek.com"})
+        json!({"name": "Bot", "email": "b@example.com"})
     );
 
-    // Yalnızca spam olmayanlar bildirilir.
+    // Only non-spam submissions are notified.
     let ds = st
         .meta
         .db
@@ -237,12 +237,12 @@ async fn public_forms_take_submissions_and_catch_spam() {
     assert!(ds.iter().all(|d| d.event == "form.submitted"));
     let mut db = st.db(p).await;
 
-    // Spam kutusundan gelen kutusuna taşıma, silme.
+    // Moving from the spam box to the inbox, deleting.
     let sid = spam[2]["id"].as_str().unwrap();
     let (s, _) = call(
         &st.app,
         "PATCH",
-        &url(&format!("/iletisim/submissions/{sid}")),
+        &url(&format!("/contact/submissions/{sid}")),
         &sk,
         None,
         json!({"spam": false}),
@@ -252,7 +252,7 @@ async fn public_forms_take_submissions_and_catch_spam() {
     let (_, inbox) = call(
         &st.app,
         "GET",
-        &url("/iletisim/submissions?limit=10"),
+        &url("/contact/submissions?limit=10"),
         &sk,
         None,
         Value::Null,
@@ -263,7 +263,7 @@ async fn public_forms_take_submissions_and_catch_spam() {
         &st.app,
         "GET",
         &url(&format!(
-            "/iletisim/submissions?limit=1&before={}",
+            "/contact/submissions?limit=1&before={}",
             inbox[0]["id"].as_str().unwrap()
         )),
         &sk,
@@ -275,7 +275,7 @@ async fn public_forms_take_submissions_and_catch_spam() {
     let (s, _) = call(
         &st.app,
         "DELETE",
-        &url(&format!("/iletisim/submissions/{sid}")),
+        &url(&format!("/contact/submissions/{sid}")),
         &sk,
         None,
         Value::Null,
@@ -283,20 +283,20 @@ async fn public_forms_take_submissions_and_catch_spam() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
-    // Kapalı form görev vermez; silinen form gönderimleriyle gider.
+    // A disabled form issues no challenge; a deleted form takes its submissions with it.
     let mut off = spec.clone();
     off["enabled"] = json!(false);
     assert_eq!(
-        call(&st.app, "PUT", &url("/iletisim"), &sk, None, off)
+        call(&st.app, "PUT", &url("/contact"), &sk, None, off)
             .await
             .0,
         StatusCode::OK
     );
-    assert_eq!(task(&st, &pk, "iletisim").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(task(&st, &pk, "contact").await.0, StatusCode::NOT_FOUND);
     let (_, list) = call(&st.app, "GET", &url(""), &sk, None, Value::Null).await;
     assert_eq!(list[0]["enabled"], false);
     assert_eq!(
-        call(&st.app, "DELETE", &url("/iletisim"), &sk, None, Value::Null)
+        call(&st.app, "DELETE", &url("/contact"), &sk, None, Value::Null)
             .await
             .0,
         StatusCode::NO_CONTENT

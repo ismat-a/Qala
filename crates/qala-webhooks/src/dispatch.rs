@@ -8,14 +8,15 @@ use tokio::sync::watch;
 use crate::client::Client;
 use crate::secret::{WebhookSecret, sign};
 
-/// Kira: bu sürede sonuç yazılmazsa teslim yeniden alınır (istek zaman aşımından uzun).
+/// Lease: if no result is written within this time, the delivery is claimed again (longer than
+/// the request timeout).
 pub const LEASE: Duration = Duration::from_secs(60);
-/// Tek turda en çok bu kadar teslim, eşzamanlı gönderilir.
+/// At most this many deliveries per round, sent concurrently.
 pub const BATCH: i64 = 32;
-/// Kuyruk boşken bekleme.
+/// Wait time while the queue is empty.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// `webhook_deliveries` kuyruğunu boşaltan işçi. Her süreç çalıştırabilir (`SKIP LOCKED`).
+/// Worker that drains the `webhook_deliveries` queue. Any process may run it (`SKIP LOCKED`).
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
     meta: MetaDb,
@@ -28,7 +29,7 @@ impl Dispatcher {
         Self { meta, keys, client }
     }
 
-    /// Zamanı gelmiş teslimleri gönderir; gönderilen sayıyı döner.
+    /// Sends deliveries that are due; returns how many were sent.
     pub async fn run_once(&self) -> Result<usize, DbError> {
         let claimed = self.meta.claim_webhook_deliveries(LEASE, BATCH).await?;
         let n = claimed.len();
@@ -36,10 +37,10 @@ impl Dispatcher {
         for (d, result) in claimed.iter().zip(results) {
             if let DeliveryResult::Failed { status, error } = &result {
                 tracing::warn!(id = %d.id, webhook = %d.webhook_id, project = %d.project,
-                    attempts = d.attempts, ?status, %error, "webhook teslim edilemedi");
+                    attempts = d.attempts, ?status, %error, "webhook delivery failed");
             }
             if !self.meta.finish_webhook_delivery(d, &result).await? {
-                tracing::debug!(id = %d.id, "teslim kirası başka işçiye geçmiş");
+                tracing::debug!(id = %d.id, "delivery lease passed to another worker");
             }
         }
         Ok(n)
@@ -56,7 +57,7 @@ impl Dispatcher {
             Err(e) => {
                 return DeliveryResult::Failed {
                     status: None,
-                    error: format!("sır çözülemedi: {e}"),
+                    error: format!("could not decrypt secret: {e}"),
                 };
             }
         };
@@ -83,7 +84,8 @@ impl Dispatcher {
         }
     }
 
-    /// İşçi döngüsü; `shutdown` `true` olunca döner (yarım teslim kira dolunca yeniden alınır).
+    /// Worker loop; returns when `shutdown` becomes `true` (an unfinished delivery is claimed again
+    /// when its lease expires).
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
@@ -94,7 +96,7 @@ impl Dispatcher {
                 r = self.run_once() => match r {
                     Ok(n) => n > 0,
                     Err(e) => {
-                        tracing::warn!(error = %e, "webhook kuyruğu okunamadı");
+                        tracing::warn!(error = %e, "could not read webhook queue");
                         false
                     }
                 },

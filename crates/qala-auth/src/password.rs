@@ -1,4 +1,4 @@
-//! Parola politikası (NIST SP 800-63B-4) ve Argon2id.
+//! Password policy (NIST SP 800-63B-4) and Argon2id.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,35 +15,35 @@ use crate::error::AuthError;
 
 pub const MIN_CHARS: usize = 15;
 pub const MAX_CHARS: usize = 128;
-/// NFC'den önce bayt sınırı: Argon2'ye ve normalizasyona giden işi sınırlar.
+/// Byte limit before NFC: bounds the work that goes to Argon2 and normalization.
 const MAX_BYTES: usize = 1024;
-/// Argon2 izni bu sürede alınamazsa 503.
+/// 503 if an Argon2 permit cannot be acquired within this time.
 const QUEUE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PasswordError {
-    #[error("parola en az {MIN_CHARS} karakter olmalı")]
+    #[error("password must be at least {MIN_CHARS} characters")]
     TooShort,
-    #[error("parola en fazla {MAX_CHARS} karakter olabilir")]
+    #[error("password can be at most {MAX_CHARS} characters")]
     TooLong,
-    #[error("parola kontrol karakteri (satır sonu, sekme, null) içeremez")]
+    #[error("password cannot contain control characters (line break, tab, null)")]
     ControlChar,
-    #[error("bu parola çok yaygın veya tahmin edilebilir, başka bir tane seçin")]
+    #[error("this password is too common or predictable, choose another one")]
     Blocklisted,
 }
 
-/// NFC'ye normalleştirilmiş parola. Yalnızca bu tip hash'lenir.
+/// A password normalized to NFC. Only this type is hashed.
 #[derive(Debug)]
 pub struct Password(SecretString);
 
 impl Password {
-    /// Yeni parola: politikanın tamamı, bağlam kelimesi olmadan.
+    /// New password: the full policy, without context words.
     pub fn parse(raw: &str) -> Result<Self, PasswordError> {
         Self::parse_with(raw, &[])
     }
 
-    /// Yeni parola: uzunluk, kontrol karakteri ve kara liste; `context` hesaba özel kelimeler
-    /// (e-posta adresi; yerel kısmı ve alan adı da denenir).
+    /// New password: length, control characters and the blocklist; `context` holds
+    /// account-specific words (the email address; its local part and domain are tried too).
     pub fn parse_with(raw: &str, context: &[&str]) -> Result<Self, PasswordError> {
         let pw = Self::for_login(raw)?;
         let s = pw.0.expose_secret();
@@ -61,7 +61,7 @@ impl Password {
         Ok(pw)
     }
 
-    /// Girişte yalnızca boyut ve NFC: politika sonradan sıkılaşırsa eski parolalar yine girer.
+    /// At sign-in only size and NFC: if the policy is tightened later, old passwords still work.
     pub fn for_login(raw: &str) -> Result<Self, PasswordError> {
         if raw.len() > MAX_BYTES {
             return Err(PasswordError::TooLong);
@@ -70,16 +70,17 @@ impl Password {
     }
 }
 
-/// Argon2id (m=19 MiB, t=2, p=1). Eşzamanlı hesap sayısı semaforla sınırlı: her biri ~19 MiB.
+/// Argon2id (m=19 MiB, t=2, p=1). Concurrent hashes are limited by a semaphore: each takes
+/// ~19 MiB.
 #[derive(Debug, Clone)]
 pub struct Hasher {
     sem: Arc<Semaphore>,
-    /// Olmayan kullanıcıda da aynı süre harcansın diye doğrulanan sahte özet.
+    /// Dummy digest verified for unknown users so the same time is spent.
     dummy: Arc<str>,
 }
 
 fn argon() -> Argon2<'static> {
-    let params = Params::new(19 * 1024, 2, 1, None).expect("sabit Argon2 parametreleri geçerli");
+    let params = Params::new(19 * 1024, 2, 1, None).expect("fixed Argon2 parameters are valid");
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
@@ -87,8 +88,8 @@ fn hash_blocking(pw: &str) -> Result<String, AuthError> {
     let mut salt = [0u8; 16];
     SystemRandom::new()
         .fill(&mut salt)
-        .map_err(|_| AuthError::Internal("rastgele tuz üretilemedi"))?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| AuthError::Internal("tuz"))?;
+        .map_err(|_| AuthError::Internal("failed to generate random salt"))?;
+    let salt = SaltString::encode_b64(&salt).map_err(|_| AuthError::Internal("salt"))?;
     Ok(argon()
         .hash_password(pw.as_bytes(), &salt)
         .map_err(|_| AuthError::Internal("argon2"))?
@@ -108,7 +109,7 @@ impl Hasher {
             .await?
     }
 
-    /// `stored` yoksa sahte özet doğrulanır ve `false` döner.
+    /// If `stored` is `None`, the dummy digest is verified and `false` is returned.
     pub async fn verify(&self, pw: Password, stored: Option<String>) -> Result<bool, AuthError> {
         let found = stored.is_some();
         let phc = stored.unwrap_or_else(|| self.dummy.to_string());
@@ -132,13 +133,14 @@ impl Hasher {
             .await
             .map_err(|_| AuthError::Busy)?
             .map_err(|_| AuthError::Busy)?;
-        // İzin görevle birlikte yaşar: istek iptal edilse de hash bitene kadar sınırdan düşmez.
+        // The permit lives with the task: even if the request is cancelled, it counts against
+        // the limit until the hash finishes.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             f()
         })
         .await
-        .map_err(|_| AuthError::Internal("argon2 görevi düştü"))
+        .map_err(|_| AuthError::Internal("argon2 task panicked"))
     }
 }
 
@@ -149,12 +151,12 @@ mod tests {
     #[test]
     fn policy() {
         assert_eq!(
-            Password::parse("kısa").unwrap_err(),
+            Password::parse("short").unwrap_err(),
             PasswordError::TooShort
         );
-        assert!(Password::parse("ağaç altında oturan kedi").is_ok());
+        assert!(Password::parse("cat sitting under a tree").is_ok());
         assert_eq!(
-            Password::parse("satır\nsonu olan uzun parola").unwrap_err(),
+            Password::parse("long password with a\nline break").unwrap_err(),
             PasswordError::ControlChar
         );
         assert_eq!(
@@ -166,14 +168,14 @@ mod tests {
             PasswordError::Blocklisted
         );
         assert_eq!(
-            Password::parse_with("ali.veli@ornek.com", &["ali.veli@ornek.com"]).unwrap_err(),
+            Password::parse_with("alice.bob@example.com", &["alice.bob@example.com"]).unwrap_err(),
             PasswordError::Blocklisted
         );
         assert_eq!(
             Password::for_login(&"a".repeat(1025)).unwrap_err(),
             PasswordError::TooLong
         );
-        // 14 kod noktası, ama ayrışık biçimde 15'ten fazla bayt / char: NFC sonrası sayılır
+        // 14 code points, but more than 15 bytes / chars when decomposed: counted after NFC
         let decomposed = "e\u{301}".repeat(14);
         assert_eq!(
             Password::parse(&decomposed).unwrap_err(),
@@ -185,18 +187,18 @@ mod tests {
     async fn hash_and_verify() {
         let h = Hasher::new(2).unwrap();
         let phc = h
-            .hash(Password::parse("doğru at pil zımba").unwrap())
+            .hash(Password::parse("orange kettle hums softly").unwrap())
             .await
             .unwrap();
         assert!(phc.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         let ok = |s: &str| Password::for_login(s).unwrap();
         assert!(
-            h.verify(ok("doğru at pil zımba"), Some(phc.clone()))
+            h.verify(ok("orange kettle hums softly"), Some(phc.clone()))
                 .await
                 .unwrap()
         );
         assert!(
-            !h.verify(ok("yanlış at pil zımba"), Some(phc))
+            !h.verify(ok("orange kettle hums loudly"), Some(phc))
                 .await
                 .unwrap()
         );
@@ -205,13 +207,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // NFC: ayrışık "é" ile kurulan parola birleşik "é" ile doğrulanır
+        // NFC: a password set with a decomposed "é" verifies with a precomposed "é"
         let phc = h
-            .hash(Password::parse("cafe\u{301} de flore ve kruvasan").unwrap())
+            .hash(Password::parse("cafe\u{301} de flore and croissant").unwrap())
             .await
             .unwrap();
         assert!(
-            h.verify(ok("café de flore ve kruvasan"), Some(phc))
+            h.verify(ok("café de flore and croissant"), Some(phc))
                 .await
                 .unwrap()
         );

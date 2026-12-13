@@ -1,16 +1,16 @@
-//! Proje rolleri ve veritabanı ("Provisioning SQL'i").
+//! Project roles and database ("Provisioning SQL").
 //!
-//! Her adım yeniden çalıştırılabilir: çökme sonrası aynı `provision` çağrısı kaldığı yerden
-//! tamamlar ve yarım kalmış rolleri tasarımdaki özelliklere getirir. Çalıştırmayı outbox
-//! işçisi (`qala-jobs`) tetikler.
+//! Every step can be re-run: after a crash, the same `provision` call finishes from where it
+//! stopped and brings half-created roles to the attributes in the design. The outbox worker
+//! (`qala-jobs`) triggers the run.
 //!
-//! Yönetim bağlantısı superuser değildir (CREATEROLE + CREATEDB + BYPASSRLS,
-//! `pg_signal_backend`). `search_path = pg_catalog` ile açılır.
+//! The admin connection is not a superuser (CREATEROLE + CREATEDB + BYPASSRLS,
+//! `pg_signal_backend`). It is opened with `search_path = pg_catalog`.
 //!
-//! Tasarımdan bilinçli sapmalar (Faz 0):
-//! - `p_<id>_sql` şimdilik `NOLOGIN`: şifresinin saklanacağı yer ve `SandboxTx` Faz 4'te.
-//!   Şifresiz `LOGIN` rol, `trust` satırı olan bir `pg_hba`'da girebilirdi.
-//! - Durum `provisioning` → `active`: tenant migration runner (`warming`) henüz yok.
+//! Deliberate deviations from the design (Phase 0):
+//! - `p_<id>_sql` is `NOLOGIN` for now: where its password is stored, and `SandboxTx`, come in
+//!   Phase 4. A `LOGIN` role without a password could get in through a `pg_hba` `trust` line.
+//! - Status `provisioning` → `active`: the tenant migration runner (`warming`) does not exist yet.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,21 +30,21 @@ use crate::scram;
 
 const DUPLICATE_OBJECT: &str = "42710";
 const DUPLICATE_DATABASE: &str = "42P04";
-/// Aynı anda iki `CREATE ROLE/DATABASE`: ikincisi katalog indeksinde bu kodu alır.
+/// Two concurrent `CREATE ROLE/DATABASE`: the second gets this code from the catalog index.
 const UNIQUE_VIOLATION: &str = "23505";
-/// Kullanıcı migration'ının en uzun süresi (rol ayarındaki `transaction_timeout` ile aynı).
+/// Maximum duration of a user migration (same as `transaction_timeout` in the role settings).
 pub const MIGRATION_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 
 #[derive(Debug, Clone)]
 pub struct Provisioner {
-    /// Yönetim rolü; bakım veritabanına (ör. `postgres`) bağlanır.
+    /// Admin role; connects to the maintenance database (e.g. `postgres`).
     pub(crate) admin: PgConnectOptions,
     meta: MetaDb,
     master: Arc<MasterKeys>,
     migration_timeout: Duration,
 }
 
-/// Bir projenin sekiz rolü ve tasarımdaki özellikleri.
+/// A project's eight roles and their attributes from the design.
 struct Roles {
     p: ProjectRoles,
     a: AdminRoles,
@@ -58,7 +58,7 @@ impl Roles {
         }
     }
 
-    /// (rol, `CREATE/ALTER ROLE` özellikleri)
+    /// (role, `CREATE/ALTER ROLE` attributes)
     fn spec(&self) -> [(&RoleName, &'static str); 8] {
         [
             (
@@ -82,7 +82,7 @@ impl Roles {
     }
 }
 
-/// `p_<id>`; yalnızca rakam içerir, yine de alıntılı yazılır.
+/// `p_<id>`; contains only digits, but is still written quoted.
 fn db_ident(id: ProjectId) -> String {
     format!("\"p_{}\"", id.get())
 }
@@ -97,7 +97,7 @@ fn is_code(e: &sqlx::Error, code: &str) -> bool {
         .is_some_and(|c| c == code)
 }
 
-/// Literal içine güvenli yazım (tek tırnak ikilenir).
+/// Safe quoting inside a literal (single quotes are doubled).
 pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -120,13 +120,13 @@ impl Provisioner {
         }
     }
 
-    /// Migration süre sınırı (testler beklemeden görmek için kısaltır).
+    /// Migration time limit (tests shorten it to see the timeout without waiting).
     pub fn with_migration_timeout(mut self, timeout: Duration) -> Self {
         self.migration_timeout = timeout;
         self
     }
 
-    /// Projeyi `provisioning` durumundan `active`'e getirir. `active` ise hiçbir şey yapmaz.
+    /// Moves the project from `provisioning` to `active`. Does nothing if it is `active`.
     pub async fn provision(&self, id: ProjectId) -> Result<(), TenantError> {
         match self.status(id).await? {
             ProjectStatus::Provisioning => {}
@@ -154,18 +154,19 @@ impl Provisioner {
 
         self.finish(id, ProjectStatus::Provisioning, ProjectStatus::Active)
             .await?;
-        tracing::info!(project = %id, "proje hazır");
+        tracing::info!(project = %id, "project ready");
         Ok(())
     }
 
-    /// Projeyi tenant migration'larının son sürümüne getirir (tasarım, "Tenant migration runner"):
-    /// temel nesneleri (`init_database`) yeniler, eksik sürümleri sırayla uygular, meta'daki
-    /// `schema_version`'ı yazar. Proje bu sırada `warming`'dir (yeni havuz açılmaz, API 503 +
-    /// Retry-After); hata olsa da `active`'e döner, çünkü eski şema çalışmaya devam eder (N-1).
-    /// `db push` ile aynı kilidi alır, tekrar çalıştırılabilir. Uygulanan sürüm sayısını döner.
+    /// Brings the project to the latest tenant migration version (design, "Tenant migration
+    /// runner"): refreshes the base objects (`init_database`), applies missing versions in order
+    /// and writes `schema_version` in meta. Meanwhile the project is `warming` (no new pool is
+    /// opened, the API returns 503 + Retry-After); it returns to `active` even on error, because
+    /// the old schema keeps working (N-1). Takes the same lock as `db push` and can be re-run.
+    /// Returns the number of versions applied.
     ///
-    /// Arka planda outbox işçisi çalıştırır (`migrate` işi; uzlaştırıcı geride kalan projeler
-    /// için ekler); ilk istekte satır içi migration yapılmaz.
+    /// In the background the outbox worker runs it (the `migrate` job; the reconciler adds it
+    /// for projects that fall behind); no inline migration happens on the first request.
     pub async fn migrate(&self, id: ProjectId) -> Result<usize, TenantError> {
         let status = self.status(id).await?;
         if !matches!(status, ProjectStatus::Active | ProjectStatus::Warming) {
@@ -188,12 +189,17 @@ impl Provisioner {
         .await;
         lock.close().await?;
         if let Ok(n) = result {
-            tracing::info!(project = %id, applied = n, version = latest_version(), "proje güncel");
+            tracing::info!(
+                project = %id,
+                applied = n,
+                version = latest_version(),
+                "project up to date"
+            );
         }
         result
     }
 
-    /// `migrate` ile aynı; eski adı (`qala project upgrade`).
+    /// Same as `migrate`; its old name (`qala project upgrade`).
     pub async fn upgrade(&self, id: ProjectId) -> Result<(), TenantError> {
         self.migrate(id).await.map(|_| ())
     }
@@ -208,11 +214,12 @@ impl Provisioner {
         Ok(n)
     }
 
-    /// `deleting` durumundaki projenin veritabanını ve rollerini siler, durumu `deleted` yapar.
-    /// `deleted` ise hiçbir şey yapmaz.
+    /// Drops the database and roles of a project in `deleting` status and sets it to `deleted`.
+    /// Does nothing if it is `deleted`.
     ///
-    /// Çağıran önce tüm düğümlerde proje havuzunu kapatır (`PoolRegistry::evict`); kalan
-    /// oturumları `DROP DATABASE ... WITH (FORCE)` sonlandırır (`pg_signal_backend` gerekir).
+    /// The caller first closes the project pool on every node (`PoolRegistry::evict`);
+    /// `DROP DATABASE ... WITH (FORCE)` terminates the remaining sessions (needs
+    /// `pg_signal_backend`).
     pub async fn deprovision(&self, id: ProjectId) -> Result<(), TenantError> {
         match self.status(id).await? {
             ProjectStatus::Deleting => {}
@@ -245,15 +252,16 @@ impl Provisioner {
         self.meta.delete_login_secret(id).await?;
         self.finish(id, ProjectStatus::Deleting, ProjectStatus::Deleted)
             .await?;
-        tracing::info!(project = %id, "proje silindi");
+        tracing::info!(project = %id, "project deleted");
         Ok(())
     }
 
-    /// Kullanıcının SQL'ini (tablo, politika, grant) `p_<id>_owner` olarak tek transaction'da
-    /// çalıştırır ("Kullanıcı migration'ları"). Yönetim bağlantısında çalışmaz: `migrator` rolü
-    /// kısa süreliğine `LOGIN` yapılır, ayrı bağlantı `SET ROLE owner` ile SQL'i çalıştırır.
-    /// `RESET ROLE` yalnızca yetkisiz migrator'a döner.
-    // shortcut: linter ve sürüm kaydı yok; SQL olduğu gibi çalışır (`qala db push` sürümlü dosyalar gelince).
+    /// Runs the user's SQL (tables, policies, grants) as `p_<id>_owner` in a single transaction
+    /// ("User migrations"). It does not run on the admin connection: the `migrator` role gets
+    /// `LOGIN` briefly, and a separate connection runs the SQL with `SET ROLE owner`.
+    /// `RESET ROLE` only returns to the unprivileged migrator.
+    // shortcut: no linter or version record; SQL runs as is (until `qala db push` gets versioned
+    // files).
     pub async fn run_user_sql(&self, id: ProjectId, sql: &str) -> Result<(), TenantError> {
         let status = self.status(id).await?;
         if status != ProjectStatus::Active {
@@ -273,10 +281,12 @@ impl Provisioner {
 
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
-            // Oturum varsayılanı: migration 4 dakikayı geçerse veya bir kilidi 30 sn beklerse PostgreSQL
-            // keser. CLI çalışırken asıl sınır `migration_timeout` (kullanıcı SQL'i bunları değiştirebilir).
-            // shortcut: CLI çöker ve SQL bu ayarları kaldırmışsa oturum sürebilir; VALID UNTIL açık oturumu
-            // kapatmaz. Kalıcı görev kaydı (sonraki çalıştırmada temizlik) gelince kapanır.
+            // Session default: PostgreSQL cancels the migration if it takes over 4 minutes or waits
+            // 30 s for a lock. While the CLI runs, the real limit is `migration_timeout` (user SQL
+            // can change these settings).
+            // shortcut: if the CLI crashes and the SQL removed these settings, the session can keep
+            // running; VALID UNTIL does not close an open session. Fixed once there is a persistent
+            // job record (cleanup on the next run).
             "ALTER ROLE {migrator} RESET ALL;
              ALTER ROLE {migrator} SET transaction_timeout = '4min';
              ALTER ROLE {migrator} SET lock_timeout = '30s';
@@ -297,8 +307,9 @@ impl Provisioner {
         .await
         {
             Ok(r) => r,
-            // Kullanıcı SQL'i oturum sınırlarını kaldırabilir (`SET transaction_timeout = 0`); asıl
-            // sınır burada. Bırakılan bağlantının sunucudaki işi yönetim bağlantısından kesilir.
+            // User SQL can remove the session limits (`SET transaction_timeout = 0`); the real
+            // limit is here. The abandoned connection's work on the server is terminated from
+            // the admin connection.
             Err(_) => sqlx::query(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
             )
@@ -309,7 +320,7 @@ impl Provisioner {
             .and(Err(TenantError::MigrationTimeout)),
         };
 
-        // Sonuç ne olursa olsun rol kapanır.
+        // The role is closed whatever the result.
         let closed = sqlx::raw_sql(AssertSqlSafe(format!(
             "ALTER ROLE {migrator} NOLOGIN PASSWORD NULL VALID UNTIL 'infinity'"
         )))
@@ -342,14 +353,15 @@ impl Provisioner {
         )))
         .execute(&mut *tx)
         .await?;
-        // Kullanıcı SQL'i: bu bağlantının yetkisi migrator / owner ile sınırlı.
-        // shortcut: dosyadaki COMMIT / ROLLBACK dış transaction'ı bitirir, hata sonrası önceki kısım
-        // kalıcı olabilir (yetki owner / migrator'ın üstüne çıkmaz); sürümlü migration'larla ayrıştırılır.
+        // User SQL: this connection's privileges are limited to migrator / owner.
+        // shortcut: a COMMIT / ROLLBACK in the file ends the outer transaction, so after an error
+        // the earlier part may persist (privileges never exceed owner / migrator); to be split up
+        // with versioned migrations.
         sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
             .execute(&mut *tx)
             .await?;
-        // Geçmiş aynı transaction'da: kopya (branch) şemayı buradan kurar. Kullanıcı SQL'i rolü
-        // değiştirmiş olabilir; kayıt yine sahibin hakkıyla yazılır.
+        // History is in the same transaction: a copy (branch) rebuilds the schema from it. User
+        // SQL may have changed the role; the record is still written with the owner's rights.
         sqlx::raw_sql(AssertSqlSafe(format!(
             "SET LOCAL ROLE {}",
             AdminRoles::for_project(id).owner()
@@ -371,7 +383,8 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Son durum geçişi. Durum bu arada değiştiyse (ör. silme başladı) başarı bildirilmez.
+    /// Final status transition. If the status changed in the meantime (e.g. deletion started),
+    /// success is not reported.
     async fn finish(
         &self,
         id: ProjectId,
@@ -394,8 +407,8 @@ impl Provisioner {
             .ok_or(TenantError::NotFound(id))
     }
 
-    /// Önce meta'ya yazılır, sonra role verilir. Sır zaten varsa o kullanılır: eşzamanlı
-    /// veya tekrarlanan çalışmalar aynı şifrede buluşur.
+    /// Written to meta first, then given to the role. If the secret already exists it is used:
+    /// concurrent or repeated runs converge on the same password.
     async fn login_password(&self, id: ProjectId) -> Result<SecretString, TenantError> {
         let stored = self
             .meta
@@ -405,7 +418,7 @@ impl Provisioner {
         let sealed = match stored {
             Some(s) => s,
             None => {
-                // ASCII (base64url): SASLprep gerekmez. 24 bayt = 192 bit.
+                // ASCII (base64url): no SASLprep needed. 24 bytes = 192 bits.
                 let candidate = SecretString::from(URL_SAFE_NO_PAD.encode(random::<24>()?));
                 let sealed = envelope::seal_login_password(&self.master, id, &candidate)?;
                 self.meta.insert_login_secret_if_absent(id, &sealed).await?;
@@ -413,7 +426,9 @@ impl Provisioner {
                     .tenant_credentials(id)
                     .await?
                     .and_then(|c| c.secret)
-                    .ok_or(DbError::Inconsistent("login sırrı yazıldıktan sonra yok"))?
+                    .ok_or(DbError::Inconsistent(
+                        "login secret missing after being written",
+                    ))?
             }
         };
         Ok(envelope::open_login_password(&self.master, id, &sealed)?)
@@ -442,16 +457,17 @@ async fn ensure_roles(
             .await;
         match created {
             Ok(_) => {}
-            // başka bir çalışma araya girdi
+            // another run got in first
             Err(e) if is_code(&e, DUPLICATE_OBJECT) || is_code(&e, UNIQUE_VIOLATION) => {}
             Err(e) => return Err(e.into()),
         }
     }
 
-    // Yarım kalmış veya elle değiştirilmiş roller tasarımdaki özelliklere döner.
-    // shortcut: login, anon / user / service'e SET hakkıyla üye; projenin kendi tetikleyici kodu istek
-    // sırasında service'e (BYPASSRLS) geçebilir veya claim'i değiştirebilir. Etki aynı projeyle sınırlı
-    // (kodu yazan geliştirici zaten ön yüzü yönetir); sk_ anahtarları gelince ayrı login rolleri.
+    // Half-created or manually changed roles are brought back to the attributes in the design.
+    // shortcut: login is a member of anon / user / service with SET; the project's own trigger
+    // code can switch to service (BYPASSRLS) or change the claim during a request. The effect is
+    // limited to the same project (the developer who writes that code already controls the
+    // frontend); separate login roles come with sk_ keys.
     let verifier = scram::verifier(
         password.expose_secret(),
         &random::<16>()?,
@@ -498,10 +514,11 @@ async fn ensure_database(
     .await?;
     let db = db_ident(id);
     if !exists {
-        // transaction bloğunda çalışmaz: tek başına gönderilir. İzinler ayarlanana kadar
-        // kimse bağlanamaz (PUBLIC'in varsayılan CONNECT hakkı oluşturma anında geçerlidir).
-        // Dil ayarı kümeden bağımsız: `lower()` Unicode tam eşlemesiyle Rust'ın `to_lowercase`'iyle
-        // aynı (e-posta benzersizliği ile giriş sayacı aynı anahtarı görür; tr / az kümede de).
+        // Does not run in a transaction block: sent on its own. Nobody can connect until the
+        // permissions are set (PUBLIC's default CONNECT right applies at creation time).
+        // Locale is independent of the cluster: `lower()` with full Unicode mapping matches Rust's
+        // `to_lowercase` (email uniqueness and the login counter see the same key; also on a
+        // tr / az cluster).
         let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8'
              LOCALE_PROVIDER builtin BUILTIN_LOCALE 'PG_UNICODE_FAST' ALLOW_CONNECTIONS false"
@@ -514,8 +531,8 @@ async fn ensure_database(
             Err(e) => return Err(e.into()),
         }
     }
-    // shortcut: aynı adlı eski veritabanı (ör. meta yeniden kurulduysa) bu projeye ait mi
-    // denetlenmez, yeniden kullanılır; kalıcı kurulum kimliği gelince adlar ona bağlanır.
+    // shortcut: an old database with the same name (e.g. if meta was rebuilt) is reused without
+    // checking that it belongs to this project; names get tied to a persistent install ID later.
     let (p, a) = (&roles.p, &roles.a);
     sqlx::raw_sql(AssertSqlSafe(format!(
         "REVOKE CONNECT, TEMP ON DATABASE {db} FROM PUBLIC;
@@ -532,13 +549,14 @@ async fn ensure_database(
     Ok(())
 }
 
-/// `p_<id>` içinde, tek transaction.
-/// Kilit beklerken `lock_timeout` doldu.
+/// Inside `p_<id>`, a single transaction.
+/// `lock_timeout` expired while waiting for a lock.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
-/// Kilit zaman aşımında bir sürümün en çok deneme sayısı.
+/// Maximum attempts for one version on lock timeouts.
 const LOCK_RETRIES: u32 = 3;
 
-/// `qala.schema_migrations`'ta olmayan sürümleri sırayla uygular; uygulanan sayıyı döner.
+/// Applies, in order, the versions missing from `qala.schema_migrations`; returns how many were
+/// applied.
 async fn apply_tenant_migrations(
     db: &mut PgConnection,
     roles: &Roles,
@@ -569,7 +587,7 @@ async fn apply_tenant_migrations(
                     tracing::warn!(
                         version = m.version,
                         attempt,
-                        "tenant migration kilit bekledi, yeniden"
+                        "tenant migration waited for a lock, retrying"
                     );
                     tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
                 }
@@ -588,7 +606,7 @@ async fn apply_one(
     sql: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    // Uzun kilit beklemesi tablodaki tüm istekleri arkasında bekletir: kısa bekle, sonra yeniden dene.
+    // A long lock wait queues every request on the table behind it: wait briefly, then retry.
     sqlx::raw_sql(AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5min';
          SET LOCAL ROLE {system}; SET LOCAL search_path = pg_catalog, pg_temp;"
@@ -614,7 +632,7 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
         "BEGIN;
          ALTER SCHEMA public OWNER TO {owner};
          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-         -- IN SCHEMA eklenmez: şema bazlı REVOKE, küresel PUBLIC EXECUTE varsayılanını kaldırmaz
+         -- No IN SCHEMA: a per-schema REVOKE does not remove the global PUBLIC EXECUTE default
          ALTER DEFAULT PRIVILEGES FOR ROLE {owner} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
          ALTER DEFAULT PRIVILEGES FOR ROLE {system} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
          CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION {system};
@@ -622,14 +640,15 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
          CREATE SCHEMA IF NOT EXISTS qala AUTHORIZATION {system};
          GRANT USAGE ON SCHEMA auth TO {readers};
          SET LOCAL ROLE {system};
-         -- Uygulanmış tenant migration sürümleri (crates/qala-tenant/src/migrations.rs).
+         -- Applied tenant migration versions (crates/qala-tenant/src/migrations.rs).
          CREATE TABLE IF NOT EXISTS qala.schema_migrations (
              version    integer PRIMARY KEY CHECK (version > 0),
              name       text NOT NULL,
              applied_at timestamptz NOT NULL DEFAULT now()
          );
-         -- fail-closed: claim yoksa NULL, politika reddeder.
-         -- anon/service claim'i '' yazılır: nullif cast'ten önce olmalı, ''::jsonb hata verir.
+         -- fail-closed: without a claim the result is NULL and the policy rejects.
+         -- anon/service claims are written as '': nullif must come before the cast,
+         -- ''::jsonb raises an error.
          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid
          LANGUAGE sql STABLE PARALLEL SAFE
          SET search_path = pg_catalog, pg_temp AS $$
@@ -637,8 +656,9 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
          $$;
          GRANT EXECUTE ON FUNCTION auth.uid() TO {readers};
 
-         -- Kullanıcılar. FORCE yok: sahibi system, aşağıdaki SECURITY DEFINER fonksiyonları
-         -- tüm satırları görmeli. Diğer rollerin tabloya tek yolu: kendi satırı, parola özeti hariç.
+         -- Users. No FORCE: the owner is system, and the SECURITY DEFINER functions below must
+         -- see all rows. Other roles reach the table only through their own row, minus the
+         -- password hash.
          CREATE TABLE IF NOT EXISTS auth.users (
              id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
              email         text NOT NULL CHECK (length(email) BETWEEN 3 AND 254),
@@ -652,7 +672,8 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
          CREATE POLICY self_read ON auth.users FOR SELECT TO {user} USING (id = auth.uid());
          GRANT SELECT (id, email, created_at) ON auth.users TO {user};
 
-         -- Kayıt ve giriş anonim isteklerdir; anon tabloya değil yalnızca bu iki fonksiyona erişir.
+         -- Sign-up and sign-in are anonymous requests; anon reaches only these two functions,
+         -- not the table.
          CREATE OR REPLACE FUNCTION auth.create_user(p_email text, p_password_hash text)
          RETURNS uuid LANGUAGE sql VOLATILE SECURITY DEFINER
          SET search_path = pg_catalog, pg_temp AS $$
@@ -666,7 +687,8 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
            SELECT u.id, u.password_hash, u.token_version FROM auth.users u
            WHERE lower(u.email) = lower(p_email)
          $$;
-         -- Parola değişimi: eski özet hâlâ aynıysa yenisi yazılır ve sürüm artar (tek adım).
+         -- Password change: if the old hash still matches, the new one is written and the
+         -- version is bumped (one step).
          CREATE OR REPLACE FUNCTION auth.change_password(p_id uuid, p_old_hash text, p_new_hash text)
          RETURNS integer LANGUAGE sql VOLATILE SECURITY DEFINER
          SET search_path = pg_catalog, pg_temp AS $$
@@ -674,7 +696,8 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
            WHERE id = p_id AND password_hash = p_old_hash
            RETURNING token_version
          $$;
-         -- Çıkışta sürüm artar; access token'daki `tv` güncel sürümle eşleşmezse reddedilir.
+         -- Sign-out bumps the version; an access token whose `tv` does not match the current
+         -- version is rejected.
          CREATE OR REPLACE FUNCTION auth.current_token_version(p_id uuid)
          RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER
          SET search_path = pg_catalog, pg_temp AS $$

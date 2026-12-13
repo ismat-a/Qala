@@ -1,6 +1,7 @@
-//! pgvector: eklentiyi açma (yönetim rolü superuser değilse yol gösteren hata), benzerlik
-//! araması (RLS, filtre, k, uzaklık sınırı, metrikler, hatalı girdiler) ve kopyanın eklentiyi
-//! taşıması. Sunucuda pgvector yoksa test atlanır; CI `QALA_REQUIRE_VECTOR=1` ile zorunlu kılar.
+//! pgvector: enabling the extension (a helpful error when the management role is not a
+//! superuser), similarity search (RLS, filter, k, distance limit, metrics, invalid input) and a
+//! branch carrying the extension over. The test is skipped if the server has no pgvector; CI makes
+//! it mandatory with `QALA_REQUIRE_VECTOR=1`.
 
 use axum::http::StatusCode;
 use qala_tenant::branch::BranchOptions;
@@ -33,9 +34,9 @@ async fn vector_search_end_to_end() {
         if !available {
             assert!(
                 std::env::var_os("QALA_REQUIRE_VECTOR").is_none(),
-                "QALA_REQUIRE_VECTOR verildi ama sunucuda pgvector yok"
+                "QALA_REQUIRE_VECTOR is set but the server has no pgvector"
             );
-            eprintln!("pgvector yok, test atlandı");
+            eprintln!("pgvector not available, test skipped");
             return;
         }
     }
@@ -43,7 +44,7 @@ async fn vector_search_end_to_end() {
     let (p, q) = (st.projects[0], st.projects[1]);
     let n = p.get();
 
-    // Yönetim rolü superuser değil: hata çalıştırılacak komutu söyler.
+    // The management role is not a superuser: the error names the command to run.
     let e = st.prov.enable_vector(p).await.unwrap_err();
     assert!(
         matches!(&e, TenantError::Extension(m) if m.contains("superuser") && m.contains(&format!("p_{n}"))),
@@ -51,7 +52,7 @@ async fn vector_search_end_to_end() {
     );
     let mut db = st.db(p).await;
     superuser_install(&mut db).await;
-    // Kurulduktan sonra yönetim rolüyle tekrar çağırmak sorun değil.
+    // Once installed, calling again with the management role is fine.
     st.prov.enable_vector(p).await.unwrap();
     assert_eq!(
         st.prov.extensions(p).await.unwrap(),
@@ -70,11 +71,11 @@ async fn vector_search_end_to_end() {
                      embedding vector(3)
                  );
                  INSERT INTO items VALUES
-                     (1, 'kuzey', 'a', false, '[1,0,0]'),
-                     (2, 'kuzeydoğu', 'a', false, '[0.9,0.1,0]'),
-                     (3, 'doğu', 'b', false, '[0,1,0]'),
-                     (4, 'gizli', 'a', true, '[1,0,0]'),
-                     (5, 'boş', 'b', false, NULL);
+                     (1, 'north', 'a', false, '[1,0,0]'),
+                     (2, 'northeast', 'a', false, '[0.9,0.1,0]'),
+                     (3, 'east', 'b', false, '[0,1,0]'),
+                     (4, 'hidden', 'a', true, '[1,0,0]'),
+                     (5, 'empty', 'b', false, NULL);
                  CREATE INDEX items_embedding ON items USING hnsw (embedding vector_cosine_ops);
                  ALTER TABLE items ENABLE ROW LEVEL SECURITY;
                  ALTER TABLE items FORCE ROW LEVEL SECURITY;
@@ -96,7 +97,7 @@ async fn vector_search_end_to_end() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let rows = v.as_array().unwrap();
     let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
-    // RLS gizli satırı, NULL vektör boş satırı dışarıda bırakır; en yakın önce.
+    // RLS leaves out the hidden row, a NULL vector leaves out the empty row; nearest first.
     assert_eq!(ids, vec![1, 2, 3]);
     assert!(rows[0].get("embedding").is_none());
     assert!(rows[0]["_distance"].as_f64().unwrap().abs() < 1e-6);
@@ -127,7 +128,7 @@ async fn vector_search_end_to_end() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v[0]["id"], 1);
 
-    // Gizli anahtar RLS'i atlar.
+    // The secret key bypasses RLS.
     let (_, sk) = st.key_of(p, qala_auth::apikey::KeyKind::Secret, None).await;
     let (_, v) = call(
         &st.app,
@@ -140,21 +141,21 @@ async fn vector_search_end_to_end() {
     .await;
     assert_eq!(v.as_array().unwrap().len(), 4);
 
-    // Hatalı girdiler 400.
+    // Invalid input is 400.
     for bad in [
         json!({"column": "embedding", "vector": [1, 0]}),
         json!({"column": "embedding", "vector": []}),
         json!({"column": "title", "vector": [1, 0, 0]}),
-        json!({"column": "yok", "vector": [1, 0, 0]}),
+        json!({"column": "missing", "vector": [1, 0, 0]}),
         json!({"column": "embedding", "vector": [1, 0, 0], "metric": "manhattan"}),
         json!({"column": "embedding", "vector": [1, 0, 0], "filter": {"limit": "1"}}),
         json!({"column": "embedding", "vector": [1, 0, 0], "filter": {"category": 5}}),
-        json!({"column": "embedding", "vector": [1, 0, 0], "bilinmeyen": 1}),
+        json!({"column": "embedding", "vector": [1, 0, 0], "unknown": 1}),
     ] {
         let (s, v) = search(bad.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} → {v}");
     }
-    // Açık olmayan tablo 404.
+    // An unexposed table is 404.
     let (s, _) = call(
         &st.app,
         "POST",
@@ -166,7 +167,7 @@ async fn vector_search_end_to_end() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Kopya: hedefte eklenti yoksa şema oynatılmadan önce durur; kurulunca tekrar denenebilir.
+    // Branch: stops before replaying the schema if the target lacks the extension; retry after.
     let opts = BranchOptions {
         anonymize: false,
         seed: "t".into(),
@@ -187,9 +188,9 @@ async fn vector_search_end_to_end() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v[0]["title"], "kuzey");
+    assert_eq!(v[0]["title"], "north");
 
-    // Yedek eklentiyi manifestte taşır.
+    // A backup carries the extension in its manifest.
     let dir = std::env::temp_dir().join(format!(
         "qala-vector-{}-{}",
         std::process::id(),

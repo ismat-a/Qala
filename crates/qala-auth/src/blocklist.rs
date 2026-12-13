@@ -1,19 +1,20 @@
-//! Parola kara listesi (NIST SP 800-63B-4: zorunlu). Parola en az 15 karakter olduğu için
-//! kısa yaygın parolalar zaten elenir; burada uzun ama tahmin edilebilir olanlar yakalanır:
+//! Password blocklist (NIST SP 800-63B-4: required). Passwords are at least 15 characters, so
+//! short common passwords are already rejected; this catches long but predictable ones:
 //!
-//! - tek bir birimin tekrarı (`aaaaaaaaaaaaaaa`, `abcabcabcabcabc`, `parolaparola123`),
-//! - ardışık diziler (`123456789012345`, `abcdefghijklmnop`, tersleri),
-//! - klavye yürüyüşleri (`qwertyuiopasdfgh`, `1qaz2wsx3edc4rfv` değil ama `1234567890qwert`),
-//! - gömülü yaygın kelime / ifade listesi (Türkçe, Azerbaycan Türkçesi, İngilizce) ve bunların
-//!   tekrarı ya da baş / sondaki rakam ve sembollerle uzatılmış hâli,
-//! - bağlam kelimeleri: e-posta adresi, e-postanın yerel kısmı, alan adı, "qala".
+//! - repetition of a single unit (`aaaaaaaaaaaaaaa`, `abcabcabcabcabc`, `parolaparola123`),
+//! - sequences (`123456789012345`, `abcdefghijklmnop`, and their reverses),
+//! - keyboard walks (`qwertyuiopasdfgh`, `1qaz2wsx3edc4rfv`, `1234567890qwert`),
+//! - an embedded list of common words / phrases (Turkish, Azerbaijani, English), plus their
+//!   repetitions or versions padded with leading / trailing digits and symbols,
+//! - context words: the email address, its local part, the domain, "qala".
 //!
-//! Karşılaştırma küçük harfe çevrilmiş parolanın tamamıyla yapılır (alt dize araması yok:
-//! "kedi" geçen bir parola cümlesi reddedilmez).
-// shortcut: SecLists kaynaklı ~100.000 kayıtlık fst listesi yerine kural + kısa liste; liste
-// genişletilmesi (ve proje başına ekler) ayar modülüyle gelir.
+//! The comparison uses the whole lowercased password (no substring search: a passphrase
+//! containing "dragon" is not rejected).
+// shortcut: rules + a short list instead of a ~100,000-entry fst list from SecLists; extending
+// the list (and per-project additions) comes with the settings module.
 
-/// Yaygın kelimeler ve ifadeler (küçük harf, boşluksuz). Tekrarı ve rakamla uzatılmışı da yakalanır.
+/// Common words and phrases (lowercase, no spaces). Repetitions and digit-padded versions are
+/// caught too.
 const COMMON: &[&str] = &[
     "password",
     "passw0rd",
@@ -95,7 +96,7 @@ const COMMON: &[&str] = &[
     "securepassword",
     "passwordpassword",
     "mypasswordisverylong",
-    // Türkçe / Azerbaycan Türkçesi
+    // Turkish / Azerbaijani
     "parola",
     "sifre",
     "şifre",
@@ -182,7 +183,7 @@ const COMMON: &[&str] = &[
     "dünya",
 ];
 
-/// Klavye satırları (yürüyüş: bunların ardışık alt dizileri; ters yön de denenir).
+/// Keyboard rows (a walk is a contiguous substring of one; the reverse direction is tried too).
 const KEYBOARDS: &[&str] = &[
     "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./",
     "1234567890qwertyuiopasdfghjklzxcvbnm",
@@ -193,10 +194,10 @@ const KEYBOARDS: &[&str] = &[
     "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
 ];
 
-/// Bağlam kelimesi: Qala'nın adı her projede.
+/// Context word: Qala's name, in every project.
 const PRODUCT: &str = "qala";
 
-/// Parola kara listede mi. `context`: e-posta gibi bu hesaba özel kelimeler.
+/// Whether the password is blocklisted. `context`: account-specific words such as the email.
 pub fn is_blocked(password: &str, context: &[&str]) -> bool {
     let s: String = password.to_lowercase();
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -228,12 +229,13 @@ pub fn is_blocked(password: &str, context: &[&str]) -> bool {
             && (repetitive(base) || sequence(base) || keyboard_walk(base)))
 }
 
-/// Baştaki ve sondaki rakam / sembol öbekleri atılmış hâli (`!!parola2024` → `parola`).
+/// The string with leading and trailing runs of digits / symbols removed
+/// (`!!parola2024` → `parola`).
 fn strip_affixes(s: &str) -> &str {
     s.trim_matches(|c: char| !c.is_alphabetic())
 }
 
-/// `s` tamamen `unit`'in tekrarı mı (en az iki kez; son tekrar yarım kalabilir).
+/// Whether `s` is entirely a repetition of `unit` (at least twice; the last one may be partial).
 fn is_repeat_of(s: &str, unit: &str) -> bool {
     let (sl, ul) = (s.chars().count(), unit.chars().count());
     if ul == 0 || sl < 2 * ul {
@@ -242,7 +244,7 @@ fn is_repeat_of(s: &str, unit: &str) -> bool {
     s.chars().zip(unit.chars().cycle()).all(|(a, b)| a == b)
 }
 
-/// Tek bir birimin (en çok uzunluğun yarısı) tekrarı.
+/// Repetition of a single unit (at most half the length).
 fn repetitive(s: &str) -> bool {
     let chars: Vec<char> = s.chars().collect();
     (1..=chars.len() / 2).any(|n| {
@@ -254,7 +256,8 @@ fn repetitive(s: &str) -> bool {
     })
 }
 
-/// Sabit ±1 adımlı dizi: rakamlar döngüsel (`...890123`), harfler alfabetik.
+/// A sequence with a constant ±1 step: digits wrap around (`...890123`), letters are
+/// alphabetical.
 fn sequence(s: &str) -> bool {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() < 4 {
@@ -284,7 +287,7 @@ fn sequence(s: &str) -> bool {
     chars.windows(2).all(|w| step(w[0], w[1]) == Some(first))
 }
 
-/// Bir klavye satırının (döngüsel) ardışık alt dizisi veya tersi.
+/// A contiguous substring of a (cyclic) keyboard row, or its reverse.
 fn keyboard_walk(s: &str) -> bool {
     if s.chars().count() < 4 {
         return false;
@@ -325,11 +328,11 @@ mod tests {
 
     #[test]
     fn context_words_are_blocked() {
-        let ctx = ["ismet.yilmaz@ornekfirma.az"];
-        assert!(is_blocked("ismet.yilmaz@ornekfirma.az", &ctx));
-        assert!(is_blocked("ornekfirma.az2024!!!", &ctx));
-        assert!(is_blocked("ornekfirmaornekfirma", &ctx));
-        assert!(!is_blocked("ornekfirma ile kahve içtik", &ctx));
+        let ctx = ["alice.smith@examplecorp.az"];
+        assert!(is_blocked("alice.smith@examplecorp.az", &ctx));
+        assert!(is_blocked("examplecorp.az2024!!!", &ctx));
+        assert!(is_blocked("examplecorpexamplecorp", &ctx));
+        assert!(!is_blocked("had coffee with examplecorp", &ctx));
     }
 
     #[test]
@@ -342,7 +345,7 @@ mod tests {
             "bakıda dəniz kənarında gəzirik",
             "kediler ve köpekler kardeştir",
         ] {
-            assert!(!is_blocked(p, &["ali@example.com"]), "{p}");
+            assert!(!is_blocked(p, &["alice@example.com"]), "{p}");
         }
     }
 }

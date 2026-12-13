@@ -1,6 +1,6 @@
-//! OAuth / OIDC girişinin hesap tarafı: sağlayıcının bildirdiği kimlikle kullanıcıyı bulur ya da
-//! açar, uygulamaya dönecek tek kullanımlık kodu üretir ve o kodu oturuma çevirir. Sağlayıcıyla
-//! konuşma (`qala-oauth`) ve yönlendirmeler sunucuda.
+//! The account side of OAuth / OIDC sign-in: finds or creates the user for the identity the
+//! provider reports, generates the one-time code returned to the app and turns that code into a
+//! session. Talking to the provider (`qala-oauth`) and the redirects happen in the server.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -8,12 +8,13 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::*;
 
-/// [`Auth::oauth_complete`] sonucu.
+/// The result of [`Auth::oauth_complete`].
 #[derive(Debug)]
 pub enum OAuthLogin {
-    /// Uygulamaya `?qala_code=` ile dönecek tek kullanımlık kod.
+    /// One-time code returned to the app with `?qala_code=`.
     Code(String),
-    /// Bu e-postayla, bu kimliğe bağlı olmayan bir hesap var; otomatik bağlanmaz.
+    /// An account with this email exists that is not linked to this identity; it is not linked
+    /// automatically.
     EmailTaken,
 }
 
@@ -28,12 +29,12 @@ fn random_secret() -> Result<String, AuthError> {
     let mut b = [0u8; 32];
     SystemRandom::new()
         .fill(&mut b)
-        .map_err(|_| AuthError::Internal("rastgele üretilemedi"))?;
+        .map_err(|_| AuthError::Internal("failed to generate random value"))?;
     Ok(URL_SAFE_NO_PAD.encode(b))
 }
 
 impl Auth {
-    /// Doğrulanmış e-postalı sağlayıcı kimliğiyle giriş ya da kayıt.
+    /// Sign-in or sign-up with a provider identity that has a verified email.
     pub async fn oauth_complete(
         &self,
         project: ProjectId,
@@ -42,7 +43,8 @@ impl Auth {
         email: &str,
     ) -> Result<OAuthLogin, AuthError> {
         let email = parse_email(email)?;
-        // Yeni hesabın parola girişi kullanılamaz: kimsenin bilmediği rastgele parolanın özeti.
+        // The new account's password sign-in is unusable: the hash of a random password nobody
+        // knows.
         let unusable = random_secret()?;
         let hash = self
             .hasher
@@ -63,7 +65,7 @@ impl Auth {
         if conflict {
             return Ok(OAuthLogin::EmailTaken);
         }
-        let user = user.ok_or(AuthError::Internal("oauth_login kullanıcı dönmedi"))?;
+        let user = user.ok_or(AuthError::Internal("oauth_login returned no user"))?;
         if created {
             self.relay_events_now(project).await;
         }
@@ -74,7 +76,8 @@ impl Auth {
         Ok(OAuthLogin::Code(code))
     }
 
-    /// Tek kullanımlık kodu oturuma çevirir (TOTP açıksa ikinci adım ister, parola girişi gibi).
+    /// Turns the one-time code into a session (asks for the second factor if TOTP is enabled,
+    /// like password sign-in).
     pub async fn oauth_code_login(
         &self,
         project: ProjectId,

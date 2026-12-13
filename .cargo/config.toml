@@ -1,3 +1,3 @@
-# PowerShell `--`'yi yuttuğu için `--` gerektiren komutlar takma adla çalıştırılır.
+# PowerShell swallows `--`, so commands that need `--` run through aliases.
 [alias]
 lint = "clippy --workspace --all-targets --locked -- -D warnings"

@@ -1,21 +1,22 @@
-//! Veri API'sine açık tablolar. Kural (fail-closed): `public` şemasında, sıradan veya
-//! partition'lı tablo, `ENABLE` **ve** `FORCE ROW LEVEL SECURITY`. Erişimi bundan sonra
-//! rolün grant'leri ve politikalar belirler; grant yoksa PostgreSQL 42501 → 403 döner.
+//! Tables exposed by the Data API. Rule (fail-closed): an ordinary or partitioned table in the
+//! `public` schema with `ENABLE` **and** `FORCE ROW LEVEL SECURITY`. Beyond that, access is
+//! decided by the role's grants and policies; without a grant PostgreSQL returns 42501 → 403.
 //!
-//! shortcut: önbellek yok, her istekte bir katalog sorgusu; tasarımdaki event trigger +
-//! `qala.schema_version` sayacı yük ölçülünce eklenir.
+//! shortcut: no cache, one catalog query per request; the event trigger + `qala.schema_version`
+//! counter from the design is added once load is measured.
 //!
-//! İzin listesi: `qala.exposed_tables` boş değilse yalnızca listedeki tablolar açıktır (RLS şartı
-//! yine geçerli). Liste boşsa veya proje henüz o migration'ı almamışsa kural değişmez.
-//! Denetim ile sorgu arasında tabloya kilit alınmaz: aynı anda çalışan bir RLS değişikliği (DDL)
-//! o tek isteği yeni kurallarla çalıştırabilir.
+//! Allowlist: if `qala.exposed_tables` is not empty, only the listed tables are exposed (the RLS
+//! requirement still applies). If the list is empty or the project has not run that migration
+//! yet, the rule is unchanged. No lock is taken on the table between the check and the query: a
+//! concurrent RLS change (DDL) may run that one request under the new rules.
 
 use qala_types::Ident;
 
 use crate::error::DbError;
 use crate::scoped_tx::ScopedTx;
 
-/// Açık tablo ve kolonları; adlar katalogdan geldiği için SQL'e `Ident` olarak yazılabilir.
+/// An exposed table and its columns; names come from the catalog, so they can go into SQL as
+/// `Ident`.
 #[derive(Debug, Clone)]
 pub struct Table {
     name: Ident,
@@ -27,13 +28,13 @@ impl Table {
         &self.name
     }
 
-    /// İstemcinin verdiği kolon adı tabloda yoksa `None`.
+    /// `None` if the column name given by the client is not in the table.
     pub fn column(&self, name: &str) -> Option<&Ident> {
         self.columns.iter().find(|c| c.name() == name)
     }
 }
 
-/// `name` açık bir tablo değilse `TableNotFound` (var olup açık olmayanla aynı yanıt).
+/// `TableNotFound` if `name` is not an exposed table (same answer as an existing, unexposed one).
 pub async fn exposed_table(tx: &mut ScopedTx, name: &str) -> Result<Table, DbError> {
     let has_list: bool =
         sqlx::query_scalar("SELECT to_regclass('qala.exposed_tables') IS NOT NULL")
@@ -59,16 +60,16 @@ pub async fn exposed_table(tx: &mut ScopedTx, name: &str) -> Result<Table, DbErr
         .fetch_optional(tx.conn())
         .await?;
     let (name, columns) = row.ok_or(DbError::TableNotFound)?;
-    let ident = |s: &str| Ident::from_catalog(s).map_err(|_| DbError::Inconsistent("katalog adı"));
+    let ident = |s: &str| Ident::from_catalog(s).map_err(|_| DbError::Inconsistent("catalog name"));
     Ok(Table {
         name: ident(&name)?,
         columns: columns.iter().map(|c| ident(c)).collect::<Result<_, _>>()?,
     })
 }
 
-/// Bağlamın rolünün en az bir yetkisi olan açık tablolar, JSON dizi metni:
+/// Exposed tables on which the context's role has at least one privilege, as JSON array text:
 /// `[{"name", "columns": [{"name", "type", "nullable"}], "privileges": ["select", …]}]`.
-/// `only` verilirse yalnızca o tablo. Yetkisi olmayan tablo listelenmez (şema sızmaz).
+/// With `only`, just that table. Tables without a privilege are not listed (no schema leak).
 pub async fn describe(tx: &mut ScopedTx, only: Option<&str>) -> Result<String, DbError> {
     let has_list: bool =
         sqlx::query_scalar("SELECT to_regclass('qala.exposed_tables') IS NOT NULL")

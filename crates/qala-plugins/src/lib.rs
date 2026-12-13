@@ -1,5 +1,6 @@
-//! WASM eklentileri (Faz 7): `qala-plugin.toml` manifesti, wasmtime kum havuzu ve JSON protokolü.
-//! Kalıcı durum (`plugins` tablosu) `qala-db`'de, HTTP uçları `qala-server`'dadır. Ayrıntı: `docs/plugins.md`.
+//! WASM plugins (Phase 7): the `qala-plugin.toml` manifest, the wasmtime sandbox and the JSON
+//! protocol. Persistent state (the `plugins` table) lives in `qala-db`, the HTTP endpoints in
+//! `qala-server`. Details: `docs/plugins.md`.
 
 pub mod manifest;
 pub mod protocol;
@@ -13,22 +14,22 @@ pub use runtime::{Output, Runtime, digest};
 pub enum PluginError {
     #[error("manifest: {0}")]
     Manifest(String),
-    #[error("geçersiz modül: {0}")]
+    #[error("invalid module: {0}")]
     Invalid(String),
-    #[error("yakıt bitti")]
+    #[error("out of fuel")]
     Fuel,
-    #[error("süre aşıldı")]
+    #[error("timed out")]
     Timeout,
-    #[error("bellek sınırı aşıldı")]
+    #[error("memory limit exceeded")]
     Memory,
-    #[error("tuzak: {0}")]
+    #[error("trap: {0}")]
     Trap(String),
-    #[error("girdi 1 MB'ı aşıyor")]
+    #[error("input exceeds 1 MB")]
     Input,
-    #[error("geçersiz çıktı: {0}")]
+    #[error("invalid output: {0}")]
     Output(String),
-    #[error("modül önbellekte yok")]
+    #[error("module not in cache")]
     NotCached,
-    #[error("motor: {0}")]
+    #[error("engine: {0}")]
     Engine(String),
 }

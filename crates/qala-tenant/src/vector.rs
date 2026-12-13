@@ -1,7 +1,8 @@
-//! pgvector: projede `vector` eklentisini açar. Eklenti güvenilir (trusted) değildir; kurulumu
-//! superuser ister. Yönetim rolü superuser değilse komut, çalıştırılacak SQL'i söyleyen bir hatayla
-//! döner. Eklenti `public` şemasına kurulur: kullanıcı `db push` ile `vector(n)` kolonu ve `hnsw` /
-//! `ivfflat` indeksi tanımlar, istek bağlamında tip ve işleçler nitelemesiz çözülür.
+//! pgvector: enables the `vector` extension in a project. The extension is not trusted;
+//! installing it requires a superuser. If the admin role is not a superuser, the command returns
+//! an error that names the SQL to run. The extension is installed into the `public` schema: the
+//! user defines `vector(n)` columns and `hnsw` / `ivfflat` indexes with `db push`, and the type
+//! and operators resolve unqualified in the request context.
 
 use qala_types::ProjectId;
 use sqlx::Connection;
@@ -9,11 +10,11 @@ use sqlx::Connection;
 use crate::error::TenantError;
 use crate::provision::{Provisioner, db_name};
 
-/// Projede açılabilen eklentiler (yedek manifestinde ve kopyada taşınır).
+/// Extensions that can be enabled in a project (carried in the backup manifest and in copies).
 pub const EXTENSIONS: &[&str] = &["vector"];
 
 impl Provisioner {
-    /// `vector` eklentisini kurar (zaten kuruluysa bir şey yapmaz).
+    /// Installs the `vector` extension (does nothing if it is already installed).
     pub async fn enable_vector(&self, id: ProjectId) -> Result<(), TenantError> {
         self.require_active(id).await?;
         let mut c = self.project_conn(id).await?;
@@ -25,21 +26,21 @@ impl Provisioner {
             Ok(_) => Ok(()),
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {
                 Err(TenantError::Extension(format!(
-                    "vector eklentisini kurmak superuser ister; bir kez şunu çalıştırın: \
+                    "installing the vector extension requires a superuser; run this once: \
                      psql -d {} -c 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public'",
                     db_name(id)
                 )))
             }
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("0A000") => {
                 Err(TenantError::Extension(
-                    "sunucuda pgvector yüklü değil (ör. postgresql-19-pgvector paketi)".into(),
+                    "pgvector is not installed on the server (e.g. postgresql-19-pgvector)".into(),
                 ))
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Projede kurulu, taşınabilir eklentiler.
+    /// Portable extensions installed in the project.
     pub async fn extensions(&self, id: ProjectId) -> Result<Vec<String>, TenantError> {
         let mut c = self.project_conn(id).await?;
         let list: Vec<String> = sqlx::query_scalar(
@@ -52,7 +53,8 @@ impl Provisioner {
         Ok(list)
     }
 
-    /// Kopya / geri yüklemede şemayı oynatmadan önce kaynağın eklentilerini hedefe kurar.
+    /// On copy / restore, installs the source's extensions on the target before replaying the
+    /// schema.
     pub(crate) async fn install_extensions(
         &self,
         dst: ProjectId,
@@ -63,7 +65,7 @@ impl Provisioner {
                 "vector" => self.enable_vector(dst).await?,
                 other => {
                     return Err(TenantError::Extension(format!(
-                        "bilinmeyen eklenti: {other}"
+                        "unknown extension: {other}"
                     )));
                 }
             }

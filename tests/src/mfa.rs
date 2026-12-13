@@ -1,5 +1,5 @@
-//! TOTP ikinci adımı uçtan uca: kayıt ve onay, parola girişinin ikinci adım token'ı dönmesi,
-//! kodun ve kurtarma kodunun tek kullanımlık olması, faktörü kapatma.
+//! TOTP second factor end to end: enrollment and confirmation, password login returning a
+//! second-step token, codes and recovery codes being single use, disabling the factor.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,7 +32,7 @@ async fn totp_second_factor() {
     let p = st.projects[0];
     let key = st.key(p).await;
     let base = format!("/p/{}/v1/auth", p.get());
-    let email = "iki@ornek.com";
+    let email = "two@example.com";
 
     let (s, v) = call(
         &st.app,
@@ -75,23 +75,23 @@ async fn totp_second_factor() {
         Value::Null,
     )
     .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "oturumsuz kayıt");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "enrollment without a session");
 
-    // İkinci kayıt yarım kalan ilkinin yerine geçer.
+    // A second enrollment replaces the unfinished first one.
     post("/mfa/totp", Value::Null).await;
     let (s, v) = post("/mfa/totp", Value::Null).await;
     assert_eq!(s, StatusCode::CREATED);
     let b32 = v["secret"].as_str().unwrap();
     let uri = v["uri"].as_str().unwrap();
     assert!(
-        uri.starts_with("otpauth://totp/Qala:iki@ornek.com?secret="),
+        uri.starts_with("otpauth://totp/Qala:two@example.com?secret="),
         "{uri}"
     );
     assert!(uri.contains(b32));
     let secret = TotpSecret::from_base32(b32).unwrap();
     assert_eq!(get("/mfa").await.1["totp"], "pending");
 
-    // Yarım kayıt girişi etkilemez.
+    // An unfinished enrollment does not affect login.
     let password_uri = format!("{base}/token?grant_type=password");
     let mfa_uri = format!("{base}/token?grant_type=mfa");
     let totp_uri = format!("{base}/mfa/totp");
@@ -115,7 +115,7 @@ async fn totp_second_factor() {
         json!({ "code": wrong(&secret.code(t)) }),
     )
     .await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "yanlış kod");
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "wrong code");
     let (s, v) = post("/mfa/totp/confirm", json!({ "code": secret.code(t) })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let recovery: Vec<String> = v["recovery_codes"]
@@ -126,11 +126,11 @@ async fn totp_second_factor() {
         .collect();
     assert_eq!(recovery.len(), 10);
     let (s, _) = post("/mfa/totp", Value::Null).await;
-    assert_eq!(s, StatusCode::CONFLICT, "açık faktörün üzerine kayıt");
+    assert_eq!(s, StatusCode::CONFLICT, "enrollment over an active factor");
     let (_, v) = get("/mfa").await;
     assert_eq!(v, json!({ "totp": "active", "recovery_codes_left": 10 }));
 
-    // Parola artık oturum değil ikinci adım token'ı verir.
+    // The password now yields a second-step token instead of a session.
     let (s, v) = login().await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["mfa_required"], true);
@@ -147,18 +147,18 @@ async fn totp_second_factor() {
             json!({ "mfa_token": token, "code": code }),
         )
     };
-    // Onayda kullanılan kod tekrar geçmez.
+    // The code used for confirmation does not work again.
     let (s, _) = verify(mfa.clone(), secret.code(t)).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "aynı adım ikinci kez");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "same time step a second time");
     let next = secret.code(t + 30);
     let (s, v) = verify(mfa.clone(), next.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["access_token"].is_string());
     assert_eq!(v["user"]["id"], user.as_str());
     let (s, _) = verify(mfa, secret.code(t + 60)).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "token tükendi");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "token used up");
 
-    // Kurtarma kodu bir kez geçer; biçim farkı önemsiz.
+    // A recovery code works once; formatting differences do not matter.
     let (_, v) = login().await;
     let mfa = v["mfa_token"].as_str().unwrap().to_owned();
     let (s, _) = verify(mfa, recovery[0].to_uppercase()).await;
@@ -166,10 +166,10 @@ async fn totp_second_factor() {
     let (_, v) = login().await;
     let mfa = v["mfa_token"].as_str().unwrap().to_owned();
     let (s, _) = verify(mfa.clone(), recovery[0].clone()).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "kullanılmış kurtarma kodu");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "used recovery code");
     assert_eq!(get("/mfa").await.1["recovery_codes_left"], 9);
 
-    // Başka projenin token'ı ve bozuk gövde.
+    // Another project's token and a malformed body.
     let (s, _) = call(
         &st.app,
         "POST",
@@ -181,10 +181,10 @@ async fn totp_second_factor() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Deneme hakkı: beşten sonra token geçmez.
+    // Attempt limit: after five, the token no longer works.
     let meta = &st.meta.db;
     let uid: uuid::Uuid = user.parse().unwrap();
-    let tok = TokenHash::of(&SecretString::from("qala_mfa_deneme".to_owned()));
+    let tok = TokenHash::of(&SecretString::from("qala_mfa_attempt".to_owned()));
     meta.create_mfa_challenge(p, uid, 0, &tok, 300)
         .await
         .unwrap();
@@ -203,7 +203,7 @@ async fn totp_second_factor() {
             .is_none()
     );
 
-    // Kapatma kod ister; kurtarma kodu da geçer.
+    // Disabling requires a code; a recovery code works too.
     let del = |code: String| {
         call(
             &st.app,
@@ -219,10 +219,10 @@ async fn totp_second_factor() {
     let (s, _) = del(recovery[1].clone()).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(get("/mfa").await.1["totp"], "none");
-    assert!(!meta.delete_totp(p, uid).await.unwrap(), "zaten silindi");
+    assert!(!meta.delete_totp(p, uid).await.unwrap(), "already deleted");
     let (s, v) = login().await;
     assert_eq!(s, StatusCode::OK);
-    assert!(v["access_token"].is_string(), "yeniden yalnızca parola");
+    assert!(v["access_token"].is_string(), "password alone again");
 
     st.cleanup().await;
 }

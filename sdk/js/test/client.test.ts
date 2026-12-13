@@ -9,7 +9,7 @@ interface Call {
   body: unknown;
 }
 
-/** Sıradaki yanıtları dönen sahte `fetch`; gelen istekleri kaydeder. */
+/** Fake `fetch` that returns the queued responses in order; records incoming requests. */
 function fake(...responses: Response[]) {
   const calls: Call[] = [];
   const fn = async (url: string | URL | Request, init: RequestInit = {}) => {
@@ -20,7 +20,7 @@ function fake(...responses: Response[]) {
       body: init.body,
     });
     const r = responses.shift();
-    assert.ok(r, `beklenmeyen istek: ${url}`);
+    assert.ok(r, `unexpected request: ${url}`);
     return r;
   };
   return { calls, fetch: fn as typeof fetch };
@@ -35,26 +35,26 @@ const session = (n: number, expiresIn = 900): Session => ({
   token_type: "Bearer",
   expires_in: expiresIn,
   session_id: "s",
-  user: { id: "u1", email: "ali@ornek.com" },
+  user: { id: "u1", email: "alice@example.com" },
 });
 
-test("giriş oturumu saklar ve sonraki isteklere Bearer ekler", async () => {
-  const f = fake(json(200, session(1)), json(200, { id: "u1", email: "ali@ornek.com" }));
+test("sign-in stores the session and adds Bearer to later requests", async () => {
+  const f = fake(json(200, session(1)), json(200, { id: "u1", email: "alice@example.com" }));
   const saved: (Session | null)[] = [];
   const c = createClient({ url: "https://api.test/", project: 7, key: "pk", fetch: f.fetch, onSession: (s) => saved.push(s) });
-  await c.auth.signIn("ali@ornek.com", "parola");
+  await c.auth.signIn("alice@example.com", "password");
   assert.equal(f.calls[0].url, "https://api.test/p/7/v1/auth/token?grant_type=password");
   assert.equal(f.calls[0].headers.authorization, undefined);
   assert.equal(f.calls[0].headers.apikey, "pk");
-  assert.deepEqual(JSON.parse(f.calls[0].body as string), { email: "ali@ornek.com", password: "parola" });
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { email: "alice@example.com", password: "password" });
   assert.equal(saved.length, 1);
   assert.ok(saved[0]?.expires_at);
   const u = await c.auth.user();
-  assert.equal(u.email, "ali@ornek.com");
+  assert.equal(u.email, "alice@example.com");
   assert.equal(f.calls[1].headers.authorization, "Bearer a1");
 });
 
-test("süresi dolmak üzere olan token istekten önce yenilenir", async () => {
+test("a token about to expire is refreshed before the request", async () => {
   const f = fake(json(200, session(2)), json(200, []));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: { ...session(1), expires_at: Date.now() + 1000 } });
   await c.from("notes").select();
@@ -64,8 +64,8 @@ test("süresi dolmak üzere olan token istekten önce yenilenir", async () => {
   assert.equal(c.session?.refresh_token, "r2");
 });
 
-test("401 alınca bir kez yenileyip tekrar dener; yenileme de 401 ise oturum silinir", async () => {
-  const err = () => json(401, { error: { code: "unauthorized", message: "yetkisiz", request_id: "rid" } });
+test("on 401 it refreshes once and retries; if the refresh is also 401 the session is cleared", async () => {
+  const err = () => json(401, { error: { code: "unauthorized", message: "unauthorized", request_id: "rid" } });
   const f = fake(err(), json(200, session(2)), json(200, [{ id: 1 }]));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
   assert.deepEqual(await c.from("notes").select(), [{ id: 1 }]);
@@ -77,7 +77,7 @@ test("401 alınca bir kez yenileyip tekrar dener; yenileme de 401 ise oturum sil
   assert.equal(d.session, null);
 });
 
-test("sorgu kurucusu filtre, sıra ve sayfalamayı Data API biçiminde yazar", async () => {
+test("the query builder writes filters, ordering and paging in Data API form", async () => {
   const f = fake(json(200, []), json(200, [{ id: 3 }]), json(201, { id: 9 }), json(200, []));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
   type Note = { id: number; body: string; done: boolean | null };
@@ -103,7 +103,7 @@ test("sorgu kurucusu filtre, sıra ve sayfalamayı Data API biçiminde yazar", a
   await assert.rejects(async () => await c.from<Note>("notes").delete().limit(1), TypeError);
 });
 
-test("vektör araması filtreleri gövdeye taşır", async () => {
+test("vector search moves filters into the body", async () => {
   const f = fake(json(200, [{ id: 1, _distance: 0 }]));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
   type Item = { id: number; category: string; embedding: number[] };
@@ -121,8 +121,8 @@ test("vektör araması filtreleri gövdeye taşır", async () => {
   await assert.rejects(c.from<Item>("items").limit(2).search("embedding", [1]), TypeError);
 });
 
-test("hata gövdesi QalaError olur; Retry-After okunur", async () => {
-  const f = fake(json(429, { error: { code: "rate_limited", message: "yavaş", request_id: "r9" } }, { "retry-after": "2" }));
+test("an error body becomes a QalaError; Retry-After is read", async () => {
+  const f = fake(json(429, { error: { code: "rate_limited", message: "slow down", request_id: "r9" } }, { "retry-after": "2" }));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
   await assert.rejects(async () => await c.from("notes"), (e: unknown) => {
     assert.ok(e instanceof QalaError);
@@ -133,26 +133,26 @@ test("hata gövdesi QalaError olur; Retry-After okunur", async () => {
   });
 });
 
-test("storage: ad parçaları kodlanır, içerik türü gönderilir", async () => {
+test("storage: name segments are encoded, content type is sent", async () => {
   const f = fake(
     json(201, { id: "o", name: "u1/ç ay.txt", owner: "u1", size: 5, content_type: "text/plain", created_at: "" }),
-    new Response("selam", { status: 200 }),
+    new Response("hello", { status: 200 }),
     json(200, []),
     new Response(null, { status: 204 }),
   );
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
-  await c.storage.upload("docs", "u1/ç ay.txt", "selam", { contentType: "text/plain" });
+  await c.storage.upload("docs", "u1/ç ay.txt", "hello", { contentType: "text/plain" });
   assert.equal(f.calls[0].url, "https://api.test/p/7/v1/storage/docs/u1/%C3%A7%20ay.txt");
   assert.equal(f.calls[0].method, "PUT");
   assert.equal(f.calls[0].headers["content-type"], "text/plain");
-  assert.equal(await (await c.storage.download("docs", "u1/ç ay.txt")).text(), "selam");
+  assert.equal(await (await c.storage.download("docs", "u1/ç ay.txt")).text(), "hello");
   await c.storage.list("docs", { prefix: "u1/", limit: 10 });
   assert.equal(f.calls[2].url, "https://api.test/p/7/v1/storage/docs?prefix=u1%2F&limit=10");
   await c.storage.remove("docs", "u1/ç ay.txt");
   assert.equal(f.calls[3].method, "DELETE");
 });
 
-test("çıkış oturumu siler ve yenileme token'ını sunucuya bildirir", async () => {
+test("sign-out clears the session and reports the refresh token to the server", async () => {
   const f = fake(new Response(null, { status: 204 }));
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
   await c.auth.signOut();
@@ -161,13 +161,13 @@ test("çıkış oturumu siler ve yenileme token'ını sunucuya bildirir", async 
   assert.throws(() => createClient({ url: "x", project: 0, key: "pk" }), TypeError);
 });
 
-test("realtime: SSE olayları ayrıştırılır, kopunca Last-Event-ID ile devam edilir", async () => {
+test("realtime: SSE events are parsed; on disconnect it resumes with Last-Event-ID", async () => {
   const sse = (text: string) =>
     new Response(new Blob([text]).stream(), { status: 200, headers: { "content-type": "text/event-stream" } });
   const f = fake(
     sse(': ping\n\nid: 4\nevent: insert\ndata: {"pk":"1","record":{"id":1}}\n\nid: 5\nevent: delete\ndata: {"pk":"2","record":null}\n\n'),
     sse("id: 7\r\nevent: update\r\ndata: {\"pk\":\"1\",\"record\":{\"id\":1}}\r\n\r\n"),
-    json(403, { error: { code: "forbidden", message: "yasak" } }),
+    json(403, { error: { code: "forbidden", message: "forbidden" } }),
   );
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
   const got: string[] = [];
@@ -189,7 +189,7 @@ test("realtime: SSE olayları ayrıştırılır, kopunca Last-Event-ID ile devam
   assert.ok(errors[0] instanceof QalaError && errors[0].status === 403);
 });
 
-test("TOTP açıksa giriş ikinci adım ister; oturum ancak kodla gelir", async () => {
+test("with TOTP enabled sign-in needs a second step; the session comes only with the code", async () => {
   const f = fake(
     json(200, { mfa_required: true, mfa_token: "qala_mfa_x", expires_in: 300 }),
     json(200, session(3)),
@@ -197,7 +197,7 @@ test("TOTP açıksa giriş ikinci adım ister; oturum ancak kodla gelir", async 
     new Response(null, { status: 204 }),
   );
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
-  const r = await c.auth.signIn("ali@ornek.com", "parola");
+  const r = await c.auth.signIn("alice@example.com", "password");
   assert.ok(isMfaChallenge(r));
   assert.equal(c.session, null);
   await c.auth.verifyMfa(r.mfa_token, "123456");
@@ -212,25 +212,25 @@ test("TOTP açıksa giriş ikinci adım ister; oturum ancak kodla gelir", async 
   assert.equal(f.calls[3].method, "DELETE");
 });
 
-test("veri dışa aktarma ve hesap silme oturumla gider; silmeden sonra oturum yok", async () => {
+test("data export and account deletion use the session; no session after deletion", async () => {
   const f = fake(
     json(200, session(4)),
-    json(200, { user: { email: "ali@ornek.com" }, tables: {}, storage: [] }),
+    json(200, { user: { email: "alice@example.com" }, tables: {}, storage: [] }),
     json(200, { tables: {}, objects: [] }),
   );
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
-  await c.auth.signIn("ali@ornek.com", "parola");
+  await c.auth.signIn("alice@example.com", "password");
   const data = await c.auth.exportMyData();
-  assert.equal((data.user as { email: string }).email, "ali@ornek.com");
+  assert.equal((data.user as { email: string }).email, "alice@example.com");
   assert.equal(f.calls[1].url, "https://api.test/p/7/v1/auth/user/export");
   assert.equal(f.calls[1].headers.authorization, "Bearer a4");
-  await c.auth.deleteAccount("parola", "123456");
+  await c.auth.deleteAccount("password", "123456");
   assert.equal(f.calls[2].url, "https://api.test/p/7/v1/auth/user/forget");
-  assert.deepEqual(JSON.parse(f.calls[2].body as string), { password: "parola", code: "123456" });
+  assert.deepEqual(JSON.parse(f.calls[2].body as string), { password: "password", code: "123456" });
   assert.equal(c.session, null);
 });
 
-test("form görevi çözülür ve gönderim tokenla gider", async () => {
+test("the form challenge is solved and the submission carries the token", async () => {
   const salt = "abc";
   const challenge = "6ca13d52ca70c883e0f0bb101e425a89e8624de51db2d2392593af6a84118090";
   assert.equal(await solveChallenge({ salt, challenge, maxnumber: 200 }), 123);
@@ -239,9 +239,9 @@ test("form görevi çözülür ve gönderim tokenla gider", async () => {
     json(201, { id: "s1" }),
   );
   const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
-  const r = await c.forms.submit("iletisim", { ad: "Ayşe" });
+  const r = await c.forms.submit("contact", { name: "Alice" });
   assert.equal(r.id, "s1");
-  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/forms/iletisim/challenge");
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/forms/contact/challenge");
   assert.equal(f.calls[1].headers.authorization, undefined);
-  assert.deepEqual(JSON.parse(f.calls[1].body as string), { token: "t1", number: 123, data: { ad: "Ayşe" } });
+  assert.deepEqual(JSON.parse(f.calls[1].body as string), { token: "t1", number: 123, data: { name: "Alice" } });
 });

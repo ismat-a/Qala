@@ -1,6 +1,6 @@
 [package]
 name = "qala-jobs"
-description = "Outbox (pending_ops) işçisi ve uzlaştırıcı"
+description = "Outbox (pending_ops) worker and reconciler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

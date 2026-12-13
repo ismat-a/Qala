@@ -16,7 +16,7 @@ use hyper_util::rt::TokioExecutor;
 
 use crate::net::{UrlError, is_global, validate_url};
 
-/// İsteğin tamamı (bağlantı + yanıt başlıkları) bu sürede bitmeli.
+/// The whole request (connect + response headers) must finish within this time.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("Qala-Webhooks/", env!("CARGO_PKG_VERSION"));
 
@@ -24,30 +24,30 @@ const USER_AGENT: &str = concat!("Qala-Webhooks/", env!("CARGO_PKG_VERSION"));
 pub enum SendError {
     #[error(transparent)]
     Url(#[from] UrlError),
-    #[error("istek kurulamadı")]
+    #[error("could not build request")]
     Request,
-    #[error("zaman aşımı ({}s)", TIMEOUT.as_secs())]
+    #[error("timed out ({}s)", TIMEOUT.as_secs())]
     Timeout,
-    #[error("bağlantı: {0}")]
+    #[error("connection: {0}")]
     Connect(String),
-    #[error("yanıt gövdesi çok büyük ya da okunamadı")]
+    #[error("response body too large or unreadable")]
     Body,
 }
 
-/// [`Client::fetch`] isteği.
+/// A [`Client::fetch`] request.
 #[derive(Debug)]
 pub struct Fetch<'a> {
     pub method: http::Method,
     pub url: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
-    /// (content-type, gövde)
+    /// (content-type, body)
     pub body: Option<(&'a str, Vec<u8>)>,
-    /// Gövde bu kadar baytı aşarsa hata.
+    /// Error if the body exceeds this many bytes.
     pub max_body: usize,
 }
 
-/// Ad çözümlemesi: genel olmayan adresler ayıklanır; hiçbiri kalmazsa hata.
-/// Çözümlenen adrese bağlanıldığı için DNS rebinding'e karşı da korur.
+/// Name resolution: non-public addresses are filtered out; error if none are left.
+/// Since we connect to the resolved address, this also protects against DNS rebinding.
 #[derive(Debug, Clone)]
 struct GuardedResolver {
     allow_private: bool,
@@ -71,7 +71,7 @@ impl tower_service::Service<Name> for GuardedResolver {
                 .collect();
             if addrs.is_empty() {
                 return Err(std::io::Error::other(
-                    "ad yalnızca yerel / özel adreslere çözülüyor",
+                    "name resolves only to local / private addresses",
                 ));
             }
             Ok(addrs.into_iter())
@@ -79,7 +79,7 @@ impl tower_service::Service<Name> for GuardedResolver {
     }
 }
 
-/// Webhook HTTP istemcisi.
+/// Webhook HTTP client.
 #[derive(Clone)]
 pub struct Client {
     inner: HyperClient<HttpsConnector<HttpConnector<GuardedResolver>>, Full<Bytes>>,
@@ -95,7 +95,7 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
-    /// `allow_private`: http ve yerel adresler (yalnızca geliştirme / test).
+    /// `allow_private`: allow http and local addresses (development / tests only).
     pub fn new(allow_private: bool) -> Self {
         let mut http = HttpConnector::new_with_resolver(GuardedResolver { allow_private });
         http.enforce_http(false);
@@ -103,7 +103,7 @@ impl Client {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .expect("ring varsayılan protokolleri destekler")
+            .expect("ring supports the default protocols")
             .with_root_certificates(rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             })
@@ -130,7 +130,7 @@ impl Client {
         self.allow_private
     }
 
-    /// JSON gövdeyi POST eder; yanıt durum kodunu döner (yönlendirme izlenmez).
+    /// POSTs the JSON body; returns the response status code (redirects are not followed).
     pub async fn post(
         &self,
         url: &str,
@@ -150,15 +150,15 @@ impl Client {
         match tokio::time::timeout(TIMEOUT, self.inner.request(req)).await {
             Err(_) => Err(SendError::Timeout),
             Ok(Err(e)) => Err(SendError::Connect(error_chain(&e))),
-            // Gövde okunmaz; bağlantı bırakılır.
+            // The body is not read; the connection is dropped.
             Ok(Ok(resp)) => Ok(resp.status().as_u16()),
         }
     }
 }
 
 impl Client {
-    /// Genel istek: aynı SSRF korumaları ve süre sınırı; yanıt gövdesi `max_body`'ye kadar okunur.
-    /// Yönlendirme izlenmez (OAuth token / userinfo uçları için).
+    /// Generic request: same SSRF protections and time limit; the response body is read up to
+    /// `max_body`. Redirects are not followed (for OAuth token / userinfo endpoints).
     pub async fn fetch(&self, f: Fetch<'_>) -> Result<(u16, Bytes), SendError> {
         use http_body_util::BodyExt;
         let uri = validate_url(f.url, self.allow_private)?;

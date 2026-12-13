@@ -1,259 +1,270 @@
-# Qala — Faz 0 planı
+# Qala: Phase 0 plan and roadmap
 
-Durum: 2026-11-30. `[x]` tamamlandı, `[~]` kısmen / plandan farklı yapıldı, `[ ]` yapılmadı.
+Status: 2026-11-30. `[x]` done, `[~]` partly done / done differently from the plan, `[ ]` not done.
 
-## Bağlam
+## Context
 
-Tasarım tamamlandı ([design.md](design.md)). Bu plan yalnızca **yapıyı** kurar: derlenen boş crate'ler, doğru bağımlılık yönü, sürüm sabitlemeleri, Docker'da derleme/test ortamı ve CI. Gerçek kod sonraki adımlardır (aşağıda "Sonraki adımlar").
+The design is complete ([design.md](design.md)). This plan only sets up the **structure**: empty crates that compile, the right dependency direction, version pins, a build/test environment in Docker, and CI. The real code comes in later steps (see "Next steps" below).
 
-Kararlar: derleme **Docker'da** (makinede Rust/MSVC yok), **yalnızca Faz 0 crate'leri**, kök **`C:\0ismat\Project\Advanced_Db\qala`**.
+Decisions: build **in Docker** (no Rust/MSVC on the machine), **Phase 0 crates only**, root **`C:\0ismat\Project\Advanced_Db\qala`**.
 
-## Yapı
+## Layout
 
 ```
 qala/
 ├── Cargo.toml              # [workspace] resolver 3, edition 2024, [workspace.dependencies], lints
 ├── rust-toolchain.toml     # 1.100.0 + clippy, rustfmt
-├── deny.toml               # lisans izin listesi; wasmtime <48.0.7 ve rmcp <2.1.0 ban; aws-lc-rs ban
+├── deny.toml               # license allow list; bans wasmtime <48.0.7 and rmcp <2.1.0; bans aws-lc-rs
 ├── .gitignore  .gitattributes (eol=lf)  rustfmt.toml  README.md  LICENSE (Apache-2.0)
 ├── crates/
-│   ├── qala-types/         # bağımlılık: yok
-│   ├── qala-query/         # → types          (+ fuzz/ dizini, workspace dışı)
+│   ├── qala-types/         # dependencies: none
+│   ├── qala-query/         # → types          (+ fuzz/ directory, outside the workspace)
 │   ├── qala-db/            # → types, query   (sqlx)
 │   ├── qala-settings/      # → types, db
 │   ├── qala-tenant/        # → types, db
 │   ├── qala-jobs/          # → types, db
 │   ├── qala-doctor/        # → types, db
-│   ├── qala-server/        # → yukarıdakiler (axum 0.8)
-│   └── qala-cli/           # → server (clap); binary adı `qala`
+│   ├── qala-server/        # → all of the above (axum 0.8)
+│   └── qala-cli/           # → server (clap); binary name `qala`
 ├── migrations/meta/  migrations/tenant/
-├── tests/                  # PG 19 entegrasyon testleri (qala-it)
+├── tests/                  # PG 19 integration tests (qala-it)
 ├── deploy/                 # dev.Dockerfile, compose.yaml
-├── scripts/cargo.ps1       # docker run sarmalayıcı
+├── scripts/cargo.ps1       # docker run wrapper
 ├── .github/workflows/ci.yml
 └── docs/design.md
 ```
 
-## Adımlar
+## Steps
 
-- [x] **1. Klasör + git:** `qala/`, `git init -b main`, `.gitignore`, `.gitattributes`.
-- [x] **2. Docker geliştirme ortamı:** `deploy/dev.Dockerfile` (rust:1-bookworm, cargo-deny 0.22.2, musl target), `scripts/cargo.ps1`, `rust-toolchain.toml` = 1.100.0.
-  - Ek: PowerShell `--`'yi yuttuğu için `.cargo/config.toml`'da `cargo lint` takma adı.
+- [x] **1. Folder + git:** `qala/`, `git init -b main`, `.gitignore`, `.gitattributes`.
+- [x] **2. Docker development environment:** `deploy/dev.Dockerfile` (rust:1-bookworm, cargo-deny 0.22.2, musl target), `scripts/cargo.ps1`, `rust-toolchain.toml` = 1.100.0.
+  - Extra: a `cargo lint` alias in `.cargo/config.toml`, because PowerShell swallows `--`.
 - [~] **3. Workspace `Cargo.toml`:** edition 2024, resolver 3, lints (`unsafe_code = "forbid"`, clippy `all`).
-  - sqlx 0.9.1 (`runtime-tokio, tls-rustls-ring-webpki, postgres, migrate, macros, json, uuid`); sqlx 0.9 nedeniyle `rust-version` 1.94.
-  - Plandan farkı: cargo kullanılmayan bağımlılıkları uyardığı için yalnızca kullanılanlar eklendi. `tower-http 0.6`, `garde 0.23`, `figment`, `jsonwebtoken 10`, uuid `v7` sürüm notu olarak `Cargo.toml`'da yorum satırında; `zeroize` doğrudan eklenmedi (secrecy üzerinden).
-- [x] **4. Crate'ler:** dokuz crate, izinli iç bağımlılıklar, modül iskeletleri. `qala-server`: `/health`, `/ready`. `qala-cli`: `serve` çalışır; `migrate`, `project`, `doctor` "henüz yazılmadı" hatası döner.
-- [x] **5. Test altyapısı:** `tests/` crate'i, `DATABASE_URL` yoksa atlar; PG 19 sürüm testi; `compose.yaml` PG 19'u `127.0.0.1:55432`'de açar.
-- [x] **6. Kalite kapıları:** `deny.toml`, `ci.yml` (fmt, clippy `-D warnings`, PG 19 servisli test, cargo-deny, aws-lc-rs ağaç kontrolü).
-- [x] **7. Docs:** `docs/design.md` kopyası, `README.md`.
-- [x] **8. İlk commit:** `0e6d7b2` "Faz 0 proje iskeleti".
+  - sqlx 0.9.1 (`runtime-tokio, tls-rustls-ring-webpki, postgres, migrate, macros, json, uuid`); `rust-version` 1.94 because of sqlx 0.9.
+  - Difference from the plan: cargo warns about unused dependencies, so only the ones in use were added. `tower-http 0.6`, `garde 0.23`, `figment`, `jsonwebtoken 10` and uuid `v7` are noted as version reminders in a comment in `Cargo.toml`; `zeroize` was not added directly (it comes through secrecy).
+- [x] **4. Crates:** nine crates, allowed internal dependencies, module skeletons. `qala-server`: `/health`, `/ready`. `qala-cli`: `serve` works; `migrate`, `project` and `doctor` return a "not written yet" error.
+- [x] **5. Test infrastructure:** the `tests/` crate, skipped when `DATABASE_URL` is missing; a PG 19 version test; `compose.yaml` exposes PG 19 on `127.0.0.1:55432`.
+- [x] **6. Quality gates:** `deny.toml`, `ci.yml` (fmt, clippy `-D warnings`, tests with a PG 19 service, cargo-deny, an aws-lc-rs tree check).
+- [x] **7. Docs:** a copy of `docs/design.md`, `README.md`.
+- [x] **8. First commit:** `0e6d7b2` "Phase 0 project skeleton".
 
-## Doğrulama
+## Verification
 
 - [x] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D warnings` (`cargo lint`)
-- [x] `cargo deny check` geçer; `cargo tree -i aws-lc-rs` ağaçta bulamaz
-- [x] Bağımlılık yönü: `qala-query` ağacında `sqlx` / `qala-db` yok; `qala-types` başka qala crate'ine bağlı değil
-- [x] PG 19 ile `cargo test --workspace` geçer (son durumda 45 test)
-- [x] `qala serve` + `/health` ve `/ready` → 200 (konteyner içinde curl ile)
-- [x] Test konteyneri kapatılır (`docker compose down -v`); önbellek volume'ları kalır
-- [ ] GitHub Actions'ın gerçekten çalışması (uzak depo yok)
-- [ ] musl statik release binary
+- [x] `cargo deny check` passes; `cargo tree -i aws-lc-rs` finds nothing in the tree
+- [x] Dependency direction: no `sqlx` / `qala-db` in the `qala-query` tree; `qala-types` depends on no other qala crate
+- [x] `cargo test --workspace` passes with PG 19 (45 tests at last count)
+- [x] `qala serve` + `/health` and `/ready` → 200 (with curl inside the container)
+- [x] The test container is shut down (`docker compose down -v`); the cache volumes remain
+- [ ] GitHub Actions actually running (no remote repository)
+- [ ] A static musl release binary
 
-## Plan sonrası tamamlananlar
+## Completed after the plan
 
-- [x] **qala-types** — `cf3d375`: `ProjectId` ve UUID kimlikleri, `Ident`, `RoleName` / `ProjectRoles` / `AdminRoles`, `TokenHash`, `VerifiedClaims`, `ApiError` + SQLSTATE eşlemesi. Kısıtlı kurucular kaynak taramasıyla denetlenir.
-- [x] **qala-db çekirdeği** — `cf3d375`: `Budget`, `Ctx<Anon|Authed|Service>`, `TenantPool` (transaction başına rol/claim/timeout, bağlantı hijyeni), `ScopedTx`.
-- [x] **Meta DB ve havuz kaydı** — `a8987a3`: `migrations/meta/0001_projects.sql`, zarf şifreleme (ring AES-256-GCM), `MetaDb`, `PoolRegistry` (tembel açılış, `evict`, `evict_idle`).
-- [x] **qala-tenant provisioning** — `8e4cda0`: `Provisioner::provision` / `deprovision`, SCRAM doğrulayıcısı, superuser olmayan yönetim rolüyle testler.
-  - Sapmalar: `p_<id>_sql` şimdilik `NOLOGIN`; durum `provisioning` → `active` (warming yok).
-- [x] **Denetim düzeltmeleri** (2026-12-08, [audit-report.md](audit-report.md)): `auth.uid()` boş claim'de NULL döner (anon/service);
-  provisioning son durum geçişini denetler; açık havuz tavanı (`RegistryConfig::max_pools`); yalnızca testin
-  kullandığı meta API'leri test desteğine taşındı; boş iskelet crate'ler (`qala-query`, `-settings`, `-jobs`,
-  `-doctor`) ve boş modüller kaldırıldı — kodu yazılırken yeniden eklenir; kökteki çift tasarım dokümanı silindi.
+- [x] **qala-types** (`cf3d375`): `ProjectId` and UUID ids, `Ident`, `RoleName` / `ProjectRoles` / `AdminRoles`, `TokenHash`, `VerifiedClaims`, `ApiError` + SQLSTATE mapping. Restricted constructors are checked by a source scan.
+- [x] **qala-db core** (`cf3d375`): `Budget`, `Ctx<Anon|Authed|Service>`, `TenantPool` (per-transaction role/claims/timeout, connection hygiene), `ScopedTx`.
+- [x] **Meta DB and pool registry** (`a8987a3`): `migrations/meta/0001_projects.sql`, envelope encryption (ring AES-256-GCM), `MetaDb`, `PoolRegistry` (lazy opening, `evict`, `evict_idle`).
+- [x] **qala-tenant provisioning** (`8e4cda0`): `Provisioner::provision` / `deprovision`, SCRAM verifier, tests with a non-superuser management role.
+  - Deviations: `p_<id>_sql` is `NOLOGIN` for now; state goes `provisioning` → `active` (no warming).
+- [x] **Audit fixes** (2026-12-08, [audit-report.md](audit-report.md)): `auth.uid()` returns NULL on an empty claim (anon/service);
+  provisioning checks the final state transition; a cap on open pools (`RegistryConfig::max_pools`); meta APIs used
+  only by tests moved to test support; empty skeleton crates (`qala-query`, `-settings`, `-jobs`, `-doctor`) and
+  empty modules removed, to be added back when their code is written; the duplicate design document at the root deleted.
 
-- [x] **Faz 1, en küçük auth dilimi** (2026-12-09): `qala-auth` crate'i, `migrations/meta/0002_auth.sql`
-  (`api_keys`, `signing_keys`), proje içi `auth.users` + `auth.create_user` / `auth.login_lookup`
-  (`SECURITY DEFINER`, yalnızca `anon`'a açık; `user` rolü RLS ile yalnızca kendi satırını, parola özeti hariç görür).
-  Argon2id + semafor, NFC + 15–128 karakter; EdDSA JWT ring ile (D3 sapması, design.md); `qala_pk_` anahtarı;
-  `qala keys create`, `qala serve` gerçek durumla; `evict_idle` her 60 sn. Uçtan uca test: `tests/src/auth.rs`.
-  - Bilinen açık: `auth` şeması `provision` ile kurulur; bundan önce kurulmuş aktif projelere ulaşmaz (tenant migration runner).
+- [x] **Phase 1, smallest auth slice** (2026-12-09): the `qala-auth` crate, `migrations/meta/0002_auth.sql`
+  (`api_keys`, `signing_keys`), in-project `auth.users` + `auth.create_user` / `auth.login_lookup`
+  (`SECURITY DEFINER`, granted only to `anon`; through RLS the `user` role sees only its own row, without the password hash).
+  Argon2id + semaphore, NFC + 15–128 characters; EdDSA JWT with ring (D3 deviation, design.md); the `qala_pk_` key;
+  `qala keys create`, `qala serve` with real state; `evict_idle` every 60 s. End-to-end test: `tests/src/auth.rs`.
+  - Known gap: the `auth` schema is set up by `provision`; it does not reach active projects provisioned earlier (tenant migration runner).
 
-- [x] **En küçük veri API'si** (2026-12-09): `qala_db::schema_cache` (fail-closed: `public` + `ENABLE` + `FORCE` RLS,
-  önbelleksiz katalog sorgusu), `qala_db::rest` (`eq` filtreli `GET`, tek satır `POST`; değerler `json_populate_record`
-  ile, kolonlar `Ident`), `Provisioner::run_user_sql` / `qala db push` (geçici `LOGIN` migrator + `SET ROLE owner`,
-  `qala_meta` advisory lock), herkese açık CORS, `examples/notes`. Test: `tests/src/rest.rs` (iki kullanıcı RLS,
-  WITH CHECK, anon 403, açık olmayan tablo 404, `RESET ROLE` kaçışı).
+- [x] **Smallest Data API** (2026-12-09): `qala_db::schema_cache` (fail-closed: `public` + `ENABLE` + `FORCE` RLS,
+  uncached catalog query), `qala_db::rest` (`GET` with `eq` filters, single-row `POST`; values through
+  `json_populate_record`, columns as `Ident`), `Provisioner::run_user_sql` / `qala db push` (temporary `LOGIN` migrator
+  + `SET ROLE owner`, `qala_meta` advisory lock), open CORS, `examples/notes`. Test: `tests/src/rest.rs` (two-user RLS,
+  WITH CHECK, anon 403, unexposed table 404, `RESET ROLE` escape).
 
-## Sonraki adımlar
+## Next steps
 
-- [x] `qala project upgrade <id>`: etkin projede `init_database`'i yeniden çalıştırır (sürümlü tenant migration'ları gelene kadar)
-- [x] `qala doctor`: ortam değişkenleri, bağlantılar, meta migration'ları, yönetim rolü yetkileri, CORS ayarı
-- [x] Auth tamamlama (2026-12-13): refresh tolerans penceresi (30 sn, `with_refresh_grace` en çok 60 sn; pencere içindeki
-  tekrar aynı oturumda yeni çift alır, önceki halef silinir), `tv` önbelleği 15 sn TTL (başka kopyadaki çıkış en geç 15 sn
-  sonra etkili), parola kara listesi (`blocklist.rs`: tekrar, dizi, klavye yürüyüşü, gömülü yaygın kelimeler, e-posta / "qala"),
-  JWKS (`GET /p/{id}/.well-known/jwks.json`), oturumlar (`GET auth/sessions`, `DELETE auth/sessions/{id}`; meta 0008
-  `family_id`). Test: `tests/src/auth.rs`. Kalan: 100 bin kayıtlık kara liste dosyası ve proje ekleri (ayar modülü)
-- [x] Veri API'si devamı (2026-12-13): `neq / gt / gte / lt / lte / is.null / not.is.null` filtreleri ve keyset sayfalama
-  (her filtre kendi `json_populate_record` kaydında, ifade sabit olduğu için indeksle eşleşir), `qala.exposed_tables`
-  izin listesi (boşsa eski kural), istek kimliği katmanı (`x-request-id`, hata gövdesi, log span'ı, `application_name`).
-  Kalan: şema önbelleği (event trigger + sayaç; şimdilik istek başına iki katalog sorgusu)
-- [x] Prodüksiyon denetimleri: CORS listesi zorunlu; ağ üzerindeki meta / yönetim bağlantısı `sslmode=verify-full` olmadan
-  `qala serve` başlamaz (loopback ve Unix soketi muaf); ana anahtar ortam değişkenindeyse uyarı. `qala doctor` aynısını gösterir.
-  HTTPS vekilde sonlanır; SMTP denetimi e-posta gelince
-- [x] Parola değiştirme (`PUT auth/user`, `tv` artar) ve IP bazlı rate limit (parola / token uçları)
-- [x] `evict_idle`'ı düzenli çağıran görev (`qala serve`, 60 sn)
-- [x] Ana anahtar halkası (2026-12-13): `MasterKeys` (en yüksek sürüm etkin, eskiler yalnızca çözer), `QALA_MASTER_KEY_FILE`
-  (`<sürüm> <base64>` satırları) veya `QALA_MASTER_KEY` + `QALA_MASTER_KEY_ID`; `qala master-key status / generate / rotate`
-  (DEK'i partiler halinde yeniden sarar, sırlar değişmez); `qala doctor` yüklü olmayan sürümü yakalar.
-  Test: `tests/src/master_key.rs`. Kalan: KMS / donanım anahtarı (gerekirse)
+- [x] `qala project upgrade <id>`: reruns `init_database` on an active project (until versioned tenant migrations arrive)
+- [x] `qala doctor`: environment variables, connections, meta migrations, management role privileges, CORS setting
+- [x] Auth completion (2026-12-13): refresh grace window (30 s, `with_refresh_grace` at most 60 s; a replay within the window
+  gets a new pair in the same session and the previous successor is deleted), `tv` cache with a 15 s TTL (a sign out on another
+  replica takes effect within 15 s), password blocklist (`blocklist.rs`: repeats, sequences, keyboard walks, embedded common
+  words, email / "qala"), JWKS (`GET /p/{id}/.well-known/jwks.json`), sessions (`GET auth/sessions`,
+  `DELETE auth/sessions/{id}`; meta 0008 `family_id`). Test: `tests/src/auth.rs`. Remaining: a 100k-entry blocklist file
+  and per-project additions (settings module)
+- [x] Data API continued (2026-12-13): `neq / gt / gte / lt / lte / is.null / not.is.null` filters and keyset pagination
+  (each filter in its own `json_populate_record` record; the expression is constant, so it matches indexes), the
+  `qala.exposed_tables` allow list (old rule when empty), a request id layer (`x-request-id`, error body, log span,
+  `application_name`). Remaining: schema cache (event trigger + counter; for now two catalog queries per request)
+- [x] Production checks: a CORS list is required; `qala serve` will not start with a networked meta / management connection
+  without `sslmode=verify-full` (loopback and Unix sockets are exempt); a warning if the master key is in an environment
+  variable. `qala doctor` shows the same. HTTPS terminates at the proxy; SMTP checks come with email support
+- [x] Password change (`PUT auth/user`, `tv` goes up) and IP-based rate limiting (password / token endpoints)
+- [x] A task that calls `evict_idle` regularly (`qala serve`, 60 s)
+- [x] Master key ring (2026-12-13): `MasterKeys` (highest version active, older ones only decrypt), `QALA_MASTER_KEY_FILE`
+  (`<version> <base64>` lines) or `QALA_MASTER_KEY` + `QALA_MASTER_KEY_ID`; `qala master-key status / generate / rotate`
+  (rewraps DEKs in batches, secrets unchanged); `qala doctor` catches versions that are not loaded.
+  Test: `tests/src/master_key.rs`. Remaining: KMS / hardware keys (if needed)
 - [x] `qala migrate` (`QALA_META_URL`), `qala project create <slug>`, `qala project provision <id>`
-  (`QALA_ADMIN_URL`, `QALA_MASTER_KEY`); yerel PG 19'da superuser olmayan yönetim rolüyle elle denendi
-- [x] Outbox işçisi (2026-12-13): `qala-jobs`, `pending_ops` (kira + `attempts` sahiplik kanıtı, 2^n sn geri
-  çekilme, dead-letter), proje kaydı ile kurulum işi tek transaction'da; uzlaştırıcı `pg_try_advisory_lock` lideriyle
-  süresi dolan geri dönüşüm kutusunu silmeye devreder, işi kaybolmuş yarım projeleri kuyruğa döndürür.
-  Y2 geri dönüşüm kutusu: `soft_deleted` (410), `qala project delete/restore/list`, `qala jobs list/retry/run`;
-  çalışan sunucular etkin olmayan projelerin havuzunu 60 sn içinde kapatır. Test: `tests/src/jobs.rs`
-- [x] Tenant migration runner (2026-12-13): `migrations/tenant/NNNN_*.sql` (yer tutuculu rol adları), sürümler
-  `qala.schema_migrations`'ta, meta `schema_version`; her sürüm kendi transaction'ında `SET LOCAL ROLE p_<id>_system`,
-  `lock_timeout` 5 sn + 3 tekrar, `qala_meta` advisory kilidi; proje bu sırada `warming`. Uzlaştırıcı geride kalan
-  projelere `migrate` işi ekler; kurulum son sürümü uygular. İlk sürüm: `qala.exposed_tables`. Test: `tests/src/jobs.rs`
-- [x] API anahtarı yaşam döngüsü (2026-12-13, Y13 / Y14): `sk` gizli anahtar (`service` rolü, BYPASSRLS; Bearer varsa
-  kullanıcı rolü kazanır), yeni biçim `qala_<pk|sk>_v1_<proje>_<base62 24 bayt>_<crc32>` (eski `qala_pk_<id>_…` hâlâ geçer),
-  meta 0009 (`expires_at`, `last_used_at`), süre sonu önbellekte de uygulanır, `keys rotate` (en çok 24 saat örtüşme),
-  `keys list`, `keys revoke --id`, `last_used_at` bellekte toplanıp 5 sn'de bir topluca yazılır, `qala secrets scan`
-  (CI adımı). Tenant migration 2: `service` rolüne `public`'te varsayılan DML yetkisi. Test: `tests/src/keys.rs`.
-  Kalan: anahtar başına kapsam (yalnızca belirli tablolar), konsoldan yönetim
-- [x] Kullanım ve tekrar güvenliği (2026-12-13, Y15 / Y16): meta 0010 `usage_daily` (gün / metrik sayaçları bellekte
-  toplanır, 5 sn'de bir eklenir, kapanışta da yazılır; `qala usage`), proje başına token bucket (`QALA_PROJECT_RPS`,
-  `429` + `Retry-After`, ayrıca `rate_limited` sayacı), `Idempotency-Key` (meta `idempotency_keys`: proje + kullanıcı
-  veya anahtar + anahtar; parmak izi yöntem + yol + sorgu + gövde SHA-256; tekrar `Idempotent-Replay`, farklı istek 422,
-  süren 409, 60 sn kira, 24 saat sonra süpürülür, hatalar saklanmaz). Data API çağıranı tek yerde (`Caller`).
-  Test: `tests/src/usage.rs`. Kalan: çok kopyada paylaşılan hız sınırı (şimdilik süreç başına), plan / kota
-- [x] MCP sunucusu, ilk dilim (2026-12-13, Faz 4 / Y17): `POST /p/{id}/mcp` durumsuz Streamable HTTP (oturum kimliği
-  yok, iki kopya arkasında yapışkan oturumsuz çalışır), sürüm pazarlığı (2026-07-28, 2025-11-25, 2025-06-18),
-  `list_tables` / `select_rows` (`readOnlyHint`, en çok 100 satır, satırlar "veri" uyarısıyla), `qala://schema/<tablo>`
-  kaynakları; yalnızca bu kimliğin yetkisi olan tablolar görünür. `Origin` başlıklı istek 403 (DNS rebinding).
-  Test: `tests/src/mcp.rs`. Kalan: RFC 9728 metadata ve OAuth, prompt şablonları
-- [x] TypeScript SDK, ilk dilim (2026-12-13, Faz 4): `sdk/js` bağımlılıksız, Node 22.18+ tür silmeyle derlemesiz;
-  auth (giriş / kayıt / çıkış, bitişten 30 sn önce ve 401'de tek seferlik yenileme, eşzamanlı tek yenileme), Data API
-  sorgu kurucusu (filtreler, sıra, sayfalama, `Idempotency-Key`, filtresiz `delete` engeli), Storage, `QalaError`.
-  CI: `node --test` + `tsc`. Kalan: npm yayını, realtime, MCP yardımcıları, uçtan uca testler gerçek sunucuyla
-- [x] Realtime, ilk dilim (2026-12-13, Faz 5 / Y21): tenant 0004 `qala.changes` (tablo, işlem, birincil anahtar;
-  her 1000 kayıtta son 100 000'den eskisi silinir) ve sahibin bağladığı `qala.capture_change()` tetikleyicisi.
-  `GET /p/{id}/v1/realtime/{tablo}` SSE: satır yayında dinleyicinin rolüyle okunur (RLS), şimdiki hâli gider;
-  silme olayı yalnızca `service`'e. `Last-Event-ID` / `?after=` ile devam (Y21). SDK: `qala.realtime.subscribe`.
-  Test: `tests/src/realtime.rs`. Kalan: NOTIFY ile yayma (şimdilik dinleyici başına saniyede bir sorgu), WebSocket,
-  kanal / broadcast / presence ve kanal yetkilendirmesi (Y25), silme olayları için RLS'li eski satır
-- [x] Storage, ilk dilim (2026-12-13, Faz 5): tenant 0003 `storage.buckets` / `storage.objects` (proje sahibinin,
-  FORCE RLS; hazır kural yalnızca herkese açık bucket'ı okutur), `PUT / GET / DELETE /p/{id}/v1/storage/{bucket}/{ad}`
-  ve listeleme. Dosya yerel diskte (`QALA_STORAGE_DIR`), ad diske yazılmaz (nesne id'si); yükleme geçici dosyaya akar
-  (sınır + sha256), kayıt çağıranın rolüyle eklenir, dosya taşınır, commit. İndirmede `nosniff`, `sandbox` CSP, betik
-  türleri `attachment`. `qala storage bucket`. Test: `tests/src/storage.rs`. Kalan: S3 uyumlu depo, imzalı URL,
-  yetim dosya temizliği (çökme arası, proje silinince dosyalar), büyük dosya için parçalı yükleme, görsel dönüştürme
-- [x] Webhook'lar, ilk dilim (2026-12-13, Faz 6 / Y29): meta 0011 `webhooks` (sır zarf şifreli, ana anahtar
-  rotasyonu kapsar) ve `webhook_deliveries` kuyruğu (`SKIP LOCKED` + kira, 8 deneme 5 sn → 3 sa geri çekilme, 20 ardışık
-  hatada devre kesici, aynı kimlikle tekrar oynatma, 14 gün saklama). `qala-webhooks`: Standard Webhooks imzası
-  (belirtim örneğiyle test), yalnızca https, çözülen ve verilen adres genel değilse bağlanmaz, yönlendirme yok, 10 sn.
-  Olaylar: `user.created`, `storage.object.created/deleted`, `webhook.test`. `qala webhooks ...`.
-  Test: `tests/src/webhooks.rs`. Kalan: tablo değişikliği olayları (realtime günlüğünden), HTTP yönetim API'si,
-  proje başına teslim kotası
-- [x] Olay kuyruğu (2026-12-13, Faz 6): tenant 0005 `qala.events`. Olaylar işle aynı transaction'da tetikleyiciyle
-  yazılır (`auth.users` INSERT, `storage.objects` INSERT / DELETE); iş geri alınırsa olay da yok. Sahip kendi olayını
-  `qala.emit('app.<ad>', data)` ile yazar (hazır adlar reddedilir). Taşıyıcı commit'ten hemen sonra ve 5 sn'de bir
-  web kancası olan projeleri tarar: `events_take` → meta `webhook_deliveries` (teslim kimliği olay + uç noktadan
-  türetilir, tekrar taşıma çift teslim açmaz) → `events_ack`. Taşınmayan olaylar 7 gün sonra silinir.
-- [x] TOTP ikinci adımı (2026-12-13, Faz 6): meta 0012 `mfa_totp` (sır zarf şifreli, ana anahtar rotasyonu kapsar;
-  `last_step` ile aynı kod ikinci kez geçmez), `mfa_recovery_codes` (10 kod, yalnızca özet, tek kullanımlık),
-  `mfa_challenges` (parolası doğru giriş: 5 dk, 5 deneme, tek kullanımlık; arada çıkış / parola değişikliği olduysa
-  geçmez). RFC 6238 (HMAC-SHA1, 6 hane, 30 sn, ±1 adım), kullanıcı başına 5 hata / 15 dk. Uçlar `auth/mfa`,
-  `auth/mfa/totp`, `auth/mfa/totp/confirm`, `token?grant_type=mfa`; SDK `signIn` → `isMfaChallenge` → `verifyMfa`.
-  `qala auth mfa-reset`. Test: `tests/src/mfa.rs`. Kalan: access token'da `aal` / `amr` iddiası ve adım adım
-  doğrulama (step-up), WebAuthn / passkey, faktör açılınca diğer oturumları kapatma seçeneği.
-- [x] Kişisel veri hakları (2026-12-13, Faz 7 / Y31'in silme ve dışa aktarma kısmı): tenant 0006 `qala.user_columns`
-  (`auth.users (id)`'ye yabancı anahtar ya da `qala:user` yorumlu uuid kolon), `qala.user_data`, `export_user`,
-  `forget_user`, `export_me`, `forget_me`, `user.deleted` olayı; meta 0013 `privacy_requests` (dışa aktarma günde bir,
-  unutma kaydı). Silme tek transaction (zincirleme tablolar birkaç turda; silinemeyen satır varsa hepsi geri alınır),
-  ardından oturumlar ve TOTP meta'dan, dosyalar diskten silinir. Uçlar `auth/user/export`, `auth/user/forget`
-  (parola + TOTP), `auth/admin/users/{id}[/export]` (sk). SDK `exportMyData`, `deleteAccount`. Test:
-  `tests/src/privacy.rs`. Kalan: kullanıcı kapsamlı şifreli kolon ile kripto-imha (yedeklerdeki kopyalar için),
-  büyük veride asenkron dışa aktarma + imzalı URL, kolon bazlı anonimleştirme politikası
-- [x] Proje kopyası ve anonimleştirme (2026-12-13, Faz 7 / Y32): tenant 0007 `qala.user_sql_log` (`db push` aynı
-  transaction'da kaydeder), `Provisioner::branch_into` = geçmişi yeni projede yeniden oynat + `copy_data` (kaynak
-  `REPEATABLE READ READ ONLY`, hedef tek transaction, ikili `COPY` akışı, yabancı anahtar sırası, sayaçlar ileri,
-  olay / realtime günlüğü temizlenir). `--anonymize`: kolon yorumu `qala:mask=...` ya da ad tahmini; tohumlu md5
-  maske, `auth.users` e-postası kimlikten, parola özeti geçersiz. `qala project branch`. Test: `tests/src/branch.rs`.
-  Kalan: Storage dosyalarının kopyası, kopya için süre sonu, 0007'den önceki şemanın otomatik çıkarılması
-- [x] Herkese açık formlar (2026-12-13, Faz 7 / Y19'un çekirdeği): tenant 0008 `qala.forms`, `form_challenges`,
-  `form_submissions`; `form_get`, `form_challenge`, `form_submit` (görevi harcar, `sha256(salt||n)` doğrular, 3 sn /
-  tekrar kontrolü, spam değilse aynı transaction'da `form.submitted` olayı, 90 gün saklama). Yeni crate `qala-forms`:
-  tanım, doğrulama (CRLF / kontrol karakteri, e-posta, uzunluk), bal küpü, bağlantı sayısı, tek kullanımlık e-posta
-  listesi, iş ispatı. Uçlar `forms/{form}/challenge`, `forms/{form}` (pk); tanım, gelen / spam kutusu (sk). SDK
-  `forms.prepare/submit`, `solveChallenge`. Test: `tests/src/forms.rs`. Tasarımdan sapma: imzalı HMAC token yerine
-  tenant'ta tek kullanımlık görev satırı (tek kullanımlık nonce zaten durum ister, anahtar yönetimi gerekmez).
-  Kalan: e-posta bildirimi, dosya alanı, CAPTCHA adaptörleri, risk skoruna göre zorluk, JS'siz gönderim
-- [x] MCP yazma araçları (2026-12-13, Faz 7 / Y17 devamı): `insert_rows` / `update_rows` / `delete_rows`
-  (`destructiveHint`), proje başına açılır (meta 0014 `projects.mcp_writes`, `qala project mcp-writes`), anonim
-  çağırana kapalı. İki adım: önizleme geri alınan transaction'da gerçekten dener, tenant 0009 `qala.mcp_pending`'e
-  araç + argüman + çağıran özetine bağlı tek kullanımlık, 5 dk'lık onay kimliği yazar; onaylı çağrı kimliği harcar,
-  uygular ve `qala.mcp_audit`'e aynı transaction'da yazar. `rest::{insert,update,delete}_in` açık transaction
-  sürümleri. Test: `tests/src/mcp.rs`. Tasarımdan sapma: elicitation yerine önizleme + onay kimliği (durumsuz
-  sunucu istemciye soru başlatamaz); panel onayı yerine CLI ile proje düzeyinde açma. Kalan: elicitation (durumlu
-  istemcilerde), panelden onay, DDL araçları
-- [x] Passkey (2026-12-13, Faz 7): yeni crate `qala-webauthn` (bağımlılıksız küçük CBOR çözücü, `clientDataJSON` /
-  `authenticatorData` / COSE anahtar ayrıştırma, ES256 / EdDSA / RS256 ring ile, UV zorunlu, origin RP kimliğinin alt
-  alanı, sayaç geriye gidemez; test için `soft-authenticator` özelliği). Meta 0015 `projects.webauthn_rp_id /
-  webauthn_origins`, `passkeys`, `webauthn_challenges` (5 dk, tek kullanımlık). Uçlar `auth/passkeys[...]`; giriş
-  keşfedilebilir anahtarla e-postasız, TOTP'yi atlar (UV iki etkendir). `qala project passkeys`. Unutma passkey'leri
-  siler. Test: `tests/src/passkey.rs`. Kalan: attestation / AAGUID, koşullu arayüz ve SDK yardımcısı, `amr` iddiası,
-  passkey ile hesap açma
-- [~] Yönetim paneli (2026-12-13, Faz 7): `GET /p/{id}/admin` gömülü tek sayfa (bağımlılıksız JS, sıkı CSP,
-  çerçeve yasağı, veri yalnızca metin olarak), gizli anahtar sekme oturumunda. Uçlar `admin/overview`,
-  `admin/users`; tenant 0010 `qala.admin_users`, `admin_user_count`, `admin_tables` (`SECURITY DEFINER`, yalnızca
-  `service`). Tablo / kullanıcı / form işlemleri var olan uçlarla. Test: `tests/src/admin.rs`. Tasarımdan sapma:
-  ayrı yönetici hesabı yerine proje gizli anahtarı; ayar değişiklikleri CLI'da. Kalan: yönetici hesabı + roller,
-  ayar düzenleme, SQL düzenleyici, depolama gezgini, grafikler
-- [~] Eklenti sistemi (2026-12-13, Faz 7): yeni crate `qala-plugins` (wasmtime 51, yalnızca çekirdek modül +
-  Cranelift; WASI, bileşen modeli, SIMD kapalı). Manifest `qala-plugin.toml` (endpoint | hook, olaylar, bellek / yakıt
-  / süre / log izni, üst sınırlar), ABI v1 (`qala_alloc`, `qala_handle`, isteğe bağlı `qala.log`), içe aktarım
-  denetimi, özetle derlenmiş modül önbelleği, epoch ile süre. Meta 0016 `plugins`. `POST /v1/fn/{ad}`; Data API
-  `POST` / `PATCH` öncesi `before_insert` / `before_update` hook'ları (değiştir / 422 ile reddet, kapalı
-  başarısızlık). CLI `qala plugin`. Test: `tests/src/plugins.rs`. Tasarımdan sapma: `hooks` Cargo feature'ı yok
-  (wasmtime her zaman derlenir); panel yerine CLI. Kalan: `qala.query()`, `qala.fetch()`, signup / dosya / abuse
-  hook'ları, MCP ve form yazımlarında hook, kopya / yedekte eklentiler, Rust hook SDK crate'i, süreç izolasyonu
-- [x] Virüs taraması (2026-12-13, Faz 7): `qala_server::scan::VirusScanner` arayüzü; `Clamd` (`INSTREAM`, TCP,
-  zaman aşımı) ve geliştirme için `Eicar`. Storage yüklemesi geçici dosyayı kayıttan önce tarar: zararlı `422` +
-  `qala::audit` günlüğü, tarayıcı hatası `503` (kapalı başarısızlık). `QALA_CLAMAV`, `QALA_SCAN=eicar` (üretimde
-  engellenir). Test: birim (sahte `clamd`), `tests/src/scan.rs`. Kalan: imza güncellemesinden sonra var olan
-  dosyaları yeniden tarama, form dosya alanı (alan henüz yok)
-- [x] OAuth ile giriş (2026-12-13, Faz 7): `qala-oauth` (GitHub, Google, OIDC; code + PKCE S256, SSRF korumalı
-  `Client::fetch`), meta 0018 `oauth_providers` (istemci sırrı zarf şifreli, rotasyona dahil), `oauth_states`,
-  `oauth_codes`; tenant 0011 `auth.identities` + `auth.oauth_login`. Uçlar `/auth/oauth`, `/oauth/{ad}`,
-  `/oauth/{ad}/callback`, `grant_type=oauth_code`; `QALA_PUBLIC_URL`. CLI `qala auth oauth set|list|rm|enable|disable`.
-  Test: `tests/src/oauth.rs` (yerel sahte OIDC sağlayıcı). Tasarımdan sapma: otomatik hesap bağlama yok (e-posta
-  doğrulaması yok), `id_token` / `nonce` yerine userinfo. Kalan: oturumdayken bağlama, Apple, SDK yardımcısı, DPoP,
-  kimliklerin yedek / kopyaya alınması, OIDC discovery
-- [~] Çok sunuculu çalışma (2026-12-13, Faz 7): meta 0017 `nodes`, `rate_counters` (`UNLOGGED`) ve `qala_cluster`
-  kanalına `NOTIFY` atan tetikleyiciler (`api_keys` iptal / süre / silme, `signing_keys`, `projects` durum / CORS);
-  `tv` olayı çıkış, parola değişimi ve silmede elle. Her düğüm dinler, ilgili önbelleği siler, kopunca tümünü
-  boşaltır. Giriş / ikinci adım sayaçları meta'da ortak (`with_shared_limits`, `serve`'de açık); proje hız sınırı
-  canlı düğüm sayısına bölünür (kalp atışı 10 sn). CLI `qala nodes`. Test: `tests/src/cluster.rs`. Tasarımdan
-  sapma: kota kiralayan `RateStore` yerine her denemede tek satır güncelleme (yalnızca giriş / ikinci adım);
-  Data API hız sınırı düğüm sayısına bölünerek. Kalan: IP sınırı düğüm başına, Storage için paylaşılan disk ya da
-  S3 arka ucu, realtime presence
-- [x] Vektör arama (2026-12-13, Faz 7): `qala project vector <id>` pgvector'ı `public`'e kurar (superuser değilse
-  psql satırını verir). `POST /rest/{tablo}/search` `cosine` / `l2` / `inner_product`, k ≤ 100, Data API filtreleri,
-  `max_distance`, kolon türü ve boyutu katalogdan doğrulanır, RLS geçerli. Kopya ve geri yükleme eklentileri önce
-  kurar (manifest `extensions`); bu sırada kopyalanan `GRANT`'lardaki kaynak rol adları hedefe çevrilir (önceki
-  hata). SDK `Table.search`. Test: `tests/src/vector.rs` (CI'da pgvector zorunlu). Kalan: gömme üretimi (bilinçli
-  olarak dışarıda), indeks yönetimi için yardımcı
-- [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
-  ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
-  `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,
-  satır sayısı + özet + tablo / kolon / dosya adı doğrulaması, sayaçlar ilerletilir. CLI `qala backup create|restore|drill`
-  (tatbikat RTO ölçer, geçici projeyi siler). Test: `tests/src/backup.rs`. Tasarımdan sapma: `pg_dump` yerine yerel
-  mantıksal yedek (PG 16 istemcisi PG 19'u dökemez). Kalan: şifreleme (age), sıkıştırma, S3 hedefi, zamanlayıcı ve
-  saklama politikası (şimdilik systemd / cron), artımlı yedek ve PITR (küme düzeyi), çeyreklik otomatik tatbikat
-- [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
-- [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
-- [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu
-- [ ] Yeni crate'ler (`qala-query`, `qala-settings`, `qala-doctor` …) ilk kodlarıyla birlikte eklenir (`qala-jobs` eklendi)
+  (`QALA_ADMIN_URL`, `QALA_MASTER_KEY`); tried by hand on a local PG 19 with a non-superuser management role
+- [x] Outbox worker (2026-12-13): `qala-jobs`, `pending_ops` (lease + `attempts` as proof of ownership, 2^n s backoff,
+  dead letter), the project record and the provisioning job in one transaction; a reconciler led via
+  `pg_try_advisory_lock` hands expired recycle bin entries over to deletion and requeues half-provisioned projects whose
+  job was lost. Y2 recycle bin: `soft_deleted` (410), `qala project delete/restore/list`, `qala jobs list/retry/run`;
+  running servers close the pools of inactive projects within 60 s. Test: `tests/src/jobs.rs`
+- [x] Tenant migration runner (2026-12-13): `migrations/tenant/NNNN_*.sql` (role names as placeholders), versions in
+  `qala.schema_migrations`, meta `schema_version`; each version in its own transaction with `SET LOCAL ROLE p_<id>_system`,
+  `lock_timeout` 5 s + 3 retries, a `qala_meta` advisory lock; the project is `warming` meanwhile. The reconciler adds a
+  `migrate` job for projects that fall behind; provisioning applies the latest version. First version: `qala.exposed_tables`.
+  Test: `tests/src/jobs.rs`
+- [x] API key lifecycle (2026-12-13, Y13 / Y14): the `sk` secret key (`service` role, BYPASSRLS; with a Bearer token the
+  user role wins), new format `qala_<pk|sk>_v1_<project>_<base62 of 24 bytes>_<crc32>` (the old `qala_pk_<id>_…` still
+  works), meta 0009 (`expires_at`, `last_used_at`), expiry also enforced in the cache, `keys rotate` (at most 24 hours of
+  overlap), `keys list`, `keys revoke --id`, `last_used_at` collected in memory and written in bulk every 5 s,
+  `qala secrets scan` (a CI step). Tenant migration 2: default DML privileges in `public` for the `service` role.
+  Test: `tests/src/keys.rs`. Remaining: per-key scopes (specific tables only), management from a console
+- [x] Usage and idempotency (2026-12-13, Y15 / Y16): meta 0010 `usage_daily` (day / metric counters gathered in memory,
+  added every 5 s and also written on shutdown; `qala usage`), a per-project token bucket (`QALA_PROJECT_RPS`, `429` +
+  `Retry-After`, plus a `rate_limited` counter), `Idempotency-Key` (meta `idempotency_keys`: project + user or key + key;
+  fingerprint is the SHA-256 of method + path + query + body; a replay gets `Idempotent-Replay`, a different request 422,
+  one still running 409, 60 s lease, swept after 24 hours, errors not stored). The Data API caller in one place
+  (`Caller`). Test: `tests/src/usage.rs`. Remaining: a rate limit shared across replicas (per process for now),
+  plans / quotas
+- [x] MCP server, first slice (2026-12-13, Phase 4 / Y17): `POST /p/{id}/mcp` stateless Streamable HTTP (no session id,
+  works behind two replicas without sticky sessions), version negotiation (2026-07-28, 2025-11-25, 2025-06-18),
+  `list_tables` / `select_rows` (`readOnlyHint`, at most 100 rows, rows marked with a "data" warning),
+  `qala://schema/<table>` resources; only tables this identity has privileges on are visible. A request with an `Origin`
+  header gets 403 (DNS rebinding). Test: `tests/src/mcp.rs`. Remaining: RFC 9728 metadata and OAuth, prompt templates
+- [x] TypeScript SDK, first slice (2026-12-13, Phase 4): `sdk/js` with no dependencies, no build step thanks to type
+  stripping in Node 22.18+; auth (sign in / sign up / sign out, a single refresh 30 s before expiry and on 401, one shared
+  concurrent refresh), a Data API query builder (filters, ordering, pagination, `Idempotency-Key`, a guard against
+  `delete` without filters), Storage, `QalaError`. CI: `node --test` + `tsc`. Remaining: npm publishing, realtime,
+  MCP helpers, end-to-end tests against a real server
+- [x] Realtime, first slice (2026-12-13, Phase 5 / Y21): tenant 0004 `qala.changes` (table, operation, primary key; once
+  every 1000 entries, those older than the last 100 000 are deleted) and the `qala.capture_change()` trigger the owner
+  attaches. `GET /p/{id}/v1/realtime/{table}` SSE: the row is read at broadcast time with the listener's role (RLS) and
+  its current state is sent; delete events go only to `service`. Resume with `Last-Event-ID` / `?after=` (Y21). SDK:
+  `qala.realtime.subscribe`. Test: `tests/src/realtime.rs`. Remaining: fan-out via NOTIFY (for now one query per
+  listener per second), WebSocket, channels / broadcast / presence and channel authorization (Y25), the old row under
+  RLS for delete events
+- [x] Storage, first slice (2026-12-13, Phase 5): tenant 0003 `storage.buckets` / `storage.objects` (owned by the project
+  owner, FORCE RLS; the built-in rule only allows reading public buckets), `PUT / GET / DELETE
+  /p/{id}/v1/storage/{bucket}/{name}` and listing. Files on local disk (`QALA_STORAGE_DIR`); the name is not written to
+  disk (the object id is); uploads stream to a temporary file (limit + sha256), the record is inserted with the caller's
+  role, the file is moved, commit. Downloads get `nosniff`, a `sandbox` CSP, and script types are sent as `attachment`.
+  `qala storage bucket`. Test: `tests/src/storage.rs`. Remaining: S3-compatible storage, signed URLs, orphan file
+  cleanup (after crashes, files of deleted projects), multipart upload for large files, image transforms
+- [x] Webhooks, first slice (2026-12-13, Phase 6 / Y29): meta 0011 `webhooks` (secret envelope encrypted, covered by
+  master key rotation) and the `webhook_deliveries` queue (`SKIP LOCKED` + lease, 8 attempts with 5 s → 3 h backoff, a
+  circuit breaker after 20 consecutive failures, replay with the same id, kept for 14 days). `qala-webhooks`: Standard
+  Webhooks signatures (tested against the spec's example), https only, no connection if the resolved or given address
+  is not public, no redirects, 10 s. Events: `user.created`, `storage.object.created/deleted`, `webhook.test`.
+  `qala webhooks ...`. Test: `tests/src/webhooks.rs`. Remaining: table change events (from the realtime log), an HTTP
+  management API, per-project delivery quotas
+- [x] Event queue (2026-12-13, Phase 6): tenant 0005 `qala.events`. Events are written by triggers in the same
+  transaction as the work (`auth.users` INSERT, `storage.objects` INSERT / DELETE); if the work rolls back, there is no
+  event. The owner writes its own events with `qala.emit('app.<name>', data)` (built-in names are rejected). The mover
+  scans projects with webhooks right after commit and every 5 s: `events_take` → meta `webhook_deliveries` (the delivery
+  id is derived from event + endpoint, so a repeated move does not create a double delivery) → `events_ack`. Events that
+  are not moved are deleted after 7 days.
+- [x] TOTP second factor (2026-12-13, Phase 6): meta 0012 `mfa_totp` (secret envelope encrypted, covered by master key
+  rotation; `last_step` stops the same code from passing twice), `mfa_recovery_codes` (10 codes, digest only, single
+  use), `mfa_challenges` (sign-in with a correct password: 5 min, 5 attempts, single use; fails if a sign out / password
+  change happened in between). RFC 6238 (HMAC-SHA1, 6 digits, 30 s, ±1 step), 5 failures / 15 min per user. Endpoints
+  `auth/mfa`, `auth/mfa/totp`, `auth/mfa/totp/confirm`, `token?grant_type=mfa`; SDK `signIn` → `isMfaChallenge` →
+  `verifyMfa`. `qala auth mfa-reset`. Test: `tests/src/mfa.rs`. Remaining: `aal` / `amr` claims in the access token and
+  step-up verification, WebAuthn / passkeys, an option to close other sessions when a factor is enabled.
+- [x] Personal data rights (2026-12-13, Phase 7 / the deletion and export part of Y31): tenant 0006 `qala.user_columns`
+  (a foreign key to `auth.users (id)` or a uuid column with a `qala:user` comment), `qala.user_data`, `export_user`,
+  `forget_user`, `export_me`, `forget_me`, the `user.deleted` event; meta 0013 `privacy_requests` (export once a day,
+  forget record). Deletion is a single transaction (chained tables over several passes; if any row cannot be deleted,
+  everything rolls back), then sessions and TOTP are deleted from meta and files from disk. Endpoints `auth/user/export`,
+  `auth/user/forget` (password + TOTP), `auth/admin/users/{id}[/export]` (sk). SDK `exportMyData`, `deleteAccount`.
+  Test: `tests/src/privacy.rs`. Remaining: crypto-shredding with per-user encrypted columns (for copies in backups),
+  asynchronous export + signed URL for large data, a per-column anonymization policy
+- [x] Project branches and anonymization (2026-12-13, Phase 7 / Y32): tenant 0007 `qala.user_sql_log` (`db push` records
+  in the same transaction), `Provisioner::branch_into` = replay the history in a new project + `copy_data` (source
+  `REPEATABLE READ READ ONLY`, target in one transaction, binary `COPY` stream, foreign key order, counters advanced,
+  event / realtime logs cleared). `--anonymize`: column comment `qala:mask=...` or name guessing; seeded md5 masks,
+  `auth.users` email derived from the id, password hash invalidated. `qala project branch`. Test:
+  `tests/src/branch.rs`. Remaining: copying Storage files, expiry for branches, automatic extraction of schemas from
+  before 0007
+- [x] Public forms (2026-12-13, Phase 7 / the core of Y19): tenant 0008 `qala.forms`, `form_challenges`,
+  `form_submissions`; `form_get`, `form_challenge`, `form_submit` (spends the challenge, verifies `sha256(salt||n)`,
+  3 s / duplicate checks, a `form.submitted` event in the same transaction if not spam, 90 days retention). New crate
+  `qala-forms`: definitions, validation (CRLF / control characters, email, length), honeypot, link count, a disposable
+  email list, proof of work. Endpoints `forms/{form}/challenge`, `forms/{form}` (pk); definitions, inbox / spam box (sk).
+  SDK `forms.prepare/submit`, `solveChallenge`. Test: `tests/src/forms.rs`. Deviation from the design: a single-use
+  challenge row in the tenant instead of a signed HMAC token (a single-use nonce needs state anyway, and no key
+  management is needed). Remaining: email notifications, file fields, CAPTCHA adapters, difficulty based on a risk
+  score, submission without JS
+- [x] MCP write tools (2026-12-13, Phase 7 / Y17 continued): `insert_rows` / `update_rows` / `delete_rows`
+  (`destructiveHint`), enabled per project (meta 0014 `projects.mcp_writes`, `qala project mcp-writes`), off for
+  anonymous callers. Two steps: the preview really tries the change in a rolled-back transaction and writes a
+  single-use, 5 min confirmation token bound to a digest of tool + arguments + caller into tenant 0009
+  `qala.mcp_pending`; the confirmed call spends the token, applies the change and writes to `qala.mcp_audit` in the same
+  transaction. Open-transaction variants `rest::{insert,update,delete}_in`. Test: `tests/src/mcp.rs`. Deviation from the
+  design: preview + confirmation token instead of elicitation (a stateless server cannot start a question to the
+  client); enabled per project through the CLI instead of approval in a panel. Remaining: elicitation (for stateful
+  clients), approval from the panel, DDL tools
+- [x] Passkeys (2026-12-13, Phase 7): new crate `qala-webauthn` (a small dependency-free CBOR decoder, `clientDataJSON` /
+  `authenticatorData` / COSE key parsing, ES256 / EdDSA / RS256 with ring, UV required, origin must be a subdomain of the
+  RP ID, the counter cannot go backwards; a `soft-authenticator` feature for tests). Meta 0015
+  `projects.webauthn_rp_id / webauthn_origins`, `passkeys`, `webauthn_challenges` (5 min, single use). Endpoints
+  `auth/passkeys[...]`; sign-in with discoverable credentials and no email, skips TOTP (UV is two factors).
+  `qala project passkeys`. Forgetting a user deletes their passkeys. Test: `tests/src/passkey.rs`. Remaining:
+  attestation / AAGUID, conditional UI and an SDK helper, the `amr` claim, creating an account with a passkey
+- [~] Admin panel (2026-12-13, Phase 7): `GET /p/{id}/admin`, an embedded single page (dependency-free JS, strict CSP,
+  no framing, data written only as text), with the secret key in the tab session. Endpoints `admin/overview`,
+  `admin/users`; tenant 0010 `qala.admin_users`, `admin_user_count`, `admin_tables` (`SECURITY DEFINER`, `service`
+  only). Table / user / form operations use the existing endpoints. Test: `tests/src/admin.rs`. Deviation from the
+  design: the project's secret key instead of a separate admin account; settings changes stay in the CLI. Remaining:
+  admin accounts + roles, settings editing, SQL editor, storage browser, charts
+- [~] Plugin system (2026-12-13, Phase 7): new crate `qala-plugins` (wasmtime 51, core modules + Cranelift only; WASI,
+  component model and SIMD off). Manifest `qala-plugin.toml` (endpoint | hook, events, memory / fuel / time / log
+  permissions, upper limits), ABI v1 (`qala_alloc`, `qala_handle`, optional `qala.log`), import checks, a compiled module
+  cache keyed by digest, epoch-based timeouts. Meta 0016 `plugins`. `POST /v1/fn/{name}`; `before_insert` /
+  `before_update` hooks before Data API `POST` / `PATCH` (change / reject with 422, fail closed). CLI `qala plugin`.
+  Test: `tests/src/plugins.rs`. Deviation from the design: no `hooks` Cargo feature (wasmtime is always compiled); CLI
+  instead of a panel. Remaining: `qala.query()`, `qala.fetch()`, signup / file / abuse hooks, hooks for MCP and form
+  writes, plugins in branches / backups, a Rust hook SDK crate, process isolation
+- [x] Virus scanning (2026-12-13, Phase 7): the `qala_server::scan::VirusScanner` interface; `Clamd` (`INSTREAM`, TCP,
+  timeout) and `Eicar` for development. A Storage upload scans the temporary file before the record is inserted:
+  malicious gives `422` + a `qala::audit` log entry, a scanner error gives `503` (fail closed). `QALA_CLAMAV`,
+  `QALA_SCAN=eicar` (blocked in production). Test: unit (fake `clamd`), `tests/src/scan.rs`. Remaining: rescanning
+  existing files after a signature update, form file fields (no such field yet)
+- [x] Sign in with OAuth (2026-12-13, Phase 7): `qala-oauth` (GitHub, Google, OIDC; code + PKCE S256, SSRF-protected
+  `Client::fetch`), meta 0018 `oauth_providers` (client secret envelope encrypted, included in rotation), `oauth_states`,
+  `oauth_codes`; tenant 0011 `auth.identities` + `auth.oauth_login`. Endpoints `/auth/oauth`, `/oauth/{name}`,
+  `/oauth/{name}/callback`, `grant_type=oauth_code`; `QALA_PUBLIC_URL`. CLI `qala auth oauth set|list|rm|enable|disable`.
+  Test: `tests/src/oauth.rs` (a local fake OIDC provider). Deviation from the design: no automatic account linking (no
+  email verification), userinfo instead of `id_token` / `nonce`. Remaining: linking while signed in, Apple, an SDK
+  helper, DPoP, including identities in backups / branches, OIDC discovery
+- [~] Running multiple servers (2026-12-13, Phase 7): meta 0017 `nodes`, `rate_counters` (`UNLOGGED`) and triggers that
+  send `NOTIFY` on the `qala_cluster` channel (`api_keys` revocation / expiry / deletion, `signing_keys`, `projects`
+  state / CORS); the `tv` event is sent by hand on sign out, password change and deletion. Every node listens, evicts the
+  affected cache entries and empties everything on disconnect. Sign-in / second-factor counters are shared in meta
+  (`with_shared_limits`, on in `serve`); the project rate limit is divided by the number of live nodes (heartbeat every
+  10 s). CLI `qala nodes`. Test: `tests/src/cluster.rs`. Deviation from the design: a single-row update per attempt
+  (sign-in / second factor only) instead of a quota-leasing `RateStore`; the Data API rate limit is divided by the node
+  count. Remaining: per-node IP limits, shared disk or an S3 backend for Storage, realtime presence
+- [x] Vector search (2026-12-13, Phase 7): `qala project vector <id>` installs pgvector into `public` (prints the psql
+  line if not a superuser). `POST /rest/{table}/search` with `cosine` / `l2` / `inner_product`, k ≤ 100, Data API
+  filters, `max_distance`; column type and dimension are checked against the catalog, RLS applies. Branches and restores
+  install extensions first (manifest `extensions`); the source role names in copied `GRANT`s are now translated to the
+  target's (an earlier bug). SDK `Table.search`. Test: `tests/src/vector.rs` (pgvector required in CI). Remaining:
+  generating embeddings (deliberately out of scope), a helper for index management
+- [~] Backup v2 (2026-12-13, Phase 7 / Y30): `qala-tenant::backup`: binary `COPY` from a single
+  `REPEATABLE READ READ ONLY` snapshot (`auth.users`, Storage records + files, forms, `public` in FK order),
+  `manifest.json` written last and atomically, table digests with `--verify`. Restore only into an empty new project:
+  the schema history is replayed, data loads in one transaction, row counts + digests + table / column / file names are
+  verified, counters advanced. CLI `qala backup create|restore|drill` (the drill measures RTO and deletes the temporary
+  project). Test: `tests/src/backup.rs`. Deviation from the design: a native logical backup instead of `pg_dump` (the
+  PG 16 client cannot dump PG 19). Remaining: encryption (age), compression, an S3 target, a scheduler and retention
+  policy (systemd / cron for now), incremental backups and PITR (cluster level), automatic quarterly drills
+- [~] User migrations: `qala db push` exists; remaining: versioned files, a linter, a reconciler that shuts down the migrator after a crash
+- [x] qala-server: `ApiError` responses, CORS (`Idempotency-Key` allowed; `x-request-id`, `Idempotent-Replay`, `Retry-After` exposed), a `RequestId` layer, a 30 s request timeout
+- [~] Known gap: unknown project ids are not cached; a key with a broken format / CRC no longer reaches the database, but a well-formed fake key still costs one meta query
+- [ ] New crates (`qala-query`, `qala-settings`, `qala-doctor` …) are added together with their first code (`qala-jobs` has been added)

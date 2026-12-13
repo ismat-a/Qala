@@ -1,9 +1,10 @@
-//! Havuz kaydı: proje başına bir [`TenantPool`], ilk istekte tembel açılır, boşta kapanır.
+//! Pool registry: one [`TenantPool`] per project, opened lazily on the first request and closed
+//! when idle.
 //!
-//! Bütçe eşzamanlı *transaction* sayısını sınırlar; açık bağlantılar ise boşta 60 sn kalır.
-//! Toplamı sınırlamak için kayıttaki havuz sayısı `max_pools` ile tavanlıdır: açık bağlantı
-//! en fazla `max_pools × max_connections_per_pool` olur. Tavan doluyken yeni proje en eski
-//! boştaki havuzu kapatır; boşta havuz yoksa `Busy` (503) alır.
+//! The budget limits concurrent *transactions*; idle open connections linger for 60 s. To bound the
+//! total, the number of pools in the registry is capped by `max_pools`: open connections are at
+//! most `max_pools × max_connections_per_pool`. When the cap is reached, a new project closes the
+//! oldest idle pool; if no pool is idle it gets `Busy` (503).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,18 +26,18 @@ pub struct RegistryConfig {
     pub host: String,
     pub port: u16,
     pub ssl_mode: PgSslMode,
-    /// Proje başına havuz üst sınırı (`p_<id>_login` `CONNECTION LIMIT`'ini aşmamalı).
+    /// Per-project pool limit (must not exceed the `CONNECTION LIMIT` of `p_<id>_login`).
     pub max_connections_per_pool: u32,
-    /// Aynı anda açık havuz sayısı. Önerilen: bütçe izni / `max_connections_per_pool`.
+    /// Number of pools open at once. Recommended: budget permits / `max_connections_per_pool`.
     pub max_pools: usize,
-    /// Bu süre boyunca istenmeyen ve kimsenin tutmadığı havuz kapatılır.
+    /// A pool not requested for this long and held by no one is closed.
     pub idle_after: Duration,
 }
 
 #[derive(Debug)]
 struct Entry {
     pool: OnceCell<Arc<TenantPool>>,
-    /// Kayıt oluşturulduğundan beri milisaniye.
+    /// Milliseconds since the registry was created.
     last_used: AtomicU64,
 }
 
@@ -51,7 +52,7 @@ pub struct PoolRegistry {
 }
 
 impl PoolRegistry {
-    /// Her havuz aynı global `budget`'ı paylaşır.
+    /// Every pool shares the same global `budget`.
     pub fn new(
         meta: MetaDb,
         master: Arc<MasterKeys>,
@@ -68,12 +69,12 @@ impl PoolRegistry {
         }
     }
 
-    /// Projenin havuzu; yoksa meta'dan bilgileri okuyup açar. Aynı proje için eşzamanlı
-    /// çağrılar tek havuz paylaşır.
+    /// The project's pool; if missing, reads the details from meta and opens it. Concurrent calls
+    /// for the same project share one pool.
     pub async fn get(&self, project: ProjectId) -> Result<Arc<TenantPool>, DbError> {
         loop {
-            // DashMap kilitleri ifade sonunda bırakılır; `.await` sırasında tutulmaz.
-            // Sıcak yol okuma kilidi; yazma kilidi yalnızca ilk istekte.
+            // DashMap locks are released at the end of the expression, not held across `.await`.
+            // The hot path takes a read lock; the write lock only on the first request.
             let existing = self.pools.get(&project).map(|e| e.clone());
             let entry = match existing {
                 Some(e) => e,
@@ -98,11 +99,12 @@ impl PoolRegistry {
                     if self.is_current(project, &entry) {
                         return Ok(pool);
                     }
-                    // Bu arada kayıttan çıkarılmış (boşta kapanış / evict): taze havuzla dene.
+                    // Removed from the registry meanwhile (idle close / evict): retry with a fresh
+                    // pool.
                     pool.close().await;
                 }
                 Err(e) => {
-                    // Başarısız kayıt bırakılmaz: rastgele proje kimlikleri haritayı büyütmesin.
+                    // Failed entries are not kept, so random project ids cannot grow the map.
                     self.pools.remove_if(&project, |_, cur| {
                         Arc::ptr_eq(cur, &entry) && cur.pool.get().is_none()
                     });
@@ -112,7 +114,8 @@ impl PoolRegistry {
         }
     }
 
-    /// Projenin havuzunu kayıttan çıkarır ve kapatır (silme akışı). Açık transaction'lar biter.
+    /// Removes the project's pool from the registry and closes it (delete flow). Open transactions
+    /// finish.
     pub async fn evict(&self, project: ProjectId) {
         if let Some((_, entry)) = self.pools.remove(&project)
             && let Some(pool) = entry.pool.get()
@@ -121,8 +124,8 @@ impl PoolRegistry {
         }
     }
 
-    /// Meta'da artık etkin olmayan projelerin havuzlarını kapatır (geri dönüşüm kutusu, silme;
-    /// başka düğümde veya CLI'da yapılmış olabilir). Periyodik çağrılır; kapatılan sayıyı döner.
+    /// Closes the pools of projects no longer active in meta (recycle bin, delete; possibly done
+    /// on another node or via the CLI). Called periodically; returns the number closed.
     pub async fn evict_inactive(&self) -> Result<usize, DbError> {
         let open: Vec<ProjectId> = self.pools.iter().map(|e| *e.key()).collect();
         let inactive = self.meta.inactive_projects(&open).await?;
@@ -132,16 +135,16 @@ impl PoolRegistry {
         Ok(inactive.len())
     }
 
-    /// `idle_after` süresince istenmemiş ve kimsenin tutmadığı havuzları kapatır.
-    /// Periyodik olarak çağrılır; kapatılan havuz sayısını döner.
+    /// Closes pools not requested for `idle_after` and held by no one.
+    /// Called periodically; returns the number of pools closed.
     pub async fn evict_idle(&self) -> usize {
         let now = self.now_ms();
         let idle_ms = u64::try_from(self.config.idle_after.as_millis()).unwrap_or(u64::MAX);
         let mut closing = Vec::new();
-        // `retain` shard kilidini tutar: kontrol ile çıkarma arasında yeni `get` araya giremez.
+        // `retain` holds the shard lock: no new `get` can slip in between check and removal.
         self.pools.retain(|_, entry| {
             let Some(pool) = entry.pool.get() else {
-                return true; // açılıyor
+                return true; // opening
             };
             let idle = now.saturating_sub(entry.last_used.load(Ordering::Relaxed)) >= idle_ms;
             if idle && Arc::strong_count(pool) == 1 {
@@ -157,7 +160,7 @@ impl PoolRegistry {
         closing.len()
     }
 
-    /// Kayıttaki proje sayısı (açılmakta olanlar dahil).
+    /// Number of projects in the registry (including those being opened).
     pub fn len(&self) -> usize {
         self.pools.len()
     }
@@ -166,8 +169,9 @@ impl PoolRegistry {
         self.pools.is_empty()
     }
 
-    /// Tavan doluysa en uzun süredir kullanılmayan, kimsenin tutmadığı havuzu kapatır.
-    // shortcut: eşzamanlı ilk istekler tavanı birkaç havuz aşabilir; kesin sınır gerekirse sayaçlı semafor.
+    /// If the cap is reached, closes the least recently used pool that no one holds.
+    // shortcut: concurrent first requests can exceed the cap by a few pools; if a hard limit is
+    // needed, use a counting semaphore.
     async fn make_room(&self) -> Result<(), DbError> {
         if self.pools.len() < self.config.max_pools {
             return Ok(());
@@ -209,7 +213,7 @@ impl PoolRegistry {
         }
         let sealed = creds
             .secret
-            .ok_or(DbError::Inconsistent("aktif projenin login sırrı yok"))?;
+            .ok_or(DbError::Inconsistent("active project has no login secret"))?;
         let password = envelope::open_login_password(&self.master, project, &sealed)?;
         let opts = TenantConnectOptions {
             host: self.config.host.clone(),
@@ -218,7 +222,7 @@ impl PoolRegistry {
             password,
             max_connections: self.config.max_connections_per_pool,
         };
-        tracing::debug!(%project, "proje havuzu açıldı");
+        tracing::debug!(%project, "project pool opened");
         Ok(Arc::new(TenantPool::connect_lazy(
             project,
             &opts,

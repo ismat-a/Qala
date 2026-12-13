@@ -1,18 +1,19 @@
-//! OAuth 2.0 / OpenID Connect ile giriş: sağlayıcı arayüzü ve hazır ayarlar.
+//! Sign-in with OAuth 2.0 / OpenID Connect: provider interface and presets.
 //!
-//! Akış (authorization code + PKCE, RFC 9700'e göre): sunucu `state` ve PKCE doğrulayıcısını
-//! üretip saklar, kullanıcıyı [`Provider::authorize_url`]'e yönlendirir; dönüşte kodu
-//! [`Provider::exchange`] ile sağlayıcının token ucunda (gizli anahtarla) değiştirir ve
-//! kullanıcı bilgisini (`sub`, e-posta, doğrulanmış mı) okur. Access token istemciye hiç gitmez.
+//! Flow (authorization code + PKCE, per RFC 9700): the server generates and stores the `state`
+//! and the PKCE verifier and redirects the user to [`Provider::authorize_url`]; on return it
+//! exchanges the code at the provider's token endpoint (with the client secret) through
+//! [`Provider::exchange`] and reads the user info (`sub`, email, whether it is verified). The
+//! access token never reaches the client.
 //!
-//! Kimlik, token ucundan TLS üzerinden doğrudan alınan access token'la userinfo ucundan okunur;
-//! bu yüzden ID token imzası doğrulanmaz ve `nonce` gerekmez (kod tarayıcıdan geçer ama PKCE +
-//! gizli anahtar olmadan değiştirilemez).
+//! The identity is read from the userinfo endpoint with the access token received directly from
+//! the token endpoint over TLS; so the ID token signature is not verified and no `nonce` is
+//! needed (the code passes through the browser but cannot be exchanged without PKCE + secret).
 //!
-//! Hazır ayarlar: [`Kind::Github`], [`Kind::Google`] ve uç adresleri elle verilen [`Kind::Oidc`].
-//! Gerçek sağlayıcılar istemci kimliği ve gizli anahtar ister (sağlayıcının geliştirici
-//! konsolunda uygulama kaydı); testler yerel bir sahte sağlayıcıyla [`OAuth2`]'yi uçtan uca
-//! dener. Başka bir sağlayıcı için [`Provider`] uygulanabilir.
+//! Presets: [`Kind::Github`], [`Kind::Google`] and [`Kind::Oidc`] with endpoints given by hand.
+//! Real providers require a client ID and secret (an app registration in the provider's
+//! developer console); tests exercise [`OAuth2`] end to end against a local fake provider.
+//! [`Provider`] can be implemented for other providers.
 
 use std::fmt;
 use std::future::Future;
@@ -29,27 +30,27 @@ const MAX_RESPONSE: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
-    #[error("sağlayıcı ayarı geçersiz: {0}")]
+    #[error("invalid provider settings: {0}")]
     Config(String),
-    #[error("sağlayıcıya ulaşılamadı: {0}")]
+    #[error("could not reach the provider: {0}")]
     Http(#[from] qala_webhooks::SendError),
-    #[error("sağlayıcı kodu kabul etmedi ({0})")]
+    #[error("the provider did not accept the code ({0})")]
     Exchange(String),
-    #[error("sağlayıcı yanıtı anlaşılamadı: {0}")]
+    #[error("could not parse the provider response: {0}")]
     Response(&'static str),
 }
 
-/// Sağlayıcının bildirdiği kullanıcı.
+/// The user as reported by the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// Sağlayıcıdaki değişmez kimlik (`sub`, GitHub'da sayısal `id`).
+    /// Stable identifier at the provider (`sub`, the numeric `id` on GitHub).
     pub subject: String,
     pub email: Option<String>,
-    /// Sağlayıcı e-postanın sahibini doğruladı mı.
+    /// Whether the provider verified ownership of the email.
     pub email_verified: bool,
 }
 
-/// Yetkilendirme adresi için girdiler.
+/// Inputs for the authorization URL.
 #[derive(Debug, Clone, Copy)]
 pub struct Authorize<'a> {
     pub state: &'a str,
@@ -60,10 +61,10 @@ pub struct Authorize<'a> {
 pub type ExchangeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Identity, OAuthError>> + Send + 'a>>;
 
-/// Takılabilir sağlayıcı.
+/// Pluggable provider.
 pub trait Provider: Send + Sync + fmt::Debug {
     fn authorize_url(&self, a: &Authorize<'_>) -> String;
-    /// Kodu token'a çevirip kullanıcıyı okur. `verifier` PKCE doğrulayıcısı.
+    /// Exchanges the code for a token and reads the user. `verifier` is the PKCE verifier.
     fn exchange<'a>(
         &'a self,
         code: &'a str,
@@ -72,13 +73,13 @@ pub trait Provider: Send + Sync + fmt::Debug {
     ) -> ExchangeFuture<'a>;
 }
 
-/// Hazır ayar türü.
+/// Preset kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Github,
     Google,
-    /// Uç adresleri elle verilen OpenID Connect sağlayıcısı (Keycloak, Authentik, Zitadel, ...).
+    /// OpenID Connect provider with endpoints given by hand (Keycloak, Authentik, Zitadel, ...).
     Oidc,
 }
 
@@ -93,7 +94,7 @@ impl Kind {
     }
 }
 
-/// Gizli anahtar dışındaki ayar (meta'da açık saklanır).
+/// Settings other than the secret (stored in plain form in meta).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -106,7 +107,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// GitHub OAuth uygulaması (`https://github.com/settings/developers`).
+    /// GitHub OAuth app (`https://github.com/settings/developers`).
     pub fn github(client_id: impl Into<String>) -> Self {
         Self {
             kind: Kind::Github,
@@ -118,7 +119,7 @@ impl Config {
         }
     }
 
-    /// Google OAuth istemcisi (Google Cloud konsolu → Credentials → OAuth client ID, Web).
+    /// Google OAuth client (Google Cloud console → Credentials → OAuth client ID, Web).
     pub fn google(client_id: impl Into<String>) -> Self {
         Self {
             kind: Kind::Google,
@@ -130,7 +131,7 @@ impl Config {
         }
     }
 
-    /// Genel OIDC: uçlar sağlayıcının `/.well-known/openid-configuration` belgesinden alınır.
+    /// Generic OIDC: endpoints come from the provider's `/.well-known/openid-configuration`.
     pub fn oidc(
         client_id: impl Into<String>,
         authorize_url: impl Into<String>,
@@ -147,11 +148,11 @@ impl Config {
         }
     }
 
-    /// Adresler mutlak `https` (geliştirmede `allow_http` ile `http`), istemci kimliği dolu.
+    /// URLs are absolute `https` (`http` with `allow_http` in development), client ID is set.
     pub fn validate(&self, allow_http: bool) -> Result<(), OAuthError> {
         let bad = |m: &str| Err(OAuthError::Config(m.into()));
         if self.client_id.is_empty() || self.client_id.len() > 512 {
-            return bad("client_id boş ya da çok uzun");
+            return bad("client_id is empty or too long");
         }
         for (name, u) in [
             ("authorize_url", &self.authorize_url),
@@ -162,17 +163,17 @@ impl Config {
                 && (u.starts_with("https://") || (allow_http && u.starts_with("http://")))
                 && !u.contains(['#', ' ', '\n', '\r']);
             if !ok {
-                return bad(&format!("{name} mutlak https adresi olmalı"));
+                return bad(&format!("{name} must be an absolute https URL"));
             }
         }
         if self.scopes.iter().any(|s| s.is_empty() || s.contains(' ')) {
-            return bad("kapsamlar boşluksuz olmalı");
+            return bad("scopes must not contain spaces");
         }
         Ok(())
     }
 }
 
-/// Standart OAuth 2.0 authorization code + PKCE istemcisi; kullanıcıyı ayara göre okur.
+/// Standard OAuth 2.0 authorization code + PKCE client; reads the user according to the settings.
 pub struct OAuth2 {
     config: Config,
     secret: SecretString,
@@ -221,8 +222,8 @@ impl OAuth2 {
             })
             .await?;
         let v: Value =
-            serde_json::from_slice(&body).map_err(|_| OAuthError::Response("token yanıtı"))?;
-        // GitHub hatayı 200 ile ve `error` alanında döner.
+            serde_json::from_slice(&body).map_err(|_| OAuthError::Response("token response"))?;
+        // GitHub returns errors with status 200 in the `error` field.
         if let Some(e) = v.get("error").and_then(Value::as_str) {
             return Err(OAuthError::Exchange(clip(e)));
         }
@@ -233,7 +234,7 @@ impl OAuth2 {
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
-            .ok_or(OAuthError::Response("access_token yok"))
+            .ok_or(OAuthError::Response("missing access_token"))
     }
 
     async fn get_json(&self, url: &str, token: &str) -> Result<Value, OAuthError> {
@@ -251,7 +252,7 @@ impl OAuth2 {
         if !(200..300).contains(&status) {
             return Err(OAuthError::Exchange(format!("userinfo HTTP {status}")));
         }
-        serde_json::from_slice(&body).map_err(|_| OAuthError::Response("userinfo yanıtı"))
+        serde_json::from_slice(&body).map_err(|_| OAuthError::Response("userinfo response"))
     }
 
     async fn identity(&self, token: &str) -> Result<Identity, OAuthError> {
@@ -260,10 +261,10 @@ impl OAuth2 {
             Kind::Github => {
                 let subject = match &info["id"] {
                     Value::Number(n) => n.to_string(),
-                    _ => return Err(OAuthError::Response("GitHub id yok")),
+                    _ => return Err(OAuthError::Response("missing GitHub id")),
                 };
-                // `/user`'daki e-posta herkese açık olandır ve doğrulandığı söylenmez; birincil ve
-                // doğrulanmış adres `/user/emails`'ten.
+                // The email on `/user` is the public one and is not marked as verified; the
+                // primary, verified address comes from `/user/emails`.
                 let emails = self
                     .get_json(&format!("{}/emails", self.config.userinfo_url), token)
                     .await?;
@@ -283,9 +284,9 @@ impl OAuth2 {
                 let subject = info["sub"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .ok_or(OAuthError::Response("sub yok"))?
+                    .ok_or(OAuthError::Response("missing sub"))?
                     .to_owned();
-                // Bazı sağlayıcılar `"true"` metni döner.
+                // Some providers return the string `"true"`.
                 let verified = match &info["email_verified"] {
                     Value::Bool(b) => *b,
                     Value::String(s) => s == "true",
@@ -337,11 +338,11 @@ fn clip(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(100).collect()
 }
 
-/// 32 rastgele bayt, base64url (state, PKCE doğrulayıcısı, tek kullanımlık kod).
+/// 32 random bytes, base64url (state, PKCE verifier, single-use code).
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b)
-        .expect("sistem rastgele üreteci");
+        .expect("system random generator");
     URL_SAFE_NO_PAD.encode(b)
 }
 
@@ -353,7 +354,7 @@ pub fn code_challenge(verifier: &str) -> String {
     ))
 }
 
-/// Saklamak için özet (state ve tek kullanımlık kod düz metin tutulmaz).
+/// Hash for storage (state and single-use codes are not kept in plain text).
 pub fn token_hash(token: &str) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
     let mut out = [0u8; 32];
@@ -367,7 +368,7 @@ mod tests {
 
     #[test]
     fn pkce_matches_rfc7636_example() {
-        // RFC 7636 Ek B.
+        // RFC 7636 Appendix B.
         assert_eq!(
             code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
@@ -396,26 +397,26 @@ mod tests {
     #[test]
     fn authorize_url_has_pkce_and_state() {
         let p = OAuth2::new(
-            Config::google("istemci"),
-            SecretString::from("gizli"),
+            Config::google("client"),
+            SecretString::from("secret"),
             Client::new(false),
         );
         let u = p.authorize_url(&Authorize {
-            state: "durum",
-            code_challenge: "meydan",
-            redirect_uri: "https://api.ornek.com/p/1/v1/auth/oauth/google/callback",
+            state: "state1",
+            code_challenge: "challenge1",
+            redirect_uri: "https://api.example.com/p/1/v1/auth/oauth/google/callback",
         });
         assert!(u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?response_type=code"));
         for part in [
-            "client_id=istemci",
-            "state=durum",
-            "code_challenge=meydan",
+            "client_id=client",
+            "state=state1",
+            "code_challenge=challenge1",
             "code_challenge_method=S256",
             "scope=openid+email",
-            "redirect_uri=https%3A%2F%2Fapi.ornek.com%2Fp%2F1%2Fv1%2Fauth%2Foauth%2Fgoogle%2Fcallback",
+            "redirect_uri=https%3A%2F%2Fapi.example.com%2Fp%2F1%2Fv1%2Fauth%2Foauth%2Fgoogle%2Fcallback",
         ] {
             assert!(u.contains(part), "{u} / {part}");
         }
-        assert!(!u.contains("gizli"));
+        assert!(!u.contains("secret"));
     }
 }

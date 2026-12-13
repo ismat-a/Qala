@@ -1,13 +1,13 @@
-//! Kısıtlı kurucuların yalnızca izinli crate'lerden çağrıldığını denetler
-//! (Rust'ta crate'ler arası görünürlük olmadığı için kaynak taraması).
+//! Checks that restricted constructors are only called from allowed crates
+//! (a source scan, since Rust has no cross-crate visibility for this).
 //!
-//! Dosya sonundaki `#[cfg(test)] mod tests` bloğu taranmaz: birim testleri tip kurmak
-//! için kurucuları çağırabilir, test kodu üretim binary'sine girmez.
+//! The `#[cfg(test)] mod tests` block at the end of a file is not scanned: unit tests may call
+//! the constructors to build types, and test code does not end up in the production binary.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// (çağrı, izinli yol önekleri; workspace köküne göre, `/` ile)
+/// (call, allowed path prefixes; relative to the workspace root, with `/`)
 const RULES: &[(&str, &[&str])] = &[
     (
         "Ident::from_catalog(",
@@ -23,7 +23,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Üretim kodu: dosya sonundaki birim testi modülü hariç.
+/// Production code: everything except the unit test module at the end of the file.
 fn production_part(src: &str) -> &str {
     match src.rfind("#[cfg(test)]\nmod tests {") {
         Some(i) => &src[..i],
@@ -61,7 +61,7 @@ fn only_allowed_crates_call_restricted_constructors() {
             .replace('\\', "/");
         let src = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
         let src = production_part(&src);
-        // `use ... as` takma adı ve parantezsiz fonksiyon referansı için kısa adı da ara
+        // Also search for the short name, to catch `use ... as` aliases and bare fn references
         for (call, allowed) in RULES {
             let short = call.split("::").last().unwrap().trim_end_matches('(');
             let hit = src.contains(call) || src.contains(&format!("::{short}"));
@@ -70,5 +70,5 @@ fn only_allowed_crates_call_restricted_constructors() {
             }
         }
     }
-    assert!(violations.is_empty(), "izinsiz çağrı: {violations:#?}");
+    assert!(violations.is_empty(), "disallowed call: {violations:#?}");
 }

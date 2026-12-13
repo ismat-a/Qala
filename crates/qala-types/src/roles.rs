@@ -1,11 +1,11 @@
-//! Proje rolleri. Rol adları yalnızca proje kimliğinden türetilir, elle yazılamaz.
+//! Project roles. Role names are derived only from the project id and cannot be written by hand.
 
 use std::fmt;
 
 use crate::ident::write_quoted;
 use crate::ids::ProjectId;
 
-/// PostgreSQL rol adı. Kurucusu bu modülün dışına açık değildir.
+/// PostgreSQL role name. Its constructor is not exposed outside this module.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoleName(Box<str>);
 
@@ -14,21 +14,21 @@ impl RoleName {
         Self(format!("p_{}_{suffix}", id.get()).into())
     }
 
-    /// Alıntısız ad (ör. `p_42_anon`): log ve karşılaştırma için.
+    /// Unquoted name (e.g. `p_42_anon`): for logs and comparisons.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// SQL'e yazıldığı biçim: `"p_42_anon"`.
+/// The form written into SQL: `"p_42_anon"`.
 impl fmt::Display for RoleName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_quoted(f, &self.0)
     }
 }
 
-/// API yolunun kullandığı roller. `owner`, `migrator` ve `system` burada yoktur:
-/// istek işleyen kod bu tiple migration veya sistem rolüne ulaşamaz.
+/// Roles used by the API path. `owner`, `migrator` and `system` are not here:
+/// request-handling code cannot reach a migration or system role through this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRoles {
     project: ProjectId,
@@ -54,7 +54,7 @@ impl ProjectRoles {
     pub fn project(&self) -> ProjectId {
         self.project
     }
-    /// Havuz bağlantısının login rolü (anon/user/service üyesi).
+    /// Login role of the pool connection (a member of anon/user/service).
     pub fn login(&self) -> &RoleName {
         &self.login
     }
@@ -64,18 +64,18 @@ impl ProjectRoles {
     pub fn user(&self) -> &RoleName {
         &self.user
     }
-    /// `BYPASSRLS`; yalnızca doğrulanmış, kapsamlı servis anahtarıyla.
+    /// `BYPASSRLS`; only with a verified, scoped service key.
     pub fn service(&self) -> &RoleName {
         &self.service
     }
-    /// Serbest SQL'in ayrı login rolü; hiçbir role üye değildir.
+    /// Separate login role for free-form SQL; it is a member of no role.
     pub fn sql(&self) -> &RoleName {
         &self.sql
     }
 }
 
-/// Provisioning ve migration rolleri. Yalnızca `qala-tenant` kullanır;
-/// istek işleyen kodun bu tipe ihtiyacı yoktur.
+/// Provisioning and migration roles. Only `qala-tenant` uses them;
+/// request-handling code has no need for this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRoles {
     owner: RoleName,
@@ -92,15 +92,15 @@ impl AdminRoles {
         }
     }
 
-    /// Kullanıcı nesnelerinin sahibi; yalnızca migrator'a verilir.
+    /// Owner of user objects; granted only to the migrator.
     pub fn owner(&self) -> &RoleName {
         &self.owner
     }
-    /// Yalnızca migration süresince `LOGIN`.
+    /// `LOGIN` only for the duration of a migration.
     pub fn migrator(&self) -> &RoleName {
         &self.migrator
     }
-    /// `auth`, `storage`, `qala` şemalarının sahibi.
+    /// Owner of the `auth`, `storage` and `qala` schemas.
     pub fn system(&self) -> &RoleName {
         &self.system
     }

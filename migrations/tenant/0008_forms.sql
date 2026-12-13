@@ -1,11 +1,12 @@
--- Herkese açık formlar (iletişim formu gibi oturumsuz yazma noktaları). Tanımlar ve gönderimler
--- system rolünündür; gizli (`sk`) anahtar (`service`) tanımları yönetir ve gelen kutusunu okur,
--- ziyaretçi (`anon` / `user`) yalnızca aşağıdaki üç fonksiyonu çağırır.
+-- Public forms (sessionless write endpoints such as a contact form). Definitions and submissions
+-- belong to the system role; the secret (`sk`) key (`service`) manages definitions and reads the
+-- inbox, and visitors (`anon` / `user`) can only call the three functions below.
 --
--- Bot koruması: her gönderim önce `form_challenge` ile alınmış, tek kullanımlık bir görev
--- ister. Görev SHA-256 iş ispatıdır (ALTCHA biçimi): istemci `sha256(salt || n) = challenge`
--- olan `n`'yi bulur. 3 saniyeden hızlı gelen, aynısı son bir günde gelmiş ya da sunucunun içerik
--- kontrolüne takılan gönderim silinmez, spam kutusuna düşer. Görev 2 saat geçerlidir.
+-- Bot protection: every submission needs a single-use challenge obtained first with
+-- `form_challenge`. The challenge is a SHA-256 proof of work (ALTCHA format): the client finds the
+-- `n` for which `sha256(salt || n) = challenge`. A submission that arrives in under 3 seconds,
+-- duplicates one from the last day or fails the server's content checks is not deleted; it goes
+-- to the spam box. A challenge is valid for 2 hours.
 CREATE TABLE IF NOT EXISTS qala.forms (
     name       text PRIMARY KEY CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,62}$'),
     fields     jsonb NOT NULL CHECK (jsonb_typeof(fields) = 'array'),
@@ -39,7 +40,7 @@ GRANT USAGE ON SCHEMA qala TO {readers};
 GRANT SELECT, INSERT, UPDATE, DELETE ON qala.forms TO {service};
 GRANT SELECT, UPDATE, DELETE ON qala.form_submissions TO {service};
 
--- Açık formun ziyaretçinin görebileceği tanımı; form yoksa ya da kapalıysa NULL.
+-- The visitor-visible definition of an enabled form; NULL if the form is missing or disabled.
 CREATE OR REPLACE FUNCTION qala.form_get(p_name text) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -47,7 +48,8 @@ SET search_path = pg_catalog, pg_temp AS $$
     FROM qala.forms f WHERE f.name = p_name AND f.enabled
 $$;
 
--- Görevi kaydeder (tuz ve beklenen özet sunucuda üretilir); form yoksa ya da kapalıysa NULL.
+-- Stores a challenge (salt and expected digest are made on the server); NULL if the form is
+-- missing or disabled.
 CREATE OR REPLACE FUNCTION qala.form_challenge(p_name text, p_salt text, p_challenge text)
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER
@@ -67,9 +69,9 @@ BEGIN
 END
 $$;
 
--- Görevi harcar (tek kullanımlık), çözümü doğrular, gönderimi yazar. Spam değilse aynı
--- transaction'da `form.submitted` olayı yazılır (web kancası bildirimi).
--- Dönüş: {"status": "ok" | "bad_token" | "bad_pow", "id", "spam"}.
+-- Spends the challenge (single use), verifies the solution and writes the submission. If it is
+-- not spam, a `form.submitted` event is written in the same transaction (webhook notification).
+-- Returns: {"status": "ok" | "bad_token" | "bad_pow", "id", "spam"}.
 CREATE OR REPLACE FUNCTION qala.form_submit(
     p_name text, p_nonce uuid, p_number bigint, p_data jsonb, p_reasons text[]
 ) RETURNS jsonb

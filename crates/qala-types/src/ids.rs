@@ -1,17 +1,17 @@
-//! Birbirinin yerine geçemeyen kimlik tipleri.
+//! Id types that cannot be used in place of one another.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Proje kimliği: meta veritabanındaki pozitif tam sayı. Rol öneki `p_<id>_` bundan türer.
+/// Project id: a positive integer in the meta database. The role prefix `p_<id>_` derives from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "i64", into = "i64")]
 pub struct ProjectId(i64);
 
 impl ProjectId {
-    /// Yalnızca pozitif değerler geçerlidir.
+    /// Only positive values are valid.
     pub const fn new(id: i64) -> Option<Self> {
         if id > 0 { Some(Self(id)) } else { None }
     }
@@ -25,7 +25,7 @@ impl TryFrom<i64> for ProjectId {
     type Error = &'static str;
 
     fn try_from(id: i64) -> Result<Self, Self::Error> {
-        Self::new(id).ok_or("proje kimliği pozitif olmalı")
+        Self::new(id).ok_or("project id must be positive")
     }
 }
 
@@ -75,19 +75,19 @@ macro_rules! uuid_id {
 }
 
 uuid_id!(
-    /// Proje içindeki kullanıcı (`auth.users.id`).
+    /// A user within a project (`auth.users.id`).
     UserId
 );
 uuid_id!(
-    /// Refresh token ailesi / oturum.
+    /// Refresh token family / session.
     SessionId
 );
 uuid_id!(
-    /// API anahtarı kaydı.
+    /// API key record.
     ApiKeyId
 );
 uuid_id!(
-    /// İstek kimliği (uuidv7, D11). Üretim `qala-server`'dadır; bu crate IO yapmaz.
+    /// Request id (uuidv7, D11). It is generated in `qala-server`; this crate does no IO.
     RequestId
 );
 

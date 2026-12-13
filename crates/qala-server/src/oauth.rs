@@ -1,14 +1,15 @@
-//! OAuth / OIDC ile giriş uçları (`docs/oauth.md`).
+//! OAuth / OIDC sign-in endpoints (`docs/oauth.md`).
 //!
-//! - `GET /p/{id}/v1/auth/oauth`: açık sağlayıcıların adları (giriş düğmeleri için)
-//! - `GET /p/{id}/v1/auth/oauth/{ad}?apikey=&redirect_to=`: sağlayıcıya yönlendirir
-//! - `GET /p/{id}/v1/auth/oauth/{ad}/callback?code=&state=`: sağlayıcının dönüşü; uygulamaya
-//!   `redirect_to?qala_code=…` (ya da `?error=…`) ile döner
-//! - `POST /p/{id}/v1/auth/token?grant_type=oauth_code` `{"code"}`: kodu oturuma çevirir
+//! - `GET /p/{id}/v1/auth/oauth`: names of the enabled providers (for sign-in buttons)
+//! - `GET /p/{id}/v1/auth/oauth/{name}?apikey=&redirect_to=`: redirects to the provider
+//! - `GET /p/{id}/v1/auth/oauth/{name}/callback?code=&state=`: the provider's return; goes back
+//!   to the app with `redirect_to?qala_code=…` (or `?error=…`)
+//! - `POST /p/{id}/v1/auth/token?grant_type=oauth_code` `{"code"}`: exchanges the code for a
+//!   session
 //!
-//! `redirect_to`'nun origin'i projenin CORS listesinde olmalı (açık yönlendirme yok). Token'lar
-//! adreste taşınmaz; tek kullanımlık kod 2 dakika geçerli. Sunucu `with_oauth` ile takılmadıysa
-//! uçlar 404.
+//! The origin of `redirect_to` must be in the project's CORS list (no open redirect). Tokens are
+//! never carried in the URL; the single-use code is valid for 2 minutes. If the server was not
+//! set up with `with_oauth`, the endpoints return 404.
 
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use serde::Deserialize;
 
 use crate::{ApiResult, Peer, json_text, limited_project};
 
-/// Sunucu tarafı ayar: geri dönüş adresinin kökü, SSRF korumalı istemci, ana anahtarlar.
+/// Server-side settings: base of the callback URL, SSRF-protected client, master keys.
 #[derive(Debug, Clone)]
 pub struct OAuthWeb {
     public_url: String,
@@ -33,7 +34,8 @@ pub struct OAuthWeb {
 }
 
 impl OAuthWeb {
-    /// `public_url`: sunucunun dışarıdan görünen kökü (`https://api.ornek.com`), sonunda `/` yok.
+    /// `public_url`: the server's externally visible base (`https://api.example.com`), with no
+    /// trailing `/`.
     pub fn new(
         public_url: impl Into<String>,
         http: qala_webhooks::Client,
@@ -66,7 +68,7 @@ impl OAuthWeb {
             .filter(|r| r.enabled)
             .ok_or(ApiError::NotFound)?;
         let config: Config = serde_json::from_value(row.config)
-            .map_err(|_| ApiError::internal("OAuth ayarı okunamadı"))?;
+            .map_err(|_| ApiError::internal("could not read OAuth settings"))?;
         let mut plain = open_project_secret(
             &self.master,
             project,
@@ -75,12 +77,12 @@ impl OAuthWeb {
         )
         .map_err(ApiError::internal)?;
         let secret = String::from_utf8(std::mem::take(&mut plain))
-            .map_err(|_| ApiError::internal("OAuth gizli anahtarı bozuk"))?;
+            .map_err(|_| ApiError::internal("OAuth client secret is corrupt"))?;
         Ok(OAuth2::new(config, secret.into(), self.http.clone()))
     }
 }
 
-/// Router'a OAuth uçlarının ayarını ekler.
+/// Adds the OAuth endpoint settings to the router.
 pub fn with_oauth(router: axum::Router, web: OAuthWeb) -> axum::Router {
     router.layer(Extension(Arc::new(web)))
 }
@@ -100,7 +102,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
-/// `scheme://host[:port]`; yalnızca http(s), kullanıcı bilgisi ve parça yok.
+/// `scheme://host[:port]`; http(s) only, no user info and no fragment.
 fn origin_of(url: &str) -> Option<&str> {
     if url.len() > 2048 || url.contains(['#', '\\', ' ', '\r', '\n', '\t']) {
         return None;
@@ -125,7 +127,7 @@ fn with_param(redirect_to: &str, key: &str, value: &str) -> String {
 }
 
 fn redirect(to: &str) -> ApiResult<Response> {
-    let loc = HeaderValue::from_str(to).map_err(|_| ApiError::internal("geçersiz yönlendirme"))?;
+    let loc = HeaderValue::from_str(to).map_err(|_| ApiError::internal("invalid redirect"))?;
     Ok((
         StatusCode::FOUND,
         [
@@ -178,7 +180,7 @@ pub(crate) async fn start(
     mut headers: HeaderMap,
 ) -> ApiResult<Response> {
     let web = web_of(web)?;
-    // Tarayıcı yönlendirmesi başlık ekleyemez: yayımlanabilir anahtar sorgu dizesinde.
+    // A browser redirect cannot add headers, so the publishable key is in the query string.
     if let Some(k) = q
         .apikey
         .as_deref()
@@ -189,13 +191,14 @@ pub(crate) async fn start(
     let project = limited_project(&auth, id, &headers, peer).await?;
     let redirect_to = q
         .redirect_to
-        .ok_or_else(|| ApiError::InvalidInput("redirect_to gerekli".into()))?;
-    let origin = origin_of(&redirect_to)
-        .ok_or_else(|| ApiError::InvalidInput("redirect_to mutlak http(s) adresi olmalı".into()))?;
+        .ok_or_else(|| ApiError::InvalidInput("redirect_to is required".into()))?;
+    let origin = origin_of(&redirect_to).ok_or_else(|| {
+        ApiError::InvalidInput("redirect_to must be an absolute http(s) URL".into())
+    })?;
     let allowed = auth.cors_origins(project).await?;
     if !allowed.is_some_and(|l| l.iter().any(|o| o == origin)) {
         return Err(ApiError::InvalidInput(
-            "redirect_to'nun origin'i projenin CORS listesinde değil".into(),
+            "the origin of redirect_to is not in the project's CORS list".into(),
         )
         .into());
     }
@@ -231,11 +234,8 @@ pub(crate) async fn callback(
     if !valid_name(&name) {
         return Err(ApiError::NotFound.into());
     }
-    let expired = || {
-        ApiError::InvalidInput(
-            "giriş isteğinin süresi doldu ya da geçersiz; yeniden deneyin".into(),
-        )
-    };
+    let expired =
+        || ApiError::InvalidInput("the sign-in request expired or is invalid; try again".into());
     let state = q
         .state
         .as_deref()
@@ -265,7 +265,7 @@ pub(crate) async fn callback(
     {
         Ok(i) => i,
         Err(e) => {
-            tracing::warn!(project = id, provider = %name, error = %e, "OAuth kod değişimi başarısız");
+            tracing::warn!(project = id, provider = %name, error = %e, "OAuth code exchange failed");
             return back("provider_error");
         }
     };
@@ -280,7 +280,7 @@ pub(crate) async fn callback(
         Ok(OAuthLogin::EmailTaken) => back("email_taken"),
         Err(qala_auth::AuthError::InvalidEmail) => back("email_not_verified"),
         Err(e) => {
-            tracing::warn!(project = id, provider = %name, error = %e, "OAuth girişi tamamlanamadı");
+            tracing::warn!(project = id, provider = %name, error = %e, "OAuth sign-in failed");
             back("server_error")
         }
     }
@@ -294,7 +294,7 @@ struct CodeBody {
 pub(crate) fn code_grant(body: &[u8]) -> ApiResult<String> {
     serde_json::from_slice::<CodeBody>(body)
         .map(|b| b.code)
-        .map_err(|_| ApiError::InvalidInput("gövde {\"code\"} olmalı".into()).into())
+        .map_err(|_| ApiError::InvalidInput("body must be {\"code\"}".into()).into())
 }
 
 #[cfg(test)]
@@ -304,8 +304,8 @@ mod tests {
     #[test]
     fn origins_and_names() {
         assert_eq!(
-            origin_of("https://app.ornek.com/giris?x=1"),
-            Some("https://app.ornek.com")
+            origin_of("https://app.example.com/login?x=1"),
+            Some("https://app.example.com")
         );
         assert_eq!(
             origin_of("http://localhost:3000"),
@@ -317,9 +317,9 @@ mod tests {
         );
         for bad in [
             "javascript:alert(1)",
-            "//kotu.com",
-            "https://u@kotu.com/",
-            "https://app.ornek.com/#x",
+            "//evil.com",
+            "https://u@evil.com/",
+            "https://app.example.com/#x",
             "https:///x",
             "ftp://a/",
         ] {
@@ -329,7 +329,7 @@ mod tests {
             with_param("https://a/b?x=1", "qala_code", "k+l"),
             "https://a/b?x=1&qala_code=k%2Bl"
         );
-        assert!(valid_name("github") && valid_name("kurum-sso"));
+        assert!(valid_name("github") && valid_name("corp-sso"));
         assert!(!valid_name("") && !valid_name("A") && !valid_name("1a") && !valid_name("a/b"));
     }
 }

@@ -1,5 +1,6 @@
-//! WASM eklentileri: `POST /p/{id}/v1/fn/{ad}` uç noktaları ve Data API yazımlarından önce çalışan
-//! hook'lar (`docs/plugins.md`). Kum havuzu `qala-plugins`'te; burada yalnızca yükleme ve HTTP vardır.
+//! WASM plugins: `POST /p/{id}/v1/fn/{name}` endpoints and hooks that run before Data API writes
+//! (`docs/plugins.md`). The sandbox lives in `qala-plugins`; this module only does loading and
+//! HTTP.
 
 use std::sync::{Arc, OnceLock};
 
@@ -16,7 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::{ApiResult, Caller, json_text, rest_key};
 
-/// Süreç başına tek motor (epoch iş parçacığı ve derlenmiş modül önbelleği).
+/// One engine per process (epoch thread and compiled module cache).
 fn runtime() -> Result<&'static Runtime, ApiError> {
     static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
@@ -41,16 +42,16 @@ fn auth_info(caller: &Caller) -> qala_plugins::Auth {
     }
 }
 
-/// Eklentiyi bir kez çalıştırır; modül önbellekte yoksa meta'dan okur.
+/// Runs the plugin once; reads the module from meta if it is not cached.
 async fn run(auth: &Auth, project: ProjectId, p: &PluginRef, input: Vec<u8>) -> ApiResult<Vec<u8>> {
     let manifest: Manifest = serde_json::from_value(p.manifest.clone())
-        .map_err(|e| ApiError::internal(format!("eklenti {} manifesti: {e}", p.name)))?;
+        .map_err(|e| ApiError::internal(format!("plugin {} manifest: {e}", p.name)))?;
     let limits = manifest.limits();
     let key: [u8; 32] = p
         .sha256
         .as_slice()
         .try_into()
-        .map_err(|_| ApiError::internal("eklenti özeti"))?;
+        .map_err(|_| ApiError::internal("plugin digest"))?;
     let rt = runtime()?;
     let input = Arc::new(input);
     let call = |wasm: Option<Vec<u8>>| {
@@ -74,18 +75,18 @@ async fn run(auth: &Auth, project: ProjectId, p: &PluginRef, input: Vec<u8>) -> 
             Ok(out.bytes)
         }
         Err(e) => {
-            tracing::warn!(%project, plugin = %p.name, error = %e, "eklenti başarısız");
+            tracing::warn!(%project, plugin = %p.name, error = %e, "plugin failed");
             Err(match e {
                 PluginError::Fuel | PluginError::Timeout => ApiError::Timeout,
                 PluginError::Input => ApiError::PayloadTooLarge,
-                e => ApiError::internal(format!("eklenti {}: {e}", p.name)),
+                e => ApiError::internal(format!("plugin {}: {e}", p.name)),
             }
             .into())
         }
     }
 }
 
-/// `POST /p/{id}/v1/fn/{ad}`: gövde (JSON ya da boş) eklentiye `body` olarak gider.
+/// `POST /p/{id}/v1/fn/{name}`: the body (JSON or empty) is passed to the plugin as `body`.
 pub(crate) async fn call_endpoint(
     State(auth): State<Arc<Auth>>,
     Path((id, name)): Path<(i64, String)>,
@@ -100,7 +101,7 @@ pub(crate) async fn call_endpoint(
         Value::Null
     } else {
         serde_json::from_slice(&body)
-            .map_err(|_| ApiError::InvalidInput("gövde JSON olmalı".into()))?
+            .map_err(|_| ApiError::InvalidInput("body must be JSON".into()))?
     };
     let caller = Caller::resolve(&auth, &key, &headers).await?;
     let plugin = auth
@@ -116,7 +117,7 @@ pub(crate) async fn call_endpoint(
     )
     .await?;
     let reply = EndpointReply::parse(&out)
-        .map_err(|e| ApiError::internal(format!("eklenti {name}: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("plugin {name}: {e}")))?;
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK);
     Ok(match reply.body {
         None => StatusCode::NO_CONTENT.into_response(),
@@ -124,8 +125,8 @@ pub(crate) async fn call_endpoint(
     })
 }
 
-/// Bir yazımdan önce o olaya bağlı hook'ları ad sırasıyla çalıştırır; her biri satırı değiştirebilir
-/// ya da isteği 422 ile reddedebilir. Eklenti hatası yazımı durdurur (kapalı başarısızlık).
+/// Before a write, runs the hooks bound to that event in name order; each may change the row or
+/// reject the request with 422. A plugin error stops the write (fail closed).
 pub(crate) async fn before_write(
     auth: &Auth,
     project: ProjectId,
@@ -142,7 +143,7 @@ pub(crate) async fn before_write(
     for h in &hooks {
         let out = run(auth, project, h, hook_input(event, table, &row, &info)).await?;
         match HookReply::parse(&out)
-            .map_err(|e| ApiError::internal(format!("eklenti {}: {e}", h.name)))?
+            .map_err(|e| ApiError::internal(format!("plugin {}: {e}", h.name)))?
         {
             HookReply::Continue => {}
             HookReply::Replace(r) => row = r,

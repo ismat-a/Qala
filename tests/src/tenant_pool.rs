@@ -1,4 +1,4 @@
-//! `TenantPool` / `ScopedTx`: rol, claim, bağlantı hijyeni, RLS, bütçe ve proje izolasyonu.
+//! `TenantPool` / `ScopedTx`: roles, claims, connection hygiene, RLS, budget and project isolation.
 
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ fn service(project: ProjectId) -> Ctx<Service> {
     Ctx::service(project, key).unwrap()
 }
 
-/// Tek bir değer döndüren sorgu.
+/// A query that returns a single value.
 async fn scalar(tx: &mut qala_db::ScopedTx, sql: &'static str) -> String {
     sqlx::query_scalar(sql).fetch_one(tx.conn()).await.unwrap()
 }
@@ -85,8 +85,8 @@ async fn role_claims_and_limits_are_set_per_transaction() {
     p.cleanup().await;
 }
 
-/// Tasarımdaki CI kuralı: her istekten sonra bağlantıda `current_user = p_<id>_login`
-/// ve claim'ler boş.
+/// The CI rule from the design: after every request the connection has
+/// `current_user = p_<id>_login` and empty claims.
 #[tokio::test]
 async fn connection_is_clean_after_every_request() {
     let admin = admin_or_skip!();
@@ -105,18 +105,18 @@ async fn connection_is_clean_after_every_request() {
     tx.rollback().await.unwrap();
     assert_eq!(pool.probe_idle().await.unwrap(), clean);
 
-    // commit edilmeden düşürme
+    // dropped without commit
     let tx = pool.begin(&service(p.id)).await.unwrap();
     drop(tx);
     assert_eq!(pool.probe_idle().await.unwrap(), clean);
 
-    // hatayla biten transaction
+    // a transaction that ends in an error
     let mut tx = pool.begin(&authed(p.id, user(1))).await.unwrap();
     assert!(sqlx::query("SELECT 1/0").execute(tx.conn()).await.is_err());
     drop(tx);
     assert_eq!(pool.probe_idle().await.unwrap(), clean);
 
-    // Oturum düzeyinde kirletilen bağlantı havuza dönmez, kapatılır.
+    // A connection dirtied at session level does not return to the pool, it is closed.
     let mut tx = pool.begin(&authed(p.id, user(1))).await.unwrap();
     sqlx::query("SELECT set_config('request.jwt.claims', '{\"sub\":\"x\"}', false)")
         .execute(tx.conn())
@@ -147,7 +147,7 @@ async fn rls_separates_users_and_anon_sees_nothing() {
         tx.commit().await.unwrap();
     }
 
-    // başkası adına yazma: WITH CHECK reddeder
+    // writing on behalf of someone else: WITH CHECK rejects it
     let mut tx = pool.begin(&authed(p.id, a)).await.unwrap();
     let err = sqlx::query("INSERT INTO public.notes (owner, body) VALUES ($1, 'x')")
         .bind(b.as_uuid())
@@ -242,7 +242,7 @@ async fn projects_are_isolated() {
     let a = TestProject::create(&admin).await;
     let b = TestProject::create(&admin).await;
 
-    // p_A_login, p_B veritabanına bağlanamaz
+    // p_A_login cannot connect to the p_B database
     let err = PgConnection::connect_with(&a.login_options(&b.name()))
         .await
         .unwrap_err();
@@ -252,7 +252,7 @@ async fn projects_are_isolated() {
         "{err}"
     );
 
-    // A'nın bağlamı B'nin havuzunda kullanılamaz (veritabanına gitmeden)
+    // A's context cannot be used in B's pool (without reaching the database)
     let pool_b = b.pool(1, Budget::new(1));
     assert!(matches!(
         pool_b.begin(&Ctx::anon(a.id)).await,

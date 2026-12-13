@@ -1,5 +1,5 @@
-//! Meta veritabanı ve havuz kaydı: migration, erişim, tembel açılış, durum, şifre çözme,
-//! boşta kapanış.
+//! Meta database and pool registry: migrations, access, lazy opening, status, password
+//! decryption, closing when idle.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,7 +67,7 @@ async fn meta_migrations_are_idempotent_and_closed_to_projects() {
         Some(ProjectStatus::Provisioning)
     );
 
-    // db_name kimlikten türetilir
+    // db_name is derived from the ID
     let mut c = PgConnection::connect_with(&admin.clone().database(meta.name()))
         .await
         .unwrap();
@@ -79,7 +79,7 @@ async fn meta_migrations_are_idempotent_and_closed_to_projects() {
     assert_eq!(db_name, p.name());
     c.close().await.unwrap();
 
-    // proje rolü meta'ya bağlanamaz
+    // a project role cannot connect to meta
     let err = PgConnection::connect_with(&p.login_options(meta.name()))
         .await
         .unwrap_err();
@@ -145,12 +145,12 @@ async fn unknown_or_inactive_projects_leave_no_entry() {
     ));
     assert!(reg.is_empty());
 
-    // hata önbelleğe alınmaz: proje aktifleşince açılır
+    // errors are not cached: it opens once the project becomes active
     meta.set_status(p.id, ProjectStatus::Active).await;
     let pool = reg.get(p.id).await.unwrap();
     assert_eq!(current_user(&pool, &p).await, format!("{}_anon", p.name()));
 
-    // geri dönüşüm kutusu: başka süreçte yapılmış olsa da periyodik denetim havuzu kapatır, 410
+    // recycle bin: even if done in another process, the periodic check closes the pool, 410
     assert_eq!(reg.evict_inactive().await.unwrap(), 0);
     assert!(
         meta.db
@@ -166,7 +166,7 @@ async fn unknown_or_inactive_projects_leave_no_entry() {
     let pool = reg.get(p.id).await.unwrap();
     assert_eq!(current_user(&pool, &p).await, format!("{}_anon", p.name()));
 
-    // silme: durum değişir, havuz kayıttan çıkar ve kapanır
+    // deletion: the status changes, the pool leaves the registry and is closed
     meta.set_status(p.id, ProjectStatus::Deleting).await;
     reg.evict(p.id).await;
     assert!(pool.begin(&Ctx::anon(p.id)).await.is_err());
@@ -193,7 +193,7 @@ async fn wrong_key_swapped_or_missing_secret_fails() {
         .await;
     meta.register(&c, ProjectStatus::Active, None).await;
 
-    // aynı sürüm numarası, farklı ana anahtar
+    // same version number, different master key
     let wrong = registry(
         &admin,
         &meta,
@@ -206,7 +206,7 @@ async fn wrong_key_swapped_or_missing_secret_fails() {
     ));
     assert!(wrong.is_empty());
 
-    // A'nın sırrı B'nin satırına kopyalanırsa çözülmez
+    // A's secret does not decrypt if copied into B's row
     let sealed_a = envelope::seal_login_password(&master(), a.id, &a.password()).unwrap();
     meta.put_secret(b.id, &sealed_a).await;
     let reg = registry(&admin, &meta, master(), Duration::from_secs(300));
@@ -215,7 +215,7 @@ async fn wrong_key_swapped_or_missing_secret_fails() {
         Err(DbError::Crypto(CryptoError::Open))
     ));
 
-    // aktif ama sırrı olmayan proje
+    // an active project without a secret
     assert!(matches!(reg.get(c.id).await, Err(DbError::Inconsistent(_))));
     assert!(reg.is_empty());
 
@@ -236,7 +236,7 @@ async fn idle_pools_close_unless_held() {
 
     let pool = reg.get(p.id).await.unwrap();
     current_user(&pool, &p).await;
-    // biri tutarken kapanmaz
+    // not closed while someone holds it
     assert_eq!(reg.evict_idle().await, 0);
     assert_eq!(reg.len(), 1);
 
@@ -246,10 +246,10 @@ async fn idle_pools_close_unless_held() {
     assert!(reg.is_empty());
     assert!(
         old.upgrade().is_none(),
-        "kapatılan havuz bellekte kalmamalı"
+        "a closed pool must not stay in memory"
     );
 
-    // sonraki istek taze havuz açar
+    // the next request opens a fresh pool
     let fresh = reg.get(p.id).await.unwrap();
     assert_eq!(current_user(&fresh, &p).await, format!("{}_anon", p.name()));
     drop(fresh);
@@ -259,7 +259,7 @@ async fn idle_pools_close_unless_held() {
     meta.cleanup().await;
 }
 
-/// Açık havuz tavanı: dolunca en eski boştaki havuz kapanır; boşta havuz yoksa `Busy`.
+/// Open pool cap: when full the oldest idle pool is closed; with no idle pool, `Busy`.
 #[tokio::test]
 async fn pool_cap_evicts_oldest_idle_or_rejects() {
     let admin = admin_or_skip!();
@@ -274,11 +274,11 @@ async fn pool_cap_evicts_oldest_idle_or_rejects() {
 
     let pool_a = reg.get(a.id).await.unwrap();
     current_user(&pool_a, &a).await;
-    // A tutuluyor: B için yer açılamaz
+    // A is held: no room can be made for B
     assert!(matches!(reg.get(b.id).await, Err(DbError::Busy)));
     assert_eq!(reg.len(), 1);
 
-    // A bırakılınca B onun yerini alır
+    // once A is released, B takes its place
     let old = Arc::downgrade(&pool_a);
     drop(pool_a);
     let pool_b = reg.get(b.id).await.unwrap();
@@ -289,7 +289,7 @@ async fn pool_cap_evicts_oldest_idle_or_rejects() {
     assert_eq!(reg.len(), 1);
     assert!(
         old.upgrade().is_none(),
-        "kapatılan havuz bellekte kalmamalı"
+        "a closed pool must not stay in memory"
     );
 
     drop(pool_b);

@@ -1,4 +1,5 @@
-//! Eklentiye giden ve gelen JSON. Girdi her zaman bir nesnedir; çıktı türüne göre yorumlanır.
+//! JSON sent to and received from a plugin. Input is always an object; output is interpreted by
+//! plugin kind.
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -6,29 +7,30 @@ use serde_json::{Map, Value, json};
 use crate::PluginError;
 use crate::manifest::Event;
 
-/// Çağıranın kimliği (eklentiye bilgi olarak gider; yetki veritabanında RLS ile uygulanır).
+/// The caller's identity (passed to the plugin for information; authorization is enforced by RLS
+/// in the database).
 #[derive(Debug, Clone, Serialize)]
 pub struct Auth {
-    /// `anon`, `user` ya da `service`.
+    /// `anon`, `user` or `service`.
     pub role: &'static str,
     pub user: Option<String>,
 }
 
-/// Endpoint girdisi.
+/// Endpoint input.
 pub fn endpoint_input(name: &str, body: &Value, auth: &Auth) -> Vec<u8> {
     let v = json!({"kind": "endpoint", "name": name, "body": body, "auth": auth});
     v.to_string().into_bytes()
 }
 
-/// Hook girdisi.
+/// Hook input.
 pub fn hook_input(event: Event, table: &str, row: &Map<String, Value>, auth: &Auth) -> Vec<u8> {
     let v =
         json!({"kind": "hook", "event": event.as_str(), "table": table, "row": row, "auth": auth});
     v.to_string().into_bytes()
 }
 
-/// Endpoint yanıtı. Çıktı yalnızca `status` ve / veya `body` anahtarlı bir nesneyse zarf sayılır;
-/// başka her JSON 200 ile gövde olarak döner. Boş çıktı `204`.
+/// Endpoint reply. Output is treated as an envelope only if it is an object whose keys are just
+/// `status` and/or `body`; any other JSON is returned as the body with 200. Empty output is `204`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EndpointReply {
     pub status: u16,
@@ -44,7 +46,7 @@ impl EndpointReply {
             });
         }
         let v: Value = serde_json::from_slice(bytes)
-            .map_err(|_| PluginError::Output("çıktı JSON değil".into()))?;
+            .map_err(|_| PluginError::Output("output is not JSON".into()))?;
         if let Value::Object(o) = &v
             && !o.is_empty()
             && o.keys().all(|k| k == "status" || k == "body")
@@ -55,7 +57,7 @@ impl EndpointReply {
                     .as_u64()
                     .and_then(|s| u16::try_from(s).ok())
                     .filter(|s| (200..=499).contains(s) && *s != 204 && *s != 304)
-                    .ok_or_else(|| PluginError::Output("status 200-499 olmalı".into()))?,
+                    .ok_or_else(|| PluginError::Output("status must be 200-499".into()))?,
             };
             return Ok(Self {
                 status,
@@ -69,31 +71,31 @@ impl EndpointReply {
     }
 }
 
-/// Hook kararı.
+/// Hook decision.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookReply {
-    /// Satır değişmeden devam.
+    /// Continue with the row unchanged.
     Continue,
-    /// Satır bununla değişir.
+    /// Replace the row with this one.
     Replace(Map<String, Value>),
-    /// İstek 422 ile reddedilir (mesaj istemciye gider).
+    /// Reject the request with 422 (the message is sent to the client).
     Reject(String),
 }
 
 impl HookReply {
-    /// Boş çıktı ya da `{}`: devam. `{"row": {...}}`: değiştir. `{"reject": "mesaj"}`: reddet.
+    /// Empty output or `{}`: continue. `{"row": {...}}`: replace. `{"reject": "message"}`: reject.
     pub fn parse(bytes: &[u8]) -> Result<Self, PluginError> {
         if bytes.is_empty() {
             return Ok(Self::Continue);
         }
         let v: Value = serde_json::from_slice(bytes)
-            .map_err(|_| PluginError::Output("çıktı JSON değil".into()))?;
+            .map_err(|_| PluginError::Output("output is not JSON".into()))?;
         let Value::Object(mut o) = v else {
-            return Err(PluginError::Output("hook çıktısı nesne olmalı".into()));
+            return Err(PluginError::Output("hook output must be an object".into()));
         };
         if o.keys().any(|k| k != "row" && k != "reject") {
             return Err(PluginError::Output(
-                "hook çıktısı yalnızca row ya da reject alır".into(),
+                "hook output takes only row or reject".into(),
             ));
         }
         match (o.remove("row"), o.remove("reject")) {
@@ -102,13 +104,13 @@ impl HookReply {
             (None, Some(Value::String(m))) => {
                 let m: String = m.chars().filter(|c| !c.is_control()).take(200).collect();
                 Ok(Self::Reject(if m.is_empty() {
-                    "eklenti isteği reddetti".into()
+                    "the plugin rejected the request".into()
                 } else {
                     m
                 }))
             }
             _ => Err(PluginError::Output(
-                "row nesne, reject metin olmalı; ikisi birden olmaz".into(),
+                "row must be an object, reject a string; not both".into(),
             )),
         }
     }
@@ -140,8 +142,8 @@ mod tests {
             HookReply::Replace(_)
         ));
         assert_eq!(
-            HookReply::parse(br#"{"reject":"yasak\n"}"#).unwrap(),
-            HookReply::Reject("yasak".into())
+            HookReply::parse(br#"{"reject":"forbidden\n"}"#).unwrap(),
+            HookReply::Reject("forbidden".into())
         );
         for bad in [
             &b"[1]"[..],

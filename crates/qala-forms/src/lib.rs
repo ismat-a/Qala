@@ -1,8 +1,9 @@
-//! Herkese açık formlar (iletişim formu gibi oturumsuz yazma noktaları).
+//! Public forms (write endpoints without a session, such as a contact form).
 //!
-//! Bu crate veritabanına dokunmaz: form tanımını ayrıştırır, gönderimi doğrular, iş ispatı
-//! görevini üretir ve içerik kontrollerini yapar. Kayıt, tek kullanımlık görev ve spam kutusu
-//! tenant veritabanında (`qala.forms`, `qala.form_submit`).
+//! This crate does not touch the database: it parses the form definition, validates
+//! submissions, generates the proof-of-work challenge and runs content checks. Storage, the
+//! single-use challenge and the spam box live in the tenant database (`qala.forms`,
+//! `qala.form_submit`).
 
 use std::collections::BTreeSet;
 
@@ -11,20 +12,20 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Bir alanın tipi.
+/// The type of a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldType {
-    /// Tek satır metin (varsayılan en çok 200 karakter); satır sonu kabul edilmez.
+    /// Single-line text (default at most 200 characters); line breaks are not accepted.
     Text,
-    /// Çok satırlı metin (varsayılan en çok 5000 karakter).
+    /// Multi-line text (default at most 5000 characters).
     Long,
     Email,
     Number,
     Bool,
 }
 
-/// Alan tanımı.
+/// Field definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
@@ -33,20 +34,20 @@ pub struct Field {
     pub ty: FieldType,
     #[serde(default)]
     pub required: bool,
-    /// Metinde en çok karakter.
+    /// Maximum number of characters in text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
 }
 
-/// Formun tanımı (yönetim ucu `PUT /forms/{ad}` gövdesi).
+/// Form definition (body of the admin endpoint `PUT /forms/{name}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormSpec {
     pub fields: Vec<Field>,
-    /// Görünmez bal küpü alanı: doluysa gönderim spam kutusuna düşer.
+    /// Invisible honeypot field: if filled in, the submission goes to the spam box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honeypot: Option<String>,
-    /// İş ispatı zorluğu: istemcinin deneyeceği en büyük sayı.
+    /// Proof-of-work difficulty: the largest number the client will try.
     #[serde(default = "default_pow_max")]
     pub pow_max: u32,
     #[serde(default = "yes")]
@@ -62,18 +63,18 @@ fn yes() -> bool {
 
 pub const DEFAULT_POW_MAX: u32 = 50_000;
 pub const MAX_FIELDS: usize = 30;
-/// Bundan çok bağlantı içeren gönderim spam kutusuna düşer.
+/// A submission with more links than this goes to the spam box.
 pub const MAX_LINKS: usize = 2;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FormError {
-    #[error("geçersiz form tanımı: {0}")]
+    #[error("invalid form definition: {0}")]
     Spec(String),
     #[error("{0}")]
     Invalid(String),
 }
 
-/// Alan adı: küçük harf ya da `_` ile başlar, `a-z 0-9 _`, en çok 63.
+/// Field name: starts with a lowercase letter or `_`, `a-z 0-9 _`, at most 63.
 fn valid_name(s: &str) -> bool {
     s.bytes()
         .next()
@@ -83,7 +84,7 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
-/// Form adı: küçük harf / rakam ile başlar, `a-z 0-9 _ -`, en çok 63.
+/// Form name: starts with a lowercase letter / digit, `a-z 0-9 _ -`, at most 63.
 pub fn valid_form_name(s: &str) -> bool {
     s.bytes()
         .next()
@@ -97,42 +98,42 @@ impl FormSpec {
     pub fn check(&self) -> Result<(), FormError> {
         let bad = |m: String| Err(FormError::Spec(m));
         if self.fields.is_empty() || self.fields.len() > MAX_FIELDS {
-            return bad(format!("1-{MAX_FIELDS} alan olmalı"));
+            return bad(format!("must have 1-{MAX_FIELDS} fields"));
         }
         let mut seen = BTreeSet::new();
         for f in &self.fields {
             if !valid_name(&f.name) {
-                return bad(format!("alan adı geçersiz: {:?}", f.name));
+                return bad(format!("invalid field name: {:?}", f.name));
             }
             if !seen.insert(f.name.as_str()) {
-                return bad(format!("alan iki kez: {}", f.name));
+                return bad(format!("duplicate field: {}", f.name));
             }
             if f.max.is_some_and(|m| m == 0 || m > 50_000) {
-                return bad(format!("{}: max 1-50000 olmalı", f.name));
+                return bad(format!("{}: max must be 1-50000", f.name));
             }
         }
         if let Some(h) = &self.honeypot
             && (!valid_name(h) || seen.contains(h.as_str()))
         {
             return bad(format!(
-                "bal küpü alan adı geçersiz ya da bir alanla aynı: {h:?}"
+                "honeypot field name is invalid or matches a field: {h:?}"
             ));
         }
         if !(1000..=10_000_000).contains(&self.pow_max) {
-            return bad("pow_max 1000-10000000 olmalı".into());
+            return bad("pow_max must be 1000-10000000".into());
         }
         Ok(())
     }
 }
 
-/// Doğrulanmış gönderim: yalnızca tanımlı alanlar, spam nedenleriyle.
+/// Validated submission: only the defined fields, with spam reasons.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
     pub data: Value,
     pub reasons: Vec<&'static str>,
 }
 
-/// Tek kullanımlık e-posta servisleri (kısa, elle tutulan liste).
+/// Disposable email services (short, hand-maintained list).
 const DISPOSABLE: &[&str] = &[
     "mailinator.com",
     "guerrillamail.com",
@@ -169,18 +170,18 @@ fn links(s: &str) -> usize {
     l.matches("http://").count() + l.matches("https://").count() + l.matches("www.").count()
 }
 
-/// Gönderimi tanıma göre doğrular. Hatalı veri `Invalid` (istemci düzeltir); spam belirtileri
-/// hata değil, `reasons`'a yazılır.
+/// Validates a submission against the definition. Bad data is `Invalid` (the client fixes it);
+/// spam signals are not errors and are written to `reasons`.
 pub fn check_submission(spec: &FormSpec, data: &Value) -> Result<Checked, FormError> {
     let bad = |m: String| Err(FormError::Invalid(m));
     let Value::Object(obj) = data else {
-        return bad("data bir nesne olmalı".into());
+        return bad("data must be an object".into());
     };
     let mut reasons = Vec::new();
     for k in obj.keys() {
         let known = spec.fields.iter().any(|f| &f.name == k) || spec.honeypot.as_ref() == Some(k);
         if !known {
-            return bad(format!("bilinmeyen alan: {k}"));
+            return bad(format!("unknown field: {k}"));
         }
     }
     if let Some(h) = &spec.honeypot
@@ -200,14 +201,14 @@ pub fn check_submission(spec: &FormSpec, data: &Value) -> Result<Checked, FormEr
         };
         let Some(v) = v else {
             if f.required {
-                return bad(format!("{} gerekli", f.name));
+                return bad(format!("{} is required", f.name));
             }
             continue;
         };
         let value = match f.ty {
             FieldType::Text | FieldType::Long | FieldType::Email => {
                 let Some(s) = v.as_str() else {
-                    return bad(format!("{} metin olmalı", f.name));
+                    return bad(format!("{} must be text", f.name));
                 };
                 let s = s.trim();
                 let max = f.max.unwrap_or(match f.ty {
@@ -216,17 +217,17 @@ pub fn check_submission(spec: &FormSpec, data: &Value) -> Result<Checked, FormEr
                     _ => 200,
                 }) as usize;
                 if s.chars().count() > max {
-                    return bad(format!("{} en çok {max} karakter olabilir", f.name));
+                    return bad(format!("{} can be at most {max} characters", f.name));
                 }
                 let multiline = f.ty == FieldType::Long;
                 if s.chars()
                     .any(|c| c.is_control() && !(multiline && (c == '\n' || c == '\t')))
                 {
-                    return bad(format!("{} izin verilmeyen karakter içeriyor", f.name));
+                    return bad(format!("{} contains a disallowed character", f.name));
                 }
                 if f.ty == FieldType::Email {
                     if !valid_email(s) {
-                        return bad(format!("{} geçerli bir e-posta adresi olmalı", f.name));
+                        return bad(format!("{} must be a valid email address", f.name));
                     }
                     let domain = s.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
                     if DISPOSABLE.contains(&domain.as_str())
@@ -240,13 +241,13 @@ pub fn check_submission(spec: &FormSpec, data: &Value) -> Result<Checked, FormEr
             }
             FieldType::Number => {
                 if !v.is_number() {
-                    return bad(format!("{} sayı olmalı", f.name));
+                    return bad(format!("{} must be a number", f.name));
                 }
                 v.clone()
             }
             FieldType::Bool => {
                 if !v.is_boolean() {
-                    return bad(format!("{} true / false olmalı", f.name));
+                    return bad(format!("{} must be true / false", f.name));
                 }
                 v.clone()
             }
@@ -262,7 +263,8 @@ pub fn check_submission(spec: &FormSpec, data: &Value) -> Result<Checked, FormEr
     })
 }
 
-/// İş ispatı görevi (ALTCHA biçimi). `number` sunucuda kalır, istemciye gitmez.
+/// Proof-of-work challenge (ALTCHA format). `number` stays on the server and is not sent to
+/// the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pow {
     pub salt: String,
@@ -270,7 +272,7 @@ pub struct Pow {
     pub max: u32,
 }
 
-/// `sha256(salt || number)` (onaltılık).
+/// `sha256(salt || number)` (hex).
 pub fn pow_hash(salt: &str, number: u64) -> String {
     hex(digest(&SHA256, format!("{salt}{number}").as_bytes()).as_ref())
 }
@@ -280,10 +282,10 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("rastgele sayı üretilemedi")]
+#[error("failed to generate random bytes")]
 pub struct RngError;
 
-/// Yeni görev: rastgele tuz, `0..=max` aralığında rastgele sayı.
+/// New challenge: random salt, random number in `0..=max`.
 pub fn new_pow(max: u32) -> Result<Pow, RngError> {
     let rng = SystemRandom::new();
     let mut salt = [0u8; 12];
@@ -299,7 +301,7 @@ pub fn new_pow(max: u32) -> Result<Pow, RngError> {
     })
 }
 
-/// Görevi çözer (testler ve Rust istemcileri için); bulunamazsa `None`.
+/// Solves the challenge (for tests and Rust clients); `None` if not found.
 pub fn solve(salt: &str, challenge: &str, max: u32) -> Option<u64> {
     (0..=u64::from(max)).find(|n| pow_hash(salt, *n) == challenge)
 }
@@ -312,11 +314,11 @@ mod tests {
     fn spec() -> FormSpec {
         serde_json::from_value(json!({
             "fields": [
-                {"name": "ad", "type": "text", "required": true},
-                {"name": "eposta", "type": "email", "required": true},
-                {"name": "mesaj", "type": "long", "max": 100},
-                {"name": "adet", "type": "number"},
-                {"name": "onay", "type": "bool"}
+                {"name": "name", "type": "text", "required": true},
+                {"name": "email", "type": "email", "required": true},
+                {"name": "message", "type": "long", "max": 100},
+                {"name": "count", "type": "number"},
+                {"name": "consent", "type": "bool"}
             ],
             "honeypot": "website"
         }))
@@ -330,13 +332,13 @@ mod tests {
         assert_eq!(s.pow_max, DEFAULT_POW_MAX);
         assert!(s.enabled);
         let mut dup = s.clone();
-        dup.honeypot = Some("ad".into());
+        dup.honeypot = Some("name".into());
         assert!(dup.check().is_err());
         let mut bad = s.clone();
-        bad.fields[0].name = "Ad".into();
+        bad.fields[0].name = "Name".into();
         assert!(bad.check().is_err());
         assert!(serde_json::from_value::<FormSpec>(json!({"fields": [], "x": 1})).is_err());
-        assert!(valid_form_name("iletisim-formu"));
+        assert!(valid_form_name("contact-form"));
         assert!(!valid_form_name("-x"));
     }
 
@@ -344,14 +346,14 @@ mod tests {
     fn valid_submission_is_cleaned() {
         let c = check_submission(
             &spec(),
-            &json!({"ad": " Ayşe ", "eposta": "a@ornek.com", "mesaj": "satır\nikinci",
-                    "adet": 3, "onay": true, "website": ""}),
+            &json!({"name": " Alice ", "email": "a@example.com", "message": "line\nsecond",
+                    "count": 3, "consent": true, "website": ""}),
         )
         .unwrap();
         assert_eq!(
             c.data,
-            json!({"ad": "Ayşe", "eposta": "a@ornek.com", "mesaj": "satır\nikinci", "adet": 3,
-                   "onay": true})
+            json!({"name": "Alice", "email": "a@example.com", "message": "line\nsecond",
+                   "count": 3, "consent": true})
         );
         assert!(c.reasons.is_empty());
     }
@@ -359,19 +361,25 @@ mod tests {
     #[test]
     fn invalid_submissions_are_rejected() {
         for (d, why) in [
-            (json!({"eposta": "a@ornek.com"}), "gerekli"),
-            (json!({"ad": "x", "eposta": "yok"}), "e-posta"),
-            (json!({"ad": "x\r\nBcc: y", "eposta": "a@b.co"}), "karakter"),
+            (json!({"email": "a@example.com"}), "required"),
+            (json!({"name": "x", "email": "none"}), "valid email"),
             (
-                json!({"ad": "x", "eposta": "a@b.co", "baska": 1}),
-                "bilinmeyen",
+                json!({"name": "x\r\nBcc: y", "email": "a@b.co"}),
+                "character",
             ),
-            (json!({"ad": "x", "eposta": "a@b.co", "adet": "3"}), "sayı"),
             (
-                json!({"ad": "x", "eposta": "a@b.co", "mesaj": "m".repeat(101)}),
+                json!({"name": "x", "email": "a@b.co", "other": 1}),
+                "unknown",
+            ),
+            (
+                json!({"name": "x", "email": "a@b.co", "count": "3"}),
+                "number",
+            ),
+            (
+                json!({"name": "x", "email": "a@b.co", "message": "m".repeat(101)}),
                 "100",
             ),
-            (json!(["x"]), "nesne"),
+            (json!(["x"]), "object"),
         ] {
             let e = check_submission(&spec(), &d).unwrap_err().to_string();
             assert!(e.contains(why), "{d}: {e}");
@@ -382,8 +390,8 @@ mod tests {
     fn spam_signals_are_reasons() {
         let c = check_submission(
             &spec(),
-            &json!({"ad": "x", "eposta": "a@mailinator.com", "website": "http://spam",
-                    "mesaj": "http://a https://b www.c"}),
+            &json!({"name": "x", "email": "a@mailinator.com", "website": "http://spam",
+                    "message": "http://a https://b www.c"}),
         )
         .unwrap();
         assert_eq!(c.reasons, ["honeypot", "disposable_email", "links"]);

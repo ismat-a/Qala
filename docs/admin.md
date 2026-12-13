@@ -1,46 +1,47 @@
-# Yönetim paneli
+# Admin panel
 
-Her projenin tarayıcıdan açılan bir yönetim paneli vardır:
+Every project has an admin panel that opens in the browser:
 
 ```
-https://api.uygulamam.com/p/<proje-id>/admin
+https://api.example.com/p/<project-id>/admin
 ```
 
-Panel projenin **gizli anahtarıyla** (`qala_sk_…`) açılır. Anahtar yalnızca o sekmede (`sessionStorage`) tutulur,
-sekme kapanınca ya da Çıkış'a basınca silinir. Sayfanın kendisi sır içermez; bütün veri anahtarla API'den gelir.
+The panel opens with the project's **secret key** (`qala_sk_…`). The key is kept only in that tab
+(`sessionStorage`) and is deleted when the tab closes or when you press Sign out. The page itself holds no
+secrets; all data comes from the API with the key.
 
-## Neler var
+## What it has
 
-- **Genel:** kullanıcı ve tablo sayısı, son 7 günün kullanım sayaçları, MCP yazma ve passkey ayarı, webhook'lar
-  (açık / kapalı, hata sayısı).
-- **Tablolar:** `public` tabloları, tahmini satır sayısı, boyut ve Data API'ye açık olup olmadığı (RLS + FORCE RLS).
-  Açık tabloların satırları 50'şer sayfalanarak görülür (gizli anahtar RLS'i atlar).
-- **Kullanıcılar:** e-postada arama, sayfalama; kullanıcının verisini JSON olarak indirme ve kullanıcıyı bütün
-  verisiyle silme (onay için e-postayı yazmak gerekir).
-- **Formlar:** formlar, gelen ve spam kutusu, gönderim silme.
+- **Overview:** user and table counts, usage counters for the last 7 days, MCP write and passkey settings,
+  webhooks (enabled / disabled, error count).
+- **Tables:** `public` tables, estimated row count, size, and whether each is exposed to the Data API
+  (RLS + FORCE RLS). Rows of exposed tables can be browsed 50 per page (the secret key bypasses RLS).
+- **Users:** search by email, pagination; download a user's data as JSON and delete a user with all their data
+  (you must type the email to confirm).
+- **Forms:** forms, inbox and spam box, deleting submissions.
 
-Ayar değiştirme (anahtarlar, webhook ekleme, MCP / passkey açma, yedek) bilerek CLI'da kaldı: panel ele geçmiş bir
-gizli anahtarın yapabileceklerini artırmaz, yalnızca var olan API'leri kullanır.
+Changing settings (keys, adding webhooks, enabling MCP / passkeys, backups) deliberately stays in the CLI: the
+panel does not widen what a stolen secret key can do, it only uses existing APIs.
 
 ## API
 
-| Uç | Açıklama |
+| Endpoint | Description |
 |---|---|
-| `GET /p/{id}/v1/admin/overview` | `sk`, Bearer yok → `{project, users, tables, usage, webhooks}` |
-| `GET /p/{id}/v1/admin/users?search=&limit=&offset=` | `sk` → `{total, users: [{id, email, created_at}]}` (en çok 200) |
+| `GET /p/{id}/v1/admin/overview` | `sk`, no Bearer → `{project, users, tables, usage, webhooks}` |
+| `GET /p/{id}/v1/admin/users?search=&limit=&offset=` | `sk` → `{total, users: [{id, email, created_at}]}` (at most 200) |
 
-Kullanıcı listesi tenant 0010'daki `SECURITY DEFINER` fonksiyonlarla okunur; `service` rolüne `auth.users`
-üzerinde doğrudan yetki verilmez, parola özeti ve token sürümü hiçbir zaman dönmez.
+The user list is read through the `SECURITY DEFINER` functions in tenant migration 0010; the `service` role gets
+no direct privilege on `auth.users`, and the password hash and token version are never returned.
 
-## Güvenlik
+## Security
 
-- Sayfa sıkı CSP ile gelir (`script-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`), çerçeve içine
-  alınamaz, önbelleğe alınmaz, referrer göndermez. Veri sayfaya yalnızca metin olarak yazılır.
-- Paneli yalnızca HTTPS üzerinden açın. Ortak bilgisayarda kullandıktan sonra Çıkış'a basın.
-- Sunucudaki uzun ömürlü anahtar yerine panel için süreli bir anahtar açın:
-  `qala keys create <proje> --secret --expires-days 1`; işiniz bitince `qala keys revoke`.
+- The page ships with a strict CSP (`script-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`), cannot
+  be framed, is not cached and sends no referrer. Data is written to the page only as text.
+- Open the panel only over HTTPS. Press Sign out after using it on a shared computer.
+- Instead of the long-lived key on the server, create a short-lived key for the panel:
+  `qala keys create <project> --secret --expires-days 1`; when you are done, `qala keys revoke`.
 
-## Kalan
+## Remaining
 
-- Panel için ayrı yönetici hesabı (e-posta + passkey) ve rol tabanlı yetki; şimdilik proje anahtarı.
-- Ayar düzenleme, SQL düzenleyici, depolama gezgini, gerçek zamanlı kullanım grafikleri.
+- A separate admin account for the panel (email + passkey) and role-based permissions; for now, the project key.
+- Settings editing, SQL editor, storage browser, real-time usage charts.

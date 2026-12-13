@@ -1,8 +1,8 @@
-//! TOTP (RFC 6238; HMAC-SHA1, 6 hane, 30 sn): kimlik doğrulayıcı uygulamalarının (Google
-//! Authenticator, 1Password, Aegis …) ortak ayarı. Saat kaymasına karşı bir önceki ve bir
-//! sonraki adım da kabul edilir; aynı adımın ikinci kez kabulünü `qala_meta` engeller.
+//! TOTP (RFC 6238; HMAC-SHA1, 6 digits, 30 s): the common setting of authenticator apps (Google
+//! Authenticator, 1Password, Aegis …). To tolerate clock drift, the previous and the next step
+//! are accepted too; `qala_meta` prevents accepting the same step twice.
 //!
-//! Kurtarma kodları ve ikinci adım token'ı da burada üretilir.
+//! Recovery codes and the second-factor token are also generated here.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,18 +12,18 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::error::AuthError;
 
-/// Sır uzunluğu (RFC 4226'nın önerdiği 160 bit).
+/// Secret length (the 160 bits recommended by RFC 4226).
 pub const SECRET_LEN: usize = 20;
 pub const PERIOD_SECS: i64 = 30;
 pub const DIGITS: u32 = 6;
-/// Her iki yönde kabul edilen adım sayısı.
+/// Number of steps accepted in each direction.
 pub const SKEW_STEPS: i64 = 1;
-/// Onayda verilen kurtarma kodu sayısı.
+/// Number of recovery codes issued on confirmation.
 pub const RECOVERY_CODES: usize = 10;
 
 const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-/// TOTP sırrı; düşerken sıfırlanır.
+/// TOTP secret; zeroed on drop.
 pub struct TotpSecret(Vec<u8>);
 
 impl TotpSecret {
@@ -41,7 +41,7 @@ impl TotpSecret {
         &self.0
     }
 
-    /// Base32 metinden (boşluk ve küçük harf kabul edilir).
+    /// From Base32 text (spaces and lowercase are accepted).
     pub fn from_base32(s: &str) -> Option<Self> {
         let mut out = Vec::with_capacity(s.len() * 5 / 8);
         let (mut buf, mut bits) = (0u32, 0u32);
@@ -57,17 +57,17 @@ impl TotpSecret {
         (!out.is_empty()).then_some(Self(out))
     }
 
-    /// `unix_secs` anındaki kod (uygulamanın göstereceği).
+    /// The code at `unix_secs` (what the app would show).
     pub fn code(&self, unix_secs: i64) -> String {
         format!("{:06}", self.code_at(unix_secs.div_euclid(PERIOD_SECS)))
     }
 
-    /// Uygulamaya elle girilecek biçim (Base32, dolgusuz).
+    /// The form to type into the app by hand (Base32, unpadded).
     pub fn base32(&self) -> String {
         base32(&self.0)
     }
 
-    /// `otpauth://` adresi (QR kod içeriği).
+    /// The `otpauth://` URI (QR code content).
     pub fn uri(&self, issuer: &str, account: &str) -> String {
         let label = format!("{}:{}", pct(issuer), pct(account));
         format!(
@@ -86,7 +86,7 @@ impl TotpSecret {
         bin % 10u32.pow(DIGITS)
     }
 
-    /// Kod `unix_secs` anında geçerliyse eşleşen adım. Biçimi bozuk kod `None`.
+    /// The matching step if the code is valid at `unix_secs`. A malformed code gives `None`.
     pub fn verify(&self, code: &str, unix_secs: i64) -> Option<i64> {
         let code = code.trim();
         if code.len() != DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
@@ -95,7 +95,7 @@ impl TotpSecret {
         let want: u32 = code.parse().ok()?;
         let now = unix_secs.div_euclid(PERIOD_SECS);
         let mut found = None;
-        // Tüm pencere her seferinde hesaplanır: süre, eşleşen adıma bağlı değil.
+        // The whole window is computed every time, so timing does not depend on the matching step.
         for step in (now - SKEW_STEPS..=now + SKEW_STEPS).rev() {
             if step >= 0 && self.code_at(step) == want {
                 found = Some(step);
@@ -117,7 +117,7 @@ impl Drop for TotpSecret {
     }
 }
 
-/// İkinci adım token'ı: `qala_mfa_<base64url(32 bayt)>`; yalnızca özeti saklanır.
+/// Second-factor token: `qala_mfa_<base64url(32 bytes)>`; only its digest is stored.
 pub fn challenge_token() -> Result<SecretString, AuthError> {
     let mut b = [0u8; 32];
     random(&mut b)?;
@@ -127,7 +127,7 @@ pub fn challenge_token() -> Result<SecretString, AuthError> {
     )))
 }
 
-/// `xxxxx-xxxxx` biçiminde kurtarma kodları (50 bit).
+/// Recovery codes in the form `xxxxx-xxxxx` (50 bits).
 pub fn recovery_codes() -> Result<Vec<SecretString>, AuthError> {
     (0..RECOVERY_CODES)
         .map(|_| {
@@ -142,8 +142,8 @@ pub fn recovery_codes() -> Result<Vec<SecretString>, AuthError> {
         .collect()
 }
 
-/// Kurtarma kodunun saklanan özeti; büyük / küçük harf, boşluk ve tire fark etmez.
-/// Biçimi kurtarma koduna benzemiyorsa `None`.
+/// The stored digest of a recovery code; case, spaces and dashes do not matter.
+/// `None` if it does not look like a recovery code.
 pub fn recovery_hash(code: &str) -> Option<TokenHash> {
     let norm: String = code
         .chars()
@@ -157,15 +157,15 @@ pub fn recovery_hash(code: &str) -> Option<TokenHash> {
     ok.then(|| TokenHash::of(&SecretString::from(norm)))
 }
 
-/// Kurtarma kodunun özeti (üretilen kod her zaman geçerli biçimdedir).
+/// Digest of a recovery code (a generated code is always well-formed).
 pub fn hash_recovery(code: &SecretString) -> Result<TokenHash, AuthError> {
-    recovery_hash(code.expose_secret()).ok_or(AuthError::Internal("kurtarma kodu biçimi"))
+    recovery_hash(code.expose_secret()).ok_or(AuthError::Internal("recovery code format"))
 }
 
 fn random(b: &mut [u8]) -> Result<(), AuthError> {
     SystemRandom::new()
         .fill(b)
-        .map_err(|_| AuthError::Internal("rastgele değer üretilemedi"))
+        .map_err(|_| AuthError::Internal("failed to generate random value"))
 }
 
 fn base32(data: &[u8]) -> String {
@@ -185,7 +185,7 @@ fn base32(data: &[u8]) -> String {
     out
 }
 
-/// `otpauth` etiketi için yüzde kodlama (RFC 3986 korunmayan karakterler).
+/// Percent-encoding for the `otpauth` label (RFC 3986 unreserved characters are kept).
 fn pct(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn rfc6238_vectors() {
-        // RFC 6238 Ek B, SHA1; 8 haneli değerlerin son 6 hanesi.
+        // RFC 6238 Appendix B, SHA1; the last 6 digits of the 8-digit values.
         for (t, code) in [
             (59, 287_082),
             (1_111_111_109, 81_804),
@@ -247,8 +247,8 @@ mod tests {
         assert_eq!(back.as_bytes(), b"12345678901234567890");
         assert_eq!(back.code(59), "287082");
         assert!(TotpSecret::from_base32("GEZ1").is_none());
-        let uri = rfc().uri("Qala p1", "ali@ornek.com");
-        assert!(uri.starts_with("otpauth://totp/Qala%20p1:ali@ornek.com?secret=GEZDG"));
+        let uri = rfc().uri("Qala p1", "alice@example.com");
+        assert!(uri.starts_with("otpauth://totp/Qala%20p1:alice@example.com?secret=GEZDG"));
         assert!(uri.contains("&issuer=Qala%20p1&"));
     }
 
@@ -263,7 +263,7 @@ mod tests {
             let h = hash_recovery(c).unwrap();
             assert_eq!(recovery_hash(&s.to_uppercase().replace('-', " ")), Some(h));
         }
-        assert!(recovery_hash("kısa").is_none());
+        assert!(recovery_hash("short").is_none());
         assert!(recovery_hash("abcde-fghi1").is_none());
         assert!(
             challenge_token()

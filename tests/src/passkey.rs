@@ -1,6 +1,7 @@
-//! Passkey uçtan uca: proje ayarı yokken kapalı, kayıt, e-postasız giriş, görevin tek
-//! kullanımlık olması, sayaç / başka origin / UV'siz yanıtın reddi, silme ve kullanıcı unutulunca
-//! passkey'lerin gitmesi. Tarayıcı yerine `qala-webauthn`'ın yazılım doğrulayıcısı kullanılır.
+//! Passkeys end to end: disabled without project settings, registration, email-less login,
+//! single-use challenges, rejecting a counter / other origin / non-UV response, deletion, and
+//! passkeys going away when the user is forgotten. `qala-webauthn`'s software authenticator stands
+//! in for a browser.
 
 use axum::http::StatusCode;
 use qala_webauthn::soft::SoftAuthenticator;
@@ -9,8 +10,8 @@ use serde_json::{Value, json};
 use crate::auth::{PW, Stack, call};
 use crate::support::admin_or_skip;
 
-const RP: &str = "app.ornek.com";
-const ORIGIN: &str = "https://app.ornek.com";
+const RP: &str = "app.example.com";
+const ORIGIN: &str = "https://app.example.com";
 
 #[tokio::test]
 async fn passkey_register_login_and_forget() {
@@ -26,14 +27,14 @@ async fn passkey_register_login_and_forget() {
         &url("signup"),
         &key,
         None,
-        json!({ "email": "pk@ornek.com", "password": PW }),
+        json!({ "email": "pk@example.com", "password": PW }),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let at = v["access_token"].as_str().unwrap().to_owned();
     let user = v["user"]["id"].as_str().unwrap().to_owned();
 
-    // Ayar yokken kapalı.
+    // Disabled without settings.
     let (s, _) = call(
         &st.app,
         "POST",
@@ -51,7 +52,7 @@ async fn passkey_register_login_and_forget() {
         .await
         .unwrap();
 
-    // Kayıt oturum ister.
+    // Registration requires a session.
     let (s, _) = call(
         &st.app,
         "POST",
@@ -81,7 +82,7 @@ async fn passkey_register_login_and_forget() {
     );
     let cred = dev.create(&opts["options"]);
     let body =
-        json!({ "challenge_id": opts["challenge_id"], "credential": cred, "name": "dizüstü" });
+        json!({ "challenge_id": opts["challenge_id"], "credential": cred, "name": "laptop" });
     let (s, v) = call(
         &st.app,
         "POST",
@@ -94,7 +95,7 @@ async fn passkey_register_login_and_forget() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let pk_id = v["id"].as_str().unwrap().to_owned();
 
-    // Görev tek kullanımlık.
+    // A challenge is single use.
     let (s, _) = call(
         &st.app,
         "POST",
@@ -106,7 +107,7 @@ async fn passkey_register_login_and_forget() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Aynı cihaz ikinci kez kayıt edilemez (excludeCredentials + benzersizlik).
+    // The same device cannot register twice (excludeCredentials + uniqueness).
     let (_, opts2) = call(
         &st.app,
         "POST",
@@ -128,7 +129,7 @@ async fn passkey_register_login_and_forget() {
         json!({ "challenge_id": opts2["challenge_id"], "credential": again }),
     )
     .await;
-    // Yazılım doğrulayıcı aynı kimliği yeniden üretir; sunucu çakışmayı reddeder.
+    // The software authenticator reproduces the same credential; the server rejects the conflict.
     assert_eq!(s, StatusCode::CONFLICT);
 
     let (s, list) = call(
@@ -142,10 +143,10 @@ async fn passkey_register_login_and_forget() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["name"], "dizüstü");
+    assert_eq!(list[0]["name"], "laptop");
     assert!(list[0]["last_used_at"].is_null());
 
-    // E-postasız giriş.
+    // Email-less login.
     let login = |dev: &mut SoftAuthenticator, opts: &Value| json!({ "challenge_id": opts["challenge_id"], "credential": dev.get(&opts["options"]) });
     let (s, lo) = call(
         &st.app,
@@ -173,13 +174,13 @@ async fn passkey_register_login_and_forget() {
     let at2 = v["access_token"].as_str().unwrap().to_owned();
     let (s, me) = call(&st.app, "GET", &url("user"), &key, Some(&at2), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(me["email"], "pk@ornek.com");
+    assert_eq!(me["email"], "pk@example.com");
 
-    // Aynı yanıt ikinci kez geçmez.
+    // The same response does not work twice.
     let (s, _) = call(&st.app, "POST", &url("passkeys/login"), &key, None, body).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Geri giden sayaç (kopyalanmış anahtar) reddedilir.
+    // A counter going backwards (a cloned key) is rejected.
     let (_, lo) = call(
         &st.app,
         "POST",
@@ -195,7 +196,7 @@ async fn passkey_register_login_and_forget() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     dev.counter = 100;
 
-    // Başka origin reddedilir.
+    // Another origin is rejected.
     let (_, lo) = call(
         &st.app,
         "POST",
@@ -205,14 +206,14 @@ async fn passkey_register_login_and_forget() {
         Value::Null,
     )
     .await;
-    let mut phish = SoftAuthenticator::new(RP, "https://app.ornek.com.kotu.net");
+    let mut phish = SoftAuthenticator::new(RP, "https://app.example.com.evil.net");
     phish.credential_id = dev.credential_id.clone();
     phish.user_handle = dev.user_handle.clone();
     let body = login(&mut phish, &lo);
     let (s, _) = call(&st.app, "POST", &url("passkeys/login"), &key, None, body).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // UV'siz yanıt reddedilir.
+    // A response without UV is rejected.
     let (_, lo) = call(
         &st.app,
         "POST",
@@ -228,7 +229,7 @@ async fn passkey_register_login_and_forget() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     dev.uv = true;
 
-    // Düzgün giriş hâlâ çalışır; liste son kullanımı gösterir.
+    // A proper login still works; the list shows the last use.
     let (_, lo) = call(
         &st.app,
         "POST",
@@ -252,7 +253,7 @@ async fn passkey_register_login_and_forget() {
     .await;
     assert!(list[0]["last_used_at"].is_string());
 
-    // Silme; başkasının kimliğiyle 404.
+    // Deletion; 404 with someone else's ID.
     let other = uuid::Uuid::now_v7();
     let (s, _) = call(
         &st.app,
@@ -287,7 +288,7 @@ async fn passkey_register_login_and_forget() {
     let (s, _) = call(&st.app, "POST", &url("passkeys/login"), &key, None, body).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Yeniden kaydet, sonra kullanıcıyı unut: passkey de gider.
+    // Register again, then forget the user: the passkey goes too.
     let mut dev2 = SoftAuthenticator::new(RP, ORIGIN);
     let (_, opts) = call(
         &st.app,

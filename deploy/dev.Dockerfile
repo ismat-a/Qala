@@ -1,6 +1,6 @@
-# Geliştirme ve CI ortamı: cargo, clippy, rustfmt, cargo-deny, musl hedefi.
-# Windows'a Rust kurmadan derlemek için kullanılır (scripts/cargo.ps1).
-# rust-toolchain.toml ile aynı sürüm: imajdaki toolchain her çalıştırmada yeniden indirilmez.
+# Development and CI environment: cargo, clippy, rustfmt, cargo-deny, musl target.
+# Used to build on Windows without installing Rust (scripts/cargo.ps1).
+# Same version as rust-toolchain.toml, so the image's toolchain is not re-downloaded on every run.
 FROM rust:1.100.0-bookworm
 
 RUN apt-get update \

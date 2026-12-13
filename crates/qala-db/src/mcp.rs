@@ -1,7 +1,8 @@
-//! MCP yazma araçlarının iki adımlı onayı. İlk çağrı değişikliği kaydetmeden dener (aynı RLS,
-//! aynı tetikleyiciler, transaction geri alınır) ve tek kullanımlık onay kimliği döner. Kimlik
-//! araç + argümanlar + çağıranın özetine bağlıdır; 5 dakika geçerlidir. İkinci çağrı kimliği
-//! harcar, değişikliği uygular ve `qala.mcp_audit`'e aynı transaction'da yazar.
+//! Two-step confirmation for MCP write tools. The first call tries the change without saving it
+//! (same RLS, same triggers, the transaction is rolled back) and returns a single-use
+//! confirmation id. The id is bound to a digest of the tool + arguments + caller and is valid for
+//! 5 minutes. The second call spends the id, applies the change and writes to `qala.mcp_audit`
+//! in the same transaction.
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use crate::pool::TenantPool;
 use crate::rest::{self, Select};
 use crate::scoped_tx::ScopedTx;
 
-/// Uygulanacak değişiklik.
+/// The change to apply.
 #[derive(Debug)]
 pub enum Change {
     Insert(Vec<Map<String, Value>>),
@@ -32,15 +33,15 @@ impl Change {
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// Önizleme: etkilenecek satırlar (JSON dizi metni), sayısı ve onay kimliği.
+    /// Preview: the affected rows (JSON array text), their count and the confirmation id.
     Preview {
         token: Uuid,
         rows: String,
         count: usize,
     },
-    /// Uygulandı.
+    /// Applied.
     Applied { rows: String, count: usize },
-    /// Onay kimliği yok, harcanmış, süresi dolmuş ya da başka bir değişiklik için.
+    /// The confirmation id is missing, spent, expired or for a different change.
     BadToken,
 }
 
@@ -62,8 +63,9 @@ async fn run(tx: &mut ScopedTx, table: &str, change: &Change) -> Result<(String,
     Ok((rows, count))
 }
 
-/// `confirm` yoksa önizler, varsa onayı harcayıp uygular. `digest`: çağıran, araç ve
-/// argümanların SHA-256 özeti (64 hex); `caller`: kayıt için okunur çağıran etiketi.
+/// Without `confirm` it previews; with it, it spends the confirmation and applies. `digest`:
+/// SHA-256 of the caller, tool and arguments (64 hex); `caller`: readable caller label for the
+/// audit log.
 pub async fn write<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -93,7 +95,7 @@ pub async fn write<S: RoleState>(
                 .fetch_one(tx.conn())
                 .await?;
             if !ok {
-                // Harcanan (süresi dolmuş) kimlik silinmiş kalsın.
+                // Keep the spent (expired) id deleted.
                 tx.commit().await?;
                 return Ok(Outcome::BadToken);
             }

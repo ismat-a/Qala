@@ -1,11 +1,11 @@
-//! Kişisel veri hakları (KVKK / GDPR):
+//! Personal data rights (KVKK / GDPR):
 //!
-//! - `POST   /p/{id}/v1/auth/user/export`: oturumdaki kullanıcının verisi (JSON; günde bir kez)
-//! - `POST   /p/{id}/v1/auth/user/forget`: kullanıcı kendini siler; gövde `{"password", "code"?}`
-//! - `GET    /p/{id}/v1/auth/admin/users/{user}/export`: gizli (`sk`) anahtarla, bir kullanıcının verisi
-//! - `DELETE /p/{id}/v1/auth/admin/users/{user}`: gizli anahtarla, bir kullanıcıyı siler
+//! - `POST   /p/{id}/v1/auth/user/export`: the signed-in user's data (JSON; once a day)
+//! - `POST   /p/{id}/v1/auth/user/forget`: users delete themselves; body `{"password", "code"?}`
+//! - `GET    /p/{id}/v1/auth/admin/users/{user}/export`: with the secret (`sk`) key, a user's data
+//! - `DELETE /p/{id}/v1/auth/admin/users/{user}`: with the secret key, deletes a user
 //!
-//! Silinen Storage nesnelerinin dosyaları diskten burada kaldırılır.
+//! Files of deleted Storage objects are removed from disk here.
 
 use std::sync::Arc;
 
@@ -51,13 +51,13 @@ pub(crate) async fn forget_me(
     let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
     let ctx = auth.authenticate(project, token).await?;
     let b: ForgetBody = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::InvalidInput("gövde {\"password\", \"code\"?} olmalı".into()))?;
+        .map_err(|_| ApiError::InvalidInput("body must be {\"password\", \"code\"?}".into()))?;
     let gone = auth.forget_me(&ctx, &b.password, b.code.as_deref()).await?;
     remove_files(st.as_deref(), project, &gone.objects).await;
     Ok(Json(gone))
 }
 
-/// Gizli anahtar ister; Bearer token'la (kullanıcı adına) çağrılamaz.
+/// Requires the secret key; cannot be called with a Bearer token (on behalf of a user).
 pub(crate) async fn service_ctx(
     auth: &Auth,
     id: i64,
@@ -98,7 +98,7 @@ async fn remove_files(st: Option<&Storage>, project: ProjectId, objects: &[Uuid]
         if let Err(e) = tokio::fs::remove_file(st.object_path(project, *obj)).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(object = %obj, error = %e, "silinen kullanıcının dosyası kaldırılamadı");
+            tracing::warn!(object = %obj, error = %e, "could not remove a deleted user's file");
         }
     }
 }

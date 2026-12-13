@@ -6,7 +6,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 const PREFIX: &str = "whsec_";
 const LEN: usize = 24;
 
-/// İmza sırrı; kullanıcıya `whsec_<base64>` olarak bir kez gösterilir.
+/// Signing secret; shown to the user once as `whsec_<base64>`.
 pub struct WebhookSecret(Vec<u8>);
 
 impl std::fmt::Debug for WebhookSecret {
@@ -16,7 +16,7 @@ impl std::fmt::Debug for WebhookSecret {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("geçersiz webhook sırrı")]
+#[error("invalid webhook secret")]
 pub struct InvalidSecret;
 
 impl WebhookSecret {
@@ -28,7 +28,7 @@ impl WebhookSecret {
         Ok(Self(b))
     }
 
-    /// `whsec_` önekli ya da öneksiz base64.
+    /// Base64, with or without the `whsec_` prefix.
     pub fn parse(s: &str) -> Result<Self, InvalidSecret> {
         let b = STANDARD
             .decode(s.strip_prefix(PREFIX).unwrap_or(s))
@@ -47,7 +47,7 @@ impl WebhookSecret {
         &self.0
     }
 
-    /// Gösterilecek biçim.
+    /// The form shown to the user.
     pub fn reveal(&self) -> String {
         format!("{PREFIX}{}", STANDARD.encode(&self.0))
     }
@@ -59,7 +59,7 @@ impl Drop for WebhookSecret {
     }
 }
 
-/// `webhook-signature` başlığının değeri.
+/// Value of the `webhook-signature` header.
 pub fn sign(secret: &WebhookSecret, id: &str, timestamp: i64, body: &str) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let mut ctx = hmac::Context::with_key(&key);
@@ -75,7 +75,7 @@ pub fn sign(secret: &WebhookSecret, id: &str, timestamp: i64, body: &str) -> Str
 mod tests {
     use super::*;
 
-    /// Standard Webhooks belirtimindeki örnek.
+    /// The example from the Standard Webhooks specification.
     #[test]
     fn matches_reference_vector() {
         let s = WebhookSecret::parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap();
@@ -99,6 +99,6 @@ mod tests {
             WebhookSecret::parse(&shown).unwrap().as_bytes(),
             s.as_bytes()
         );
-        assert!(WebhookSecret::parse("whsec_kısa").is_err());
+        assert!(WebhookSecret::parse("whsec_short").is_err());
     }
 }

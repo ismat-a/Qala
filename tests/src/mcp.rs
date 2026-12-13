@@ -1,4 +1,4 @@
-//! MCP sunucusu uçtan uca: el sıkışma, araçlar, kaynaklar; RLS ve anahtar kuralları Data API ile aynı.
+//! MCP server end to end: handshake, tools, resources; RLS and key rules match the Data API.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -43,24 +43,24 @@ async fn mcp_tools_and_resources_follow_rls() {
         )
         .await
         .unwrap();
-    let (_, ali) = call(
+    let (_, alice) = call(
         app,
         "POST",
         &format!("/p/{n}/v1/auth/signup"),
         &pk,
         None,
-        json!({"email": "ali@ornek.com", "password": PW}),
+        json!({"email": "alice@example.com", "password": PW}),
     )
     .await;
-    let t = ali["access_token"].as_str().unwrap();
+    let t = alice["access_token"].as_str().unwrap();
     let rest = format!("/p/{n}/v1/rest/notes");
-    for body in ["ali notu", "ikinci"] {
+    for body in ["alice note", "second"] {
         call(app, "POST", &rest, &pk, Some(t), json!({"body": body})).await;
     }
-    call(app, "POST", &rest, &sk, None, json!({"body": "sistem"})).await;
+    call(app, "POST", &rest, &sk, None, json!({"body": "system"})).await;
     let mcp = format!("/p/{n}/mcp");
 
-    // El sıkışma ve bildirim
+    // Handshake and notification
     let (s, v) = call(app, "POST", &mcp, &pk, None, rpc("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
@@ -83,7 +83,7 @@ async fn mcp_tools_and_resources_follow_rls() {
         .collect();
     assert_eq!(names, ["list_tables", "select_rows"]);
 
-    // anon: yetkisi olan tablo yok; kullanıcı: notes görünür, yetkisiz tablo görünmez
+    // anon: no table with privileges; user: notes is visible, the unprivileged table is not
     let list = |key: &str, bearer: Option<&str>| {
         let (app, key, mcp) = (app.clone(), key.to_owned(), mcp.clone());
         let bearer = bearer.map(str::to_owned);
@@ -113,7 +113,7 @@ async fn mcp_tools_and_resources_follow_rls() {
     assert_eq!(tables[0]["columns"][2]["type"], "text");
     assert_eq!(list(&sk, None).await.as_array().unwrap().len(), 2);
 
-    // select_rows: RLS uygulanır, sk hepsini görür; hatalı argüman isError döner
+    // select_rows: RLS applies, sk sees everything; a bad argument returns isError
     let select = |key: &str, bearer: Option<&str>, args: Value| {
         let (app, key, mcp) = (app.clone(), key.to_owned(), mcp.clone());
         let bearer = bearer.map(str::to_owned);
@@ -141,7 +141,7 @@ async fn mcp_tools_and_resources_follow_rls() {
     .await;
     let rows: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_eq!(rows[0]["body"], "ikinci");
+    assert_eq!(rows[0]["body"], "second");
     let r = select(
         &sk,
         None,
@@ -149,13 +149,13 @@ async fn mcp_tools_and_resources_follow_rls() {
     )
     .await;
     let rows: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(rows[0]["body"], "sistem");
+    assert_eq!(rows[0]["body"], "system");
     assert_eq!(
         select(&pk, Some(t), json!({"table": "notes", "limit": 500})).await["isError"],
         true
     );
     assert_eq!(
-        select(&pk, Some(t), json!({"table": "yok"})).await["isError"],
+        select(&pk, Some(t), json!({"table": "missing"})).await["isError"],
         true
     );
     assert_eq!(
@@ -163,7 +163,7 @@ async fn mcp_tools_and_resources_follow_rls() {
         true
     );
 
-    // Kaynaklar
+    // Resources
     let (_, v) = call(
         app,
         "POST",
@@ -203,8 +203,16 @@ async fn mcp_tools_and_resources_follow_rls() {
     .await;
     assert_eq!(v["error"]["code"], -32002);
 
-    // Protokol hataları
-    let (_, v) = call(app, "POST", &mcp, &pk, None, rpc("yok/yöntem", json!({}))).await;
+    // Protocol errors
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        None,
+        rpc("missing/method", json!({})),
+    )
+    .await;
     assert_eq!(v["error"]["code"], -32601);
     let (_, v) = call(
         app,
@@ -216,7 +224,7 @@ async fn mcp_tools_and_resources_follow_rls() {
     )
     .await;
     assert_eq!(v["error"]["code"], -32600);
-    // Anahtarsız 401; tarayıcıdan (Origin) 403; desteklenmeyen sürüm 400
+    // No key: 401; from a browser (Origin): 403; unsupported version: 400
     let (s, _) = call(
         app,
         "POST",
@@ -228,7 +236,7 @@ async fn mcp_tools_and_resources_follow_rls() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     for (h, v, want) in [
-        ("origin", "https://kotu.example", StatusCode::FORBIDDEN),
+        ("origin", "https://evil.example", StatusCode::FORBIDDEN),
         (
             "mcp-protocol-version",
             "2020-01-01",
@@ -288,7 +296,7 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
         .unwrap();
     let mcp = format!("/p/{n}/mcp");
 
-    // Kapalıyken yazma araçları listede yok ve çağrılamaz.
+    // While disabled, write tools are not listed and cannot be called.
     let (_, v) = call(app, "POST", &mcp, &sk, None, rpc("tools/list", json!({}))).await;
     assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 2);
     let ins = json!({"table": "notes", "rows": [{"body": "a"}, {"body": "b"}]});
@@ -307,7 +315,7 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
     let (_, v) = call(app, "POST", &mcp, &sk, None, rpc("tools/list", json!({}))).await;
     assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 5);
 
-    // Anonim çağıran yazamaz.
+    // An anonymous caller cannot write.
     let (_, v) = call(
         app,
         "POST",
@@ -319,7 +327,7 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
     .await;
     assert!(text(&v).1);
 
-    // Önizleme hiçbir şey yazmaz.
+    // A preview writes nothing.
     let (_, v) = call(
         app,
         "POST",
@@ -341,9 +349,9 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
         .unwrap();
     assert_eq!(rows, 0);
 
-    // Başka argümanla onay geçmez (ve kimlik harcanır).
+    // A confirmation with other arguments fails (and the ID is used up).
     let mut other = ins.clone();
-    other["rows"] = json!([{"body": "değişti"}]);
+    other["rows"] = json!([{"body": "changed"}]);
     other["confirm"] = json!(token);
     let (_, v) = call(app, "POST", &mcp, &sk, None, tool("insert_rows", other)).await;
     assert!(text(&v).1);
@@ -360,11 +368,11 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
     .await;
     let (out, err) = text(&v);
     assert!(
-        err && out.as_str().unwrap().starts_with("onay kimliği"),
+        err && out.as_str().unwrap().starts_with("the confirmation ID"),
         "{out}"
     );
 
-    // Yeni önizleme + doğru onay uygular; aynı onay tekrar çalışmaz.
+    // A new preview + the right confirmation applies; the same confirmation does not work twice.
     let (_, v) = call(
         app,
         "POST",
@@ -397,7 +405,7 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
         .unwrap();
     assert_eq!(rows, 2);
 
-    // Filtresiz silme reddedilir; filtreli silme önizleme + onayla.
+    // A delete without filters is rejected; a filtered delete goes via preview + confirmation.
     let (_, v) = call(
         app,
         "POST",
@@ -425,21 +433,25 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
     let (_, v) = call(app, "POST", &mcp, &sk, None, tool("delete_rows", d)).await;
     assert_eq!(text(&v).0["affected"], 1);
 
-    // Kullanıcı yalnızca RLS'in gösterdiği satırları değiştirir.
-    let (_, ali) = call(
+    // A user only changes the rows RLS shows them.
+    let (_, alice) = call(
         app,
         "POST",
         &format!("/p/{n}/v1/auth/signup"),
         &pk,
         None,
-        json!({"email": "ali@ornek.com", "password": PW}),
+        json!({"email": "alice@example.com", "password": PW}),
     )
     .await;
-    let t = ali["access_token"].as_str().unwrap();
+    let t = alice["access_token"].as_str().unwrap();
     let upd = json!({"table": "notes", "filters": {"body": "eq.b"}, "set": {"body": "x"}});
     let (_, v) = call(app, "POST", &mcp, &pk, Some(t), tool("update_rows", upd)).await;
-    assert_eq!(text(&v).0["would_affect"], 0, "başkasının satırı görünmez");
-    // Kullanıcının onayı servisinkiyle karışmaz: özet çağırana bağlı.
+    assert_eq!(
+        text(&v).0["would_affect"],
+        0,
+        "another user's row is not visible"
+    );
+    // A user's confirmation does not mix with the service's: the digest is bound to the caller.
     let upd = json!({"table": "notes", "filters": {"body": "eq.b"}, "set": {"body": "y"}});
     let (_, v) = call(
         app,
@@ -455,7 +467,7 @@ async fn mcp_writes_need_opt_in_preview_and_single_use_confirmation() {
     let (_, v) = call(app, "POST", &mcp, &pk, Some(t), tool("update_rows", u)).await;
     assert!(text(&v).1);
 
-    // Uygulanan yazmalar kayıtta, önizlemeler değil.
+    // Applied writes are in the audit log, previews are not.
     let audit: Vec<(String, String, i32)> =
         sqlx::query_as("SELECT tool, target, rows FROM qala.mcp_audit ORDER BY id")
             .fetch_all(&mut db)

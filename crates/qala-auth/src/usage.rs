@@ -1,16 +1,16 @@
-//! Proje kullanım sayaçları (Y15): istek yolunda yalnızca bellekte artar, `Auth::flush_usage`
-//! birkaç saniyede bir meta `usage_daily`'e ekler.
+//! Project usage counters (Y15): on the request path they only grow in memory, and
+//! `Auth::flush_usage` adds them to the meta `usage_daily` every few seconds.
 
 use dashmap::DashMap;
 use qala_types::ProjectId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Metric {
-    /// Data API isteği.
+    /// Data API request.
     Rest,
-    /// Auth ucu isteği.
+    /// Auth endpoint request.
     Auth,
-    /// Hız sınırına takılan istek (sayılmaz, ayrıca tutulur).
+    /// Request that hit the rate limit (not counted, tracked separately).
     RateLimited,
 }
 
@@ -34,7 +34,7 @@ impl Usage {
         *self.counts.entry((project, metric)).or_insert(0) += 1;
     }
 
-    /// Sayaçları alır ve sıfırlar.
+    /// Takes the counters and resets them.
     pub fn drain(&self) -> Vec<(ProjectId, Metric, u64)> {
         let keys: Vec<_> = self.counts.iter().map(|e| *e.key()).collect();
         keys.into_iter()
@@ -42,7 +42,7 @@ impl Usage {
             .collect()
     }
 
-    /// Yazılamayan sayaçları geri koyar.
+    /// Puts back counters that could not be written.
     pub fn restore(&self, rows: &[(ProjectId, Metric, u64)]) {
         for &(p, m, n) in rows {
             *self.counts.entry((p, m)).or_insert(0) += n;

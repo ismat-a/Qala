@@ -1,7 +1,8 @@
-//! Başarısız giriş sınırı: aynı (proje, e-posta) için pencere içinde en çok `MAX_FAILURES` deneme,
-//! sonra pencere bitene kadar Argon2'ye bile gitmeden reddedilir.
-// shortcut: süreç içi sayaç; çok kopyalı çalışınca sınır kopya başına işler, o zaman paylaşılan depo.
-// Bilinen ödünleşim: saldırgan, hedef e-postayı kilitleyerek sahibini pencere boyunca dışarıda bırakabilir.
+//! Failed sign-in limit: at most `MAX_FAILURES` attempts per (project, email) within the window,
+//! after which attempts are rejected until the window ends, without even reaching Argon2.
+// shortcut: in-process counter; with multiple replicas the limit applies per replica, so a
+// shared store comes then.
+// Known trade-off: an attacker can lock the target email and keep its owner out for the window.
 
 use std::time::{Duration, Instant};
 
@@ -10,9 +11,9 @@ use qala_types::ProjectId;
 
 pub const MAX_FAILURES: u32 = 5;
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
-/// Kayıt tavanı. Dolunca önce süresi dolanlar, sonra kilitli olmayanlar temizlenir; kilitler korunur.
-// shortcut: tavan yalnızca kilitli kayıtlarla dolarsa (pencere içinde ~500k başarısız Argon2) hepsi
-// düşer; proje başına tavan gerekirse o zaman.
+/// Entry cap. When full, expired entries are purged first, then unlocked ones; locks are kept.
+// shortcut: if the cap fills with locked entries only (~500k failed Argon2 runs within the window),
+// all are dropped; a per-project cap comes if that is ever needed.
 const MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug)]
@@ -43,8 +44,8 @@ impl LoginLimiter {
         (project, email.trim().to_lowercase())
     }
 
-    /// Bir deneme hakkı düşer; kilitliyse kalan saniye. Kontrol ve sayım tek adımda: paralel
-    /// istekler aynı boş hakkı paylaşamaz.
+    /// Uses up one attempt; if locked, returns the seconds left. Check and count happen in one
+    /// step, so parallel requests cannot share the same free attempt.
     pub fn attempt(&self, project: ProjectId, email: &str) -> Result<(), u32> {
         if self.seen.len() >= self.cap {
             self.seen.retain(|_, (_, s)| s.elapsed() < self.window);
@@ -70,8 +71,9 @@ impl LoginLimiter {
         Ok(())
     }
 
-    /// Deneme sayılmamalıysa (altyapı hatası) hakkı geri verir. Sayacı sıfıra inen kayıt silinir:
-    /// kuyrukta reddedilen ucuz denemeler tabloyu dolduramaz.
+    /// Gives the attempt back when it should not count (infrastructure error). An entry whose
+    /// counter drops to zero is removed, so cheap attempts rejected in the queue cannot fill the
+    /// table.
     pub fn refund(&self, project: ProjectId, email: &str) {
         self.seen.remove_if_mut(&Self::key(project, email), |_, e| {
             e.0 = e.0.saturating_sub(1);
@@ -137,19 +139,20 @@ mod tests {
         let (p, q) = (ProjectId::new(1).unwrap(), ProjectId::new(2).unwrap());
         let mut l = LoginLimiter::new(2, Duration::from_secs(60));
         l.cap = 3;
-        assert!(l.attempt(q, "kurban@x.com").is_ok());
-        assert!(l.attempt(q, "kurban@x.com").is_ok());
-        assert!(l.attempt(q, "kurban@x.com").is_err());
+        assert!(l.attempt(q, "victim@x.com").is_ok());
+        assert!(l.attempt(q, "victim@x.com").is_ok());
+        assert!(l.attempt(q, "victim@x.com").is_err());
         for i in 0..10 {
             assert!(l.attempt(p, &format!("u{i}@x.com")).is_ok());
         }
-        assert!(l.attempt(q, "kurban@x.com").is_err());
+        assert!(l.attempt(q, "victim@x.com").is_err());
     }
 }
 
-/// Proje başına istek kovası (token bucket): saniyede `rate` jeton dolar, en çok `burst` birikir.
-/// Süreç içidir; çok düğümde her düğüm sınırı canlı düğüm sayısına böler (`set_nodes`), böylece
-/// toplam yaklaşık `rate` kalır (yük dengeleyici istekleri eşit dağıttıkça).
+/// Per-project request bucket (token bucket): `rate` tokens refill per second, at most `burst`
+/// accumulate. It is in-process; with multiple nodes each node divides the limit by the number of
+/// live nodes (`set_nodes`), so the total stays around `rate` (as long as the load balancer
+/// spreads requests evenly).
 #[derive(Debug)]
 pub struct ProjectRate {
     rate: f64,
@@ -159,7 +162,7 @@ pub struct ProjectRate {
 }
 
 impl ProjectRate {
-    /// `rate` 0 ise sınır yok.
+    /// No limit if `rate` is 0.
     pub fn new(rate: u32, burst: u32) -> Self {
         Self {
             rate: f64::from(rate),
@@ -169,13 +172,14 @@ impl ProjectRate {
         }
     }
 
-    /// Canlı düğüm sayısı (en az 1).
+    /// Number of live nodes (at least 1).
     pub fn set_nodes(&self, n: u32) {
         self.nodes
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Bir jeton harcar; kova boşsa bir jetonun dolmasına kalan saniye (en az 1).
+    /// Spends one token; if the bucket is empty, returns the seconds until one token refills
+    /// (at least 1).
     pub fn take(&self, project: ProjectId) -> Result<(), u32> {
         if self.rate <= 0.0 {
             return Ok(());
@@ -209,7 +213,7 @@ mod rate_tests {
         }
         assert_eq!(r.take(a), Err(1));
         assert!(r.take(b).is_ok());
-        // İki düğümde her biri yarısını verir (4/2 = 2 hak).
+        // With two nodes each one grants half (4/2 = 2 attempts).
         let r = ProjectRate::new(4, 4);
         r.set_nodes(2);
         assert!(r.take(a).is_ok() && r.take(a).is_ok());

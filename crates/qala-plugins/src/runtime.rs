@@ -1,10 +1,11 @@
-//! wasmtime kum havuzu. Deny-by-default: WASI yok, `Linker` boş başlar, yalnızca manifestin izin
-//! verdiği `qala.log` eklenir. Her çağrı yeni bir `Store`: fuel, epoch süresi ve bellek sınırı zorunlu.
+//! wasmtime sandbox. Deny by default: no WASI, the `Linker` starts empty and only `qala.log` is
+//! added when the manifest allows it. Every call gets a new `Store`: fuel, an epoch deadline and a
+//! memory limit are mandatory.
 //!
-//! ABI (v1, `wasm32-unknown-unknown`): modül `memory`, `qala_alloc(len: i32) -> i32` ve
-//! `qala_handle(ptr: i32, len: i32) -> i64` dışa aktarır. Girdi UTF-8 JSON'dur ve `qala_alloc` ile
-//! ayrılan yere yazılır; `qala_handle` çıktının `(ptr << 32) | len` değerini döner (len 0: çıktı yok).
-//! İzin verilirse modül `qala.log(ptr: i32, len: i32)` içe aktarabilir.
+//! ABI (v1, `wasm32-unknown-unknown`): the module exports `memory`, `qala_alloc(len: i32) -> i32`
+//! and `qala_handle(ptr: i32, len: i32) -> i64`. Input is UTF-8 JSON written to the space reserved
+//! by `qala_alloc`; `qala_handle` returns the output as `(ptr << 32) | len` (len 0: no output).
+//! If allowed, the module may import `qala.log(ptr: i32, len: i32)`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,17 +20,17 @@ use wasmtime::{
 use crate::PluginError;
 use crate::manifest::{Limits, MAX_WASM_BYTES};
 
-/// Epoch adımı.
+/// Epoch tick.
 const TICK: Duration = Duration::from_millis(10);
-/// Girdi ve çıktı sınırı.
+/// Input and output size limit.
 pub const MAX_IO_BYTES: usize = 1 << 20;
-/// Çağrı başına log satırı ve satır uzunluğu sınırı.
+/// Per-call limits on log lines and line length.
 const MAX_LOG_LINES: usize = 50;
 const MAX_LOG_LINE: usize = 1024;
-/// Derlenmiş modül önbelleği (özet → modül).
+/// Compiled module cache (digest -> module).
 const CACHE_ENTRIES: usize = 256;
 
-/// Çağrının sonucu.
+/// Result of a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     pub bytes: Vec<u8>,
@@ -41,7 +42,7 @@ struct Host {
     logs: Vec<String>,
 }
 
-/// Tek motor + derlenmiş modül önbelleği. Ucuz kopyalanır.
+/// A single engine plus a compiled module cache. Cheap to clone.
 #[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
@@ -54,7 +55,7 @@ impl std::fmt::Debug for Runtime {
     }
 }
 
-/// Modül özeti (önbellek anahtarı ve meta'daki `sha256`).
+/// Module digest (the cache key and the `sha256` in meta).
 pub fn digest(wasm: &[u8]) -> [u8; 32] {
     Sha256::digest(wasm).into()
 }
@@ -71,7 +72,7 @@ impl Runtime {
             .wasm_gc(false)
             .wasm_stack_switching(false);
         let engine = Engine::new(&c).map_err(|e| PluginError::Engine(e.to_string()))?;
-        // Süre sınırı için epoch sayacı. Motor bırakılınca iş parçacığı da durur.
+        // Epoch counter for the time limit. The thread stops when the engine is dropped.
         let weak = engine.weak();
         std::thread::Builder::new()
             .name("qala-plugin-epoch".into())
@@ -89,7 +90,7 @@ impl Runtime {
         })
     }
 
-    /// Modülü derler ve ABI'ye uyduğunu doğrular (eklenti yüklenirken çağrılır).
+    /// Compiles the module and checks that it follows the ABI (called when a plugin is uploaded).
     pub fn validate(&self, wasm: &[u8], limits: &Limits) -> Result<(), PluginError> {
         self.module(wasm, limits).map(drop)
     }
@@ -110,13 +111,13 @@ impl Runtime {
             (None, None) => return Err(PluginError::NotCached),
             (None, Some(wasm)) => {
                 if wasm.len() > MAX_WASM_BYTES {
-                    return Err(PluginError::Invalid("modül en çok 8 MB olabilir".into()));
+                    return Err(PluginError::Invalid("module can be at most 8 MB".into()));
                 }
                 if digest(wasm) != *key {
-                    return Err(PluginError::Invalid("modül özeti tutmuyor".into()));
+                    return Err(PluginError::Invalid("module digest does not match".into()));
                 }
                 let m = Module::new(&self.engine, wasm)
-                    .map_err(|e| PluginError::Invalid(format!("derlenemedi: {e}")))?;
+                    .map_err(|e| PluginError::Invalid(format!("failed to compile: {e}")))?;
                 if let Ok(mut c) = self.cache.lock() {
                     if c.len() >= CACHE_ENTRIES {
                         c.clear();
@@ -130,13 +131,13 @@ impl Runtime {
         Ok(module)
     }
 
-    /// Eklentiyi bir kez çalıştırır. Eşzamanlı (CPU'ya bağlı); async kodda `spawn_blocking` ile çağırın.
+    /// Runs the plugin once. Synchronous (CPU bound); call it via `spawn_blocking` in async code.
     pub fn call(&self, wasm: &[u8], limits: &Limits, input: &[u8]) -> Result<Output, PluginError> {
         self.call_with(&digest(wasm), Some(wasm), limits, input)
     }
 
-    /// Özetle çağırır; modül önbellekte yoksa ve `wasm` verilmediyse `NotCached` (baytları okuyup
-    /// yeniden çağırın).
+    /// Calls by digest; returns `NotCached` if the module is not cached and `wasm` was not given
+    /// (read the bytes and call again).
     pub fn call_with(
         &self,
         key: &[u8; 32],
@@ -194,16 +195,16 @@ impl Runtime {
             let instance = linker.instantiate(&mut store, &module)?;
             let mem = instance
                 .get_memory(&mut store, "memory")
-                .ok_or_else(|| wasmtime::format_err!("memory yok"))?;
+                .ok_or_else(|| wasmtime::format_err!("no memory export"))?;
             let alloc = instance.get_typed_func::<i32, i32>(&mut store, "qala_alloc")?;
             let handle = instance.get_typed_func::<(i32, i32), i64>(&mut store, "qala_handle")?;
-            let len = i32::try_from(input.len()).map_err(|_| wasmtime::format_err!("girdi"))?;
+            let len = i32::try_from(input.len()).map_err(|_| wasmtime::format_err!("input"))?;
             let ptr = alloc.call(&mut store, len)?;
             mem.write(&mut store, ptr as u32 as usize, input)?;
             let r = handle.call(&mut store, (ptr, len))? as u64;
             let (optr, olen) = ((r >> 32) as usize, (r & 0xffff_ffff) as usize);
             if olen > MAX_IO_BYTES {
-                return Ok(Err(PluginError::Output("çıktı 1 MB'ı aşıyor".into())));
+                return Ok(Err(PluginError::Output("output exceeds 1 MB".into())));
             }
             let mut out = vec![0; olen];
             mem.read(&store, optr, &mut out)?;
@@ -238,7 +239,7 @@ fn classify(e: &wasmtime::Error) -> PluginError {
     }
 }
 
-/// Modül yalnızca izinli içe aktarımları ister ve ABI dışa aktarımlarını verir.
+/// The module requests only allowed imports and provides the ABI exports.
 fn check_abi(m: &Module, log: bool) -> Result<(), PluginError> {
     let bad = |s: String| Err(PluginError::Invalid(s));
     for imp in m.imports() {
@@ -249,7 +250,7 @@ fn check_abi(m: &Module, log: bool) -> Result<(), PluginError> {
                 if sig(f.params()) == ["i32", "i32"] && f.results().len() == 0);
         if !ok {
             return bad(format!(
-                "izin verilmeyen içe aktarım {}.{} (yalnızca manifestte log = true ise qala.log)",
+                "import not allowed: {}.{} (only qala.log, if the manifest has log = true)",
                 imp.module(),
                 imp.name()
             ));
@@ -274,14 +275,14 @@ fn check_abi(m: &Module, log: bool) -> Result<(), PluginError> {
     }
     if seen != [true; 3] {
         return bad(
-            "ABI: memory, qala_alloc(i32)->i32 ve qala_handle(i32,i32)->i64 dışa aktarılmalı"
+            "ABI: memory, qala_alloc(i32)->i32 and qala_handle(i32,i32)->i64 must be exported"
                 .into(),
         );
     }
     Ok(())
 }
 
-/// Değer türlerinin kısa adları (ValType `PartialEq` değil).
+/// Short names of value types (ValType is not `PartialEq`).
 fn sig(it: impl Iterator<Item = ValType>) -> Vec<&'static str> {
     it.map(|t| match t {
         ValType::I32 => "i32",
@@ -305,7 +306,7 @@ mod tests {
         }
     }
 
-    /// Girdiyi olduğu gibi döner; `body` gövdenin sonuna eklenir.
+    /// Returns the input as is; `body` is appended to the function body.
     fn module(body: &str, imports: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(module
@@ -335,7 +336,7 @@ mod tests {
         let out = rt.call(&wasm, &limits(), br#"{"a":1}"#).unwrap();
         assert_eq!(out.bytes, br#"{"a":1}"#);
         assert_eq!(out.logs, [r#"{"a":1}"#]);
-        // log izni yoksa modül yüklenmez.
+        // Without the log permission the module is not loaded.
         let l = Limits {
             log: false,
             ..limits()

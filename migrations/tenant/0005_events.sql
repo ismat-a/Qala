@@ -1,13 +1,13 @@
--- Webhook olayları için işlem içi giden kutusu (outbox). Olay, işi yapan transaction'ın içinde
--- `qala.events`'e yazılır: iş geri alınırsa olay da yoktur, iş kalıcıysa olay da kalıcıdır.
--- Sunucu olayları buradan meta veritabanındaki teslim kuyruğuna taşır (`qala.events_take`
--- ile okur, kuyruğa yazdıktan sonra `qala.events_ack` ile siler); taşıma tekrarlanırsa teslim
--- kimliği aynı kalır, alıcı ikinci kopyayı almaz.
+-- Transactional outbox for webhook events. An event is written to `qala.events` inside the
+-- transaction doing the work: if the work rolls back the event is gone, if it commits so does
+-- the event. The server moves events from here to the delivery queue in the meta database (reads
+-- with `qala.events_take`, deletes with `qala.events_ack` after queueing); if the move repeats,
+-- the delivery id stays the same and the receiver does not get a second copy.
 --
--- Hazır olaylar tetikleyicilerle yazılır: `user.created` (auth.users), `storage.object.created`
--- ve `storage.object.deleted` (storage.objects). Proje sahibi kendi olayını `qala.emit` ile yazar
--- (sahibin SECURITY DEFINER fonksiyonundan ya da tetikleyicisinden); adı `app.` ile başlar,
--- böylece hazır olaylar taklit edilemez.
+-- Built-in events are written by triggers: `user.created` (auth.users), `storage.object.created`
+-- and `storage.object.deleted` (storage.objects). The project owner writes its own events with
+-- `qala.emit` (from the owner's SECURITY DEFINER function or trigger); their names start with
+-- `app.`, so built-in events cannot be forged.
 CREATE TABLE IF NOT EXISTS qala.events (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     event      text NOT NULL CHECK (event ~ '^[a-z][a-z0-9_.]{0,63}$'),
@@ -17,13 +17,14 @@ CREATE TABLE IF NOT EXISTS qala.events (
 CREATE INDEX IF NOT EXISTS events_created ON qala.events (created_at);
 REVOKE ALL ON qala.events FROM PUBLIC;
 
--- Webhook'u olmayan projede sahibin olayları taşınmaz; arada bir 7 günden eskiler silinir.
+-- In a project without webhooks the owner's events are not moved; now and then ones older than
+-- 7 days are deleted.
 CREATE OR REPLACE FUNCTION qala.emit(p_event text, p_data jsonb) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF p_event IS NULL OR p_event !~ '^app\.[a-z0-9_.]{1,60}$' THEN
-        RAISE EXCEPTION 'qala.emit: olay adı app. ile başlamalı (küçük harf, rakam, _ .)'
+        RAISE EXCEPTION 'qala.emit: event name must start with app. (lowercase letters, digits, _ .)'
             USING ERRCODE = '22023';
     END IF;
     INSERT INTO qala.events (event, data) VALUES (p_event, coalesce(p_data, '{}'::jsonb));
@@ -35,9 +36,10 @@ $$;
 REVOKE ALL ON FUNCTION qala.emit(text, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION qala.emit(text, jsonb) TO {owner};
 
--- Taşıyıcı: en eski olaylar. Sunucu bunu `anon` bağlamında çağırır (anon'un serbest SQL'i
--- yoktur; Veri API'si yalnızca `public` tablolarına yapılandırılmış sorgu gönderir).
--- Çok kopyada aynı olayı iki süreç birden alabilir; teslim kimliği aynı olduğu için zararsız.
+-- Mover: the oldest events. The server calls this as `anon` (anon has no free-form SQL; the
+-- Data API only sends structured queries to `public` tables).
+-- With several replicas two processes may take the same event; harmless, as the delivery id is
+-- the same.
 CREATE OR REPLACE FUNCTION qala.events_take(p_limit int)
 RETURNS TABLE (id uuid, event text, data jsonb, created_at timestamptz)
 LANGUAGE sql SECURITY DEFINER
@@ -88,7 +90,7 @@ END
 $$;
 REVOKE ALL ON FUNCTION qala.on_storage_object() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION qala.on_storage_object() TO {owner};
--- storage.objects proje sahibine ait: tetikleyiciyi sahibi bağlar.
+-- storage.objects belongs to the project owner, so the owner attaches the trigger.
 SET LOCAL ROLE {owner};
 DROP TRIGGER IF EXISTS qala_storage_object ON storage.objects;
 CREATE TRIGGER qala_storage_object AFTER INSERT OR DELETE ON storage.objects

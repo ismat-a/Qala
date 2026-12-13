@@ -1,69 +1,68 @@
-# Proje yedeği (Yedekleme v2)
+# Project backup (Backup v2)
 
-`qala backup` bir projeyi tek bir tutarlı anlık görüntüden dizine yazar ve yeni bir projeye geri
-yükler. `pg_dump` gerekmez: PostgreSQL 16 istemcisi PostgreSQL 19 sunucusunu dökemediği için Qala
-kendi mantıksal yedeğini alır (ikili `COPY`).
+`qala backup` writes a project to a directory from a single consistent snapshot and restores it into a new
+project. No `pg_dump` is needed: since the PostgreSQL 16 client cannot dump a PostgreSQL 19 server, Qala takes
+its own logical backup (binary `COPY`).
 
 ```sh
 qala backup create 42 --out /var/backups/qala/42-$(date +%F) --verify
-qala backup restore /var/backups/qala/42-2026-12-13 --as-project dukkan-geri
-qala backup drill 42          # yedek + geçici projeye geri yükleme + süreler, sonra silinir
+qala backup restore /var/backups/qala/42-2026-12-13 --as-project shop-restored
+qala backup drill 42          # backup + restore into a temporary project + timings, then deleted
 ```
 
-Storage dosyaları için `QALA_STORAGE_DIR` ortam değişkenini sunucunun Storage diziniyle aynı
-verin. Verilmezse yalnızca nesne kayıtları yedeklenir.
+For Storage files, set the `QALA_STORAGE_DIR` environment variable to the same value as the server's Storage
+directory. If it is not set, only the object records are backed up.
 
-## Neler alınır
+## What is included
 
-| Kapsam | İçerik |
+| Scope | Contents |
 | --- | --- |
-| Şema | `qala db push` geçmişi (tenant 0007'den beri kayıtlı); geri yüklemede sırayla yeniden oynatılır |
-| `auth.users` | kimlik, e-posta, parola özeti; kullanıcılar aynı parolayla girer |
-| Storage | `storage.buckets`, `storage.objects` ve `files/` altındaki dosyalar |
-| Formlar | `qala.forms`, `qala.form_submissions` |
-| `public` | tüm tablolar, yabancı anahtar sırasıyla |
+| Schema | `qala db push` history (recorded since tenant migration 0007); replayed in order on restore |
+| `auth.users` | id, email, password hash; users sign in with the same password |
+| Storage | `storage.buckets`, `storage.objects` and the files under `files/` |
+| Forms | `qala.forms`, `qala.form_submissions` |
+| `public` | all tables, in foreign key order |
 
-Hepsi tek bir `REPEATABLE READ READ ONLY` işlemde okunur; yedek bir ana karşılık gelir
-(`manifest.json` içinde `snapshot_at`). Yazma trafiği durdurulmaz.
+Everything is read in a single `REPEATABLE READ READ ONLY` transaction; the backup corresponds to one moment
+(`snapshot_at` in `manifest.json`). Write traffic is not stopped.
 
-Dizin yapısı:
+Directory layout:
 
 ```
-manifest.json     biçim, sürüm, proje, anlık görüntü zamanı, şema, tablo listesi (satır sayısı, --verify ile özet)
-data/0001.bin     tablo başına ikili COPY
-files/<uuid>      Storage dosyaları
+manifest.json     format, version, project, snapshot time, schema, table list (row counts, digest with --verify)
+data/0001.bin     binary COPY per table
+files/<uuid>      Storage files
 ```
 
-`manifest.json` en son ve atomik yazılır: manifest'i olmayan dizin yarım yedektir.
+`manifest.json` is written last and atomically: a directory without a manifest is an incomplete backup.
 
-## Neler alınmaz
+## What is not included
 
-Anahtarlar (pk/sk), JWT imza anahtarları, oturumlar ve yenileme jetonları, webhook'lar, CORS
-ayarları, MFA kayıtları, gizlilik talepleri ve olay kuyruğu yeni projede yoktur. Bunlar meta
-veritabanında ya da ana anahtarla şifreli tutulur; başka bir projeye taşınmaları güvenlik açığı
-olur. Geri yüklemeden sonra `qala keys create <yeni-id>` ile anahtar açın, webhook'ları yeniden tanımlayın.
+Keys (pk/sk), JWT signing keys, sessions and refresh tokens, webhooks, CORS settings, MFA records, privacy
+requests and the event queue do not exist in the new project. These live in the meta database or are encrypted
+with the master key; moving them to another project would be a security hole. After a restore, create keys with
+`qala keys create <new-id>` and define webhooks again.
 
-## Geri yükleme
+## Restore
 
-Geri yükleme her zaman **boş, yeni** bir projeye yapılır (`--as-project <slug>` projeyi açar ve
-kurar). Var olan projenin üzerine yazmak yoktur: eski hâline dönmek için yeni projeye yükleyip
-uygulamayı ona çevirin.
+A restore always goes into an **empty, new** project (`--as-project <slug>` creates and sets up the project).
+Overwriting an existing project is not supported: to roll back, restore into a new project and point the
+application at it.
 
-Tüm veri tek işlemde yüklenir. Satır sayısı ya da (`--verify` ile alınmışsa) tablo özeti tutmazsa
-işlem geri alınır, proje boş kalır; `qala project delete <id> --now` ile silip tekrar deneyin.
-Manifest'teki tablo ve kolon adları hedefte gerçekten var olmalı, dosya adları yalnızca
-`data/NNNN.bin` olabilir; elle değiştirilmiş yedek reddedilir. Kimlik sayaçları en büyük değerden
-devam eder.
+All data is loaded in one transaction. If a row count or (when taken with `--verify`) a table digest does not
+match, the transaction rolls back and the project stays empty; delete it with `qala project delete <id> --now`
+and try again. Table and column names in the manifest must really exist in the target, and file names can only
+be `data/NNNN.bin`; a hand-edited backup is rejected. Identity counters continue from the largest value.
 
-## Tatbikat (RPO / RTO)
+## Drill (RPO / RTO)
 
-`qala backup drill <id>` doğrulamalı yedek alır, `drill-<id>-<zaman>` projesine yükler ve JSON
-rapor basar: tablo ve satır sayısı, bayt, dosya, `backup_secs`, `restore_secs` (RTO'nun veri
-kısmı). RPO yedek aralığınızdır. `--keep` geçici projeyi incelemek için bırakır.
+`qala backup drill <id>` takes a verified backup, restores it into a `drill-<id>-<time>` project and prints a JSON
+report: table and row counts, bytes, files, `backup_secs`, `restore_secs` (the data part of RTO). RPO is your
+backup interval. `--keep` leaves the temporary project in place for inspection.
 
-## Zamanlama
+## Scheduling
 
-Qala yedekleri kendisi zamanlamaz. systemd örneği:
+Qala does not schedule backups itself. A systemd example:
 
 ```ini
 # /etc/systemd/system/qala-backup@.service
@@ -80,19 +79,18 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-`systemctl enable --now qala-backup@42.timer`. Eski yedekleri silmek için
-`find /var/backups/qala -maxdepth 1 -mtime +14 -exec rm -r {} +`. Tatbikatı ayda bir çalıştırın ve
-raporu saklayın.
+`systemctl enable --now qala-backup@42.timer`. To delete old backups:
+`find /var/backups/qala -maxdepth 1 -mtime +14 -exec rm -r {} +`. Run a drill once a month and keep the report.
 
-Yedek dizini şifrelenmez: diskte şifreli bir birimde tutun ya da makineden çıkarmadan önce
-şifreleyin (ör. `tar c DIR | age -r <alıcı> > yedek.tar.age`). Ana anahtar dosyası bu yedekte
-yoktur ve ayrıca yedeklenmelidir (bkz. [deploy.md](deploy.md)).
+The backup directory is not encrypted: keep it on an encrypted volume, or encrypt it before it leaves the
+machine (e.g. `tar c DIR | age -r <recipient> > backup.tar.age`). The master key file is not in this backup and
+must be backed up separately (see [deploy.md](deploy.md)).
 
-## Henüz yok
+## Not yet available
 
-- Yerleşik şifreleme ve sıkıştırma, S3 gibi uzak hedefe yükleme
-- Zamanlayıcı ve saklama politikası (yukarıdaki systemd / cron kullanımı)
-- Artımlı yedek ve zamana göre geri dönüş (PITR): bunlar küme düzeyindedir
-  (`pg_basebackup --incremental`, WAL arşivi) ve tek proje yedeğinin yerini değil, yanını tutar
-- 0007'den önce kurulmuş projelerin şeması geçmişte yoktur; bu projelerde önce şemayı bir kez
-  `qala db push` ile kaydedin
+- Built-in encryption and compression, upload to a remote target such as S3
+- Scheduler and retention policy (use systemd / cron as above)
+- Incremental backups and point-in-time recovery (PITR): these work at the cluster level
+  (`pg_basebackup --incremental`, WAL archiving) and complement single-project backups rather than replace them
+- Projects set up before migration 0007 have no schema history; for these, record the schema once with
+  `qala db push` first

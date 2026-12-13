@@ -1,5 +1,5 @@
-//! Proje kopyası: şema geçmişten kurulur, veri aktarılır; `--anonymize` kişisel veriyi
-//! tohumlu ve deterministik maskeler.
+//! Project branch: the schema is rebuilt from history and data is copied; `--anonymize` masks
+//! personal data deterministically with a seed.
 
 use qala_tenant::BranchOptions;
 use sqlx::PgConnection;
@@ -30,15 +30,15 @@ const SCHEMA: &str = "CREATE TABLE customers (
 
 async fn seed(db: &mut PgConnection) -> Uuid {
     let user: Uuid = sqlx::query_scalar(
-        "INSERT INTO auth.users (email, password_hash) VALUES ('ayse@ornek.com', 'h') RETURNING id",
+        "INSERT INTO auth.users (email, password_hash) VALUES ('a@example.com', 'h') RETURNING id",
     )
     .fetch_one(&mut *db)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO customers (user_id, email, ad_soyad, telefon, ip, city, notes, score) VALUES
-           ($1, 'ayse@ornek.com', 'Ayşe Yılmaz', '+905551112233', '10.0.0.1', 'Bakü', 'özel not', 7),
-           (NULL, 'mehmet@ornek.com', NULL, NULL, NULL, 'İzmir', NULL, 3)",
+           ($1, 'alice@example.com', 'Alice Lee', '+905551112233', '10.0.0.1', 'Baku', 'secret', 7),
+           (NULL, 'bob@example.com', NULL, NULL, NULL, 'Izmir', NULL, 3)",
     )
     .bind(user)
     .execute(&mut *db)
@@ -48,7 +48,7 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         .execute(&mut *db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO storage.buckets (id, public) VALUES ('belge', true)")
+    sqlx::query("INSERT INTO storage.buckets (id, public) VALUES ('docs', true)")
         .execute(&mut *db)
         .await
         .unwrap();
@@ -102,10 +102,10 @@ async fn branch_copies_schema_and_data() {
             .fetch_one(&mut d)
             .await
             .unwrap();
-    assert_eq!(u, (user, "ayse@ornek.com".into(), "h".into()));
-    // Sayaçlar devam eder; RLS ve yorumlar geçmişten kuruldu.
+    assert_eq!(u, (user, "a@example.com".into(), "h".into()));
+    // Sequences continue; RLS and comments were rebuilt from history.
     let next: i64 =
-        sqlx::query_scalar("INSERT INTO customers (email) VALUES ('yeni@ornek.com') RETURNING id")
+        sqlx::query_scalar("INSERT INTO customers (email) VALUES ('new@example.com') RETURNING id")
             .fetch_one(&mut d)
             .await
             .unwrap();
@@ -122,19 +122,19 @@ async fn branch_copies_schema_and_data() {
             .await
             .unwrap();
     assert!(rls);
-    let bucket: bool = sqlx::query_scalar("SELECT public FROM storage.buckets WHERE id = 'belge'")
+    let bucket: bool = sqlx::query_scalar("SELECT public FROM storage.buckets WHERE id = 'docs'")
         .fetch_one(&mut d)
         .await
         .unwrap();
     assert!(bucket);
-    // Kopyalama sırasında tetiklenen olaylar hedefte kalmaz.
+    // Events fired during the copy are not left in the target.
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM qala.events")
         .fetch_one(&mut d)
         .await
         .unwrap();
     assert_eq!(events, 0);
 
-    // Hedef artık boş değil: ikinci kopya reddedilir.
+    // The target is no longer empty: a second branch is rejected.
     assert!(st.prov.branch_into(src, dst, &opts).await.is_err());
 }
 
@@ -148,7 +148,7 @@ async fn anonymized_branch_masks_personal_data_deterministically() {
     let user = seed(&mut st.db(src).await).await;
     let opts = BranchOptions {
         anonymize: true,
-        seed: "tohum".into(),
+        seed: "seed".into(),
     };
     let copied = st.prov.branch_into(src, a, &opts).await.unwrap();
     st.prov.branch_into(src, b, &opts).await.unwrap();
@@ -162,31 +162,31 @@ async fn anonymized_branch_masks_personal_data_deterministically() {
     let (mut s, mut da, mut db) = (st.db(src).await, st.db(a).await, st.db(b).await);
     let orig = customers(&mut s).await;
     let got = customers(&mut da).await;
-    assert_eq!(got, customers(&mut db).await, "aynı tohum aynı sonuç");
+    assert_eq!(got, customers(&mut db).await, "same seed, same result");
     assert_eq!(got.len(), 2);
     let (r, o) = (&got[0], &orig[0]);
     assert_eq!(
         (r.0, r.1, r.6.as_deref(), r.8),
-        (o.0, Some(user), Some("Bakü"), Some(7))
+        (o.0, Some(user), Some("Baku"), Some(7))
     );
     assert!(
         r.2.starts_with('u') && r.2.ends_with("@example.invalid"),
         "{}",
         r.2
     );
-    assert!(r.3.as_deref().unwrap().starts_with("Kişi "));
+    assert!(r.3.as_deref().unwrap().starts_with("Person "));
     let tel = r.4.as_deref().unwrap();
     assert!(tel.starts_with("+90") && tel.len() == 13, "{tel}");
-    assert_eq!(r.5, None, "ip silinir");
+    assert_eq!(r.5, None, "ip is removed");
     assert_eq!(r.7.as_deref().unwrap().len(), 16);
-    // NULL NULL kalır; gerçek değerler hedefte hiçbir yerde yok.
+    // NULL stays NULL; the real values appear nowhere in the target.
     assert_eq!(
         (got[1].3.clone(), got[1].4.clone(), got[1].7.clone()),
         (None, None, None)
     );
     let leaked: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM customers c
-         WHERE c::text ~ '(ayse|mehmet|Ayşe|5551112233|özel not|10\\.0\\.0\\.1)'",
+         WHERE c::text ~ '(alice|bob|Alice|5551112233|secret|10\\.0\\.0\\.1)'",
     )
     .fetch_one(&mut da)
     .await
@@ -206,10 +206,10 @@ async fn anonymized_branch_masks_personal_data_deterministically() {
         .unwrap();
     assert_eq!(orders, 3);
 
-    // Başka tohum başka sonuç.
+    // A different seed gives a different result.
     let other = BranchOptions {
         anonymize: true,
-        seed: "baska".into(),
+        seed: "other".into(),
     };
     st.prov.branch_into(src, c, &other).await.unwrap();
     let got_c = customers(&mut st.db(c).await).await;

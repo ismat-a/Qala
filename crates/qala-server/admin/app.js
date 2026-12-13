@@ -1,4 +1,4 @@
-// Qala yönetim paneli. Veri her zaman textContent ile yazılır; HTML olarak yorumlanmaz.
+// Qala admin panel. Data is always written via textContent; it is never interpreted as HTML.
 "use strict";
 
 const base = location.pathname.replace(/\/admin\/?$/, "");
@@ -39,8 +39,8 @@ async function api(path, opts = {}) {
     cache: "no-store",
   });
   if (r.status === 401 || r.status === 403) {
-    logout("Anahtar geçersiz ya da gizli anahtar değil.");
-    throw new Error("yetki yok");
+    logout("The key is invalid or is not a secret key.");
+    throw new Error("unauthorized");
   }
   const text = await r.text();
   const body = text ? JSON.parse(text) : null;
@@ -64,7 +64,7 @@ function download(name, data) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-// --- Genel -------------------------------------------------------------------------------
+// --- Overview ----------------------------------------------------------------------------
 async function overview() {
   const o = await api("/admin/overview");
   $("project").textContent = `${o.project.slug || ""} (#${o.project.id})`;
@@ -72,36 +72,36 @@ async function overview() {
   for (const u of o.usage) totals[u.metric] = (totals[u.metric] || 0) + u.count;
   show(
     h("div", { class: "cards" },
-      h("div", { class: "card" }, h("b", {}, o.users), "kullanıcı"),
-      h("div", { class: "card" }, h("b", {}, o.tables.length), "tablo"),
-      ...Object.entries(totals).map(([m, c]) => h("div", { class: "card" }, h("b", {}, c), `${m} (7 gün)`)),
+      h("div", { class: "card" }, h("b", {}, o.users), "users"),
+      h("div", { class: "card" }, h("b", {}, o.tables.length), "tables"),
+      ...Object.entries(totals).map(([m, c]) => h("div", { class: "card" }, h("b", {}, c), `${m} (7 days)`)),
     ),
-    h("h2", {}, "Ayarlar"),
+    h("h2", {}, "Settings"),
     h("table", {},
-      h("tr", {}, h("th", {}, "MCP yazma araçları"), h("td", {}, o.project.mcp_writes ? "açık" : "kapalı")),
+      h("tr", {}, h("th", {}, "MCP write tools"), h("td", {}, o.project.mcp_writes ? "on" : "off")),
       h("tr", {}, h("th", {}, "Passkey"), h("td", {}, o.project.passkeys
-        ? `${o.project.passkeys.rp_id} (${o.project.passkeys.origins.join(", ")})` : "kapalı")),
+        ? `${o.project.passkeys.rp_id} (${o.project.passkeys.origins.join(", ")})` : "off")),
     ),
-    h("p", { class: "muted" }, "Ayarlar CLI ile değişir: qala project mcp-writes, qala project passkeys."),
-    h("h2", {}, "Webhook'lar"),
+    h("p", { class: "muted" }, "Settings are changed with the CLI: qala project mcp-writes, qala project passkeys."),
+    h("h2", {}, "Webhooks"),
     o.webhooks.length
-      ? h("table", {}, h("tr", {}, h("th", {}, "Adres"), h("th", {}, "Olaylar"), h("th", {}, "Durum")),
+      ? h("table", {}, h("tr", {}, h("th", {}, "URL"), h("th", {}, "Events"), h("th", {}, "Status")),
           o.webhooks.map((w) => h("tr", {}, h("td", {}, w.url), h("td", {}, w.events.join(", ")),
-            h("td", { class: w.enabled ? "ok" : "error" }, w.enabled ? "açık" : `kapalı (${w.failures} hata)`))))
-      : h("p", { class: "muted" }, "Webhook yok."),
+            h("td", { class: w.enabled ? "ok" : "error" }, w.enabled ? "on" : `off (${w.failures} failures)`))))
+      : h("p", { class: "muted" }, "No webhooks."),
   );
 }
 
-// --- Tablolar ----------------------------------------------------------------------------
+// --- Tables ------------------------------------------------------------------------------
 async function tables() {
   const o = await api("/admin/overview");
   show(
     h("table", {},
-      h("tr", {}, h("th", {}, "Tablo"), h("th", {}, "Satır (tahmini)"), h("th", {}, "Boyut"), h("th", {}, "Data API")),
+      h("tr", {}, h("th", {}, "Table"), h("th", {}, "Rows (estimate)"), h("th", {}, "Size"), h("th", {}, "Data API")),
       o.tables.map((t) => h("tr", {},
         h("td", {}, t.api_exposed ? h("button", { onclick: () => rows(t.name, 0).catch(fail) }, t.name) : t.name),
         h("td", {}, t.rows_estimate), h("td", {}, fmtBytes(t.size_bytes)),
-        h("td", { class: t.api_exposed ? "ok" : "muted" }, t.api_exposed ? "açık" : "kapalı (RLS + FORCE RLS yok)")))),
+        h("td", { class: t.api_exposed ? "ok" : "muted" }, t.api_exposed ? "on" : "off (no RLS + FORCE RLS)")))),
   );
 }
 
@@ -111,63 +111,63 @@ async function rows(table, offset) {
   const cols = data.length ? Object.keys(data[0]) : [];
   show(
     h("div", { class: "bar" },
-      h("button", { onclick: () => tables().catch(fail) }, "← Tablolar"),
+      h("button", { onclick: () => tables().catch(fail) }, "← Tables"),
       h("strong", {}, table),
       h("span", { class: "muted" }, `${offset + 1}–${offset + data.length}`),
-      offset > 0 && h("button", { onclick: () => rows(table, Math.max(0, offset - limit)).catch(fail) }, "Önceki"),
-      data.length === limit && h("button", { onclick: () => rows(table, offset + limit).catch(fail) }, "Sonraki"),
+      offset > 0 && h("button", { onclick: () => rows(table, Math.max(0, offset - limit)).catch(fail) }, "Previous"),
+      data.length === limit && h("button", { onclick: () => rows(table, offset + limit).catch(fail) }, "Next"),
     ),
     data.length
       ? h("table", {}, h("tr", {}, cols.map((c) => h("th", {}, c))),
           data.map((r) => h("tr", {}, cols.map((c) => h("td", {}, cell(r[c]))))))
-      : h("p", { class: "muted" }, "Satır yok."),
+      : h("p", { class: "muted" }, "No rows."),
   );
 }
 
-// --- Kullanıcılar --------------------------------------------------------------------------
+// --- Users -------------------------------------------------------------------------------
 async function users(search = "", offset = 0) {
   const limit = 50;
   const q = new URLSearchParams({ limit, offset });
   if (search) q.set("search", search);
   const d = await api(`/admin/users?${q}`);
-  const input = h("input", { type: "search", placeholder: "e-posta ara", value: search });
+  const input = h("input", { type: "search", placeholder: "search email", value: search });
   show(
     h("form", { class: "bar", onsubmit: (e) => { e.preventDefault(); users(input.value.trim(), 0).catch(fail); } },
-      input, h("button", { type: "submit" }, "Ara"), h("span", { class: "muted" }, `${d.total} kullanıcı`),
-      offset > 0 && h("button", { type: "button", onclick: () => users(search, Math.max(0, offset - limit)).catch(fail) }, "Önceki"),
-      offset + d.users.length < d.total && h("button", { type: "button", onclick: () => users(search, offset + limit).catch(fail) }, "Sonraki"),
+      input, h("button", { type: "submit" }, "Search"), h("span", { class: "muted" }, `${d.total} users`),
+      offset > 0 && h("button", { type: "button", onclick: () => users(search, Math.max(0, offset - limit)).catch(fail) }, "Previous"),
+      offset + d.users.length < d.total && h("button", { type: "button", onclick: () => users(search, offset + limit).catch(fail) }, "Next"),
     ),
     h("table", {},
-      h("tr", {}, h("th", {}, "E-posta"), h("th", {}, "Kimlik"), h("th", {}, "Kayıt"), h("th", {}, "")),
+      h("tr", {}, h("th", {}, "Email"), h("th", {}, "ID"), h("th", {}, "Signed up"), h("th", {}, "")),
       d.users.map((u) => h("tr", {},
         h("td", {}, u.email), h("td", {}, h("code", {}, u.id)), h("td", {}, u.created_at),
         h("td", {},
-          h("button", { onclick: () => api(`/auth/admin/users/${u.id}/export`).then((x) => download(`${u.id}.json`, x)).catch(fail) }, "Dışa aktar"),
+          h("button", { onclick: () => api(`/auth/admin/users/${u.id}/export`).then((x) => download(`${u.id}.json`, x)).catch(fail) }, "Export"),
           " ",
-          h("button", { class: "danger", onclick: () => removeUser(u, search, offset) }, "Sil"))))),
+          h("button", { class: "danger", onclick: () => removeUser(u, search, offset) }, "Delete"))))),
   );
 }
 
 async function removeUser(u, search, offset) {
-  const typed = prompt(`${u.email} ve bütün verisi kalıcı olarak silinecek. Onaylamak için e-postayı yazın:`);
+  const typed = prompt(`${u.email} and all of its data will be permanently deleted. Type the email to confirm:`);
   if (typed === null) return;
-  if (typed.trim().toLowerCase() !== u.email.toLowerCase()) { alert("E-posta uyuşmadı; silinmedi."); return; }
+  if (typed.trim().toLowerCase() !== u.email.toLowerCase()) { alert("Email did not match; nothing was deleted."); return; }
   try {
     await api(`/auth/admin/users/${u.id}`, { method: "DELETE" });
     await users(search, offset);
   } catch (e) { fail(e); }
 }
 
-// --- Formlar -------------------------------------------------------------------------------
+// --- Forms -------------------------------------------------------------------------------
 async function forms() {
   const list = await api("/forms");
   show(list.length
-    ? h("table", {}, h("tr", {}, h("th", {}, "Form"), h("th", {}, "Alanlar"), h("th", {}, "Durum")),
+    ? h("table", {}, h("tr", {}, h("th", {}, "Form"), h("th", {}, "Fields"), h("th", {}, "Status")),
         list.map((f) => h("tr", {},
           h("td", {}, h("button", { onclick: () => inbox(f.name, false).catch(fail) }, f.name)),
           h("td", {}, Array.isArray(f.fields) ? f.fields.map((x) => x.name).join(", ") : ""),
-          h("td", {}, f.enabled ? "açık" : "kapalı"))))
-    : h("p", { class: "muted" }, "Form yok."));
+          h("td", {}, f.enabled ? "on" : "off"))))
+    : h("p", { class: "muted" }, "No forms."));
 }
 
 async function inbox(form, spam) {
@@ -175,29 +175,29 @@ async function inbox(form, spam) {
   const items = d.submissions || d;
   show(
     h("div", { class: "bar" },
-      h("button", { onclick: () => forms().catch(fail) }, "← Formlar"),
+      h("button", { onclick: () => forms().catch(fail) }, "← Forms"),
       h("strong", {}, form),
-      h("button", { class: spam ? "" : "active", onclick: () => inbox(form, false).catch(fail) }, "Gelen"),
+      h("button", { class: spam ? "" : "active", onclick: () => inbox(form, false).catch(fail) }, "Inbox"),
       h("button", { class: spam ? "active" : "", onclick: () => inbox(form, true).catch(fail) }, "Spam"),
     ),
     items.length
-      ? h("table", {}, h("tr", {}, h("th", {}, "Zaman"), h("th", {}, "Veri"), h("th", {}, "")),
+      ? h("table", {}, h("tr", {}, h("th", {}, "Time"), h("th", {}, "Data"), h("th", {}, "")),
           items.map((s) => h("tr", {}, h("td", {}, s.created_at), h("td", {}, cell(s.data)),
             h("td", {}, h("button", { class: "danger", onclick: async () => {
-              if (!confirm("Gönderim silinsin mi?")) return;
+              if (!confirm("Delete this submission?")) return;
               try { await api(`/forms/${encodeURIComponent(form)}/submissions/${s.id}`, { method: "DELETE" }); await inbox(form, spam); }
               catch (e) { fail(e); }
-            } }, "Sil")))))
-      : h("p", { class: "muted" }, "Gönderim yok."),
+            } }, "Delete")))))
+      : h("p", { class: "muted" }, "No submissions."),
   );
 }
 
-// --- Gezinme -------------------------------------------------------------------------------
+// --- Navigation --------------------------------------------------------------------------
 const tabs = { overview, tables, users: () => users(), forms };
 
 function select(tab) {
   for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("active", b.dataset.tab === tab);
-  show(h("p", { class: "muted" }, "Yükleniyor…"));
+  show(h("p", { class: "muted" }, "Loading…"));
   tabs[tab]().catch(fail);
 }
 
@@ -224,7 +224,7 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     const k = $("key").value.trim();
     $("key").value = "";
-    if (!k.startsWith("qala_sk_")) { $("login-error").textContent = "Gizli anahtar qala_sk_ ile başlar."; return; }
+    if (!k.startsWith("qala_sk_")) { $("login-error").textContent = "A secret key starts with qala_sk_."; return; }
     sessionStorage.setItem(KEY, k);
     enter();
   });

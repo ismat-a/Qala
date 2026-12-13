@@ -5,47 +5,47 @@ use crate::password::PasswordError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error("geçersiz e-posta")]
+    #[error("invalid email")]
     InvalidEmail,
     #[error(transparent)]
     WeakPassword(#[from] PasswordError),
-    /// Kullanıcı yok veya parola yanlış: ikisi ayırt edilmez.
-    #[error("e-posta veya parola yanlış")]
+    /// Unknown user or wrong password: the two are not distinguished.
+    #[error("wrong email or password")]
     InvalidCredentials,
-    #[error("geçersiz token")]
+    #[error("invalid token")]
     InvalidToken,
-    #[error("geçersiz API anahtarı")]
+    #[error("invalid API key")]
     InvalidApiKey,
-    #[error("e-posta kullanılıyor")]
+    #[error("email already in use")]
     EmailTaken,
-    /// Aynı e-posta için çok fazla başarısız giriş.
-    #[error("çok fazla başarısız giriş")]
+    /// Too many failed sign-ins for the same email.
+    #[error("too many failed sign-ins")]
     TooManyAttempts { retry_after_secs: u32 },
-    /// TOTP / kurtarma kodu yanlış ya da daha önce kullanılmış.
-    #[error("doğrulama kodu geçersiz")]
+    /// TOTP / recovery code is wrong or was already used.
+    #[error("invalid verification code")]
     InvalidMfaCode,
-    #[error("TOTP zaten açık")]
+    #[error("TOTP is already enabled")]
     MfaAlreadyEnabled,
-    #[error("onay bekleyen TOTP kaydı yok")]
+    #[error("no TOTP enrollment awaiting confirmation")]
     MfaNotPending,
-    #[error("TOTP açık değil")]
+    #[error("TOTP is not enabled")]
     MfaNotEnabled,
-    #[error("kullanıcı yok")]
+    #[error("user not found")]
     UserNotFound,
-    #[error("passkey bu projede açık değil")]
+    #[error("passkeys are not enabled for this project")]
     PasskeysDisabled,
-    /// WebAuthn yanıtı bozuk ya da doğrulanmadı.
-    #[error("passkey reddedildi: {0}")]
+    /// The WebAuthn response is malformed or failed verification.
+    #[error("passkey rejected: {0}")]
     PasskeyRejected(&'static str),
-    /// Kimlik bilgisi zaten kayıtlı ya da kullanıcı sınırı dolu.
-    #[error("passkey eklenemedi")]
+    /// The credential is already registered or the per-user limit is reached.
+    #[error("could not add passkey")]
     PasskeyExists,
-    #[error("passkey yok")]
+    #[error("passkey not found")]
     PasskeyNotFound,
-    /// Argon2 kuyruğu dolu.
-    #[error("parola işleyicisi meşgul")]
+    /// The Argon2 queue is full.
+    #[error("password hasher is busy")]
     Busy,
-    #[error("iç hata: {0}")]
+    #[error("internal error: {0}")]
     Internal(&'static str),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
@@ -62,23 +62,25 @@ impl From<sqlx::Error> for AuthError {
 impl From<AuthError> for ApiError {
     fn from(e: AuthError) -> Self {
         match e {
-            AuthError::InvalidEmail => ApiError::Unprocessable("geçersiz e-posta adresi".into()),
+            AuthError::InvalidEmail => ApiError::Unprocessable("invalid email address".into()),
             AuthError::WeakPassword(p) => ApiError::Unprocessable(p.to_string().into()),
             AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::InvalidApiKey => {
                 ApiError::Unauthorized
             }
             AuthError::EmailTaken | AuthError::MfaAlreadyEnabled => ApiError::Conflict,
-            AuthError::InvalidMfaCode => ApiError::Unprocessable("doğrulama kodu geçersiz".into()),
-            AuthError::MfaNotPending => {
-                ApiError::Unprocessable("onay bekleyen TOTP kaydı yok".into())
+            AuthError::InvalidMfaCode => {
+                ApiError::Unprocessable("invalid verification code".into())
             }
-            AuthError::MfaNotEnabled => ApiError::Unprocessable("TOTP açık değil".into()),
+            AuthError::MfaNotPending => {
+                ApiError::Unprocessable("no TOTP enrollment awaiting confirmation".into())
+            }
+            AuthError::MfaNotEnabled => ApiError::Unprocessable("TOTP is not enabled".into()),
             AuthError::UserNotFound | AuthError::PasskeyNotFound => ApiError::NotFound,
             AuthError::PasskeysDisabled => {
-                ApiError::Unprocessable("passkey bu projede açık değil".into())
+                ApiError::Unprocessable("passkeys are not enabled for this project".into())
             }
             AuthError::PasskeyRejected(m) => {
-                ApiError::Unprocessable(format!("passkey reddedildi: {m}").into())
+                ApiError::Unprocessable(format!("passkey rejected: {m}").into())
             }
             AuthError::PasskeyExists => ApiError::Conflict,
             AuthError::TooManyAttempts { retry_after_secs } => {

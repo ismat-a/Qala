@@ -1,5 +1,5 @@
-//! Uçtan uca kimlik doğrulama: gerçek proje veritabanı, HTTP router üzerinden.
-//! Kayıt / giriş / kullanıcı, API anahtarı, projeler arası token, RLS ve parola özetinin gizliliği.
+//! End-to-end authentication: a real project database, through the HTTP router.
+//! Signup / login / user, API keys, cross-project tokens, RLS and password hash secrecy.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +22,10 @@ use tower::ServiceExt;
 
 use crate::support::{TestMeta, admin_or_skip, mgmt_options, next_project_id};
 
-/// Testlerde sunucunun tek dosya sınırı.
+/// The server's per-file limit in tests.
 pub(crate) const STORAGE_MAX_BYTES: u64 = 64 * 1024;
 
-pub(crate) const PW: &str = "uzun ve akılda kalan parola";
+pub(crate) const PW: &str = "a long and memorable password";
 
 pub(crate) async fn call(
     app: &Router,
@@ -57,7 +57,7 @@ pub(crate) async fn call(
     )
 }
 
-/// Gerçek veritabanında provision edilmiş projeler + HTTP router.
+/// Projects provisioned in a real database + the HTTP router.
 pub(crate) struct Stack {
     pub admin: PgConnectOptions,
     pub meta: TestMeta,
@@ -66,7 +66,7 @@ pub(crate) struct Stack {
     pub auth: Arc<Auth>,
     pub app: Router,
     pub projects: Vec<ProjectId>,
-    /// Storage dosyalarının dizini (geçici, teste özel).
+    /// Directory for storage files (temporary, per test).
     pub storage_dir: std::path::PathBuf,
 }
 
@@ -151,8 +151,8 @@ async fn signup_login_user_and_isolation() {
     let pa = |p: &str| format!("/p/{}/v1/auth/{p}", a.get());
     let pb = |p: &str| format!("/p/{}/v1/auth/{p}", b.get());
 
-    // API anahtarı: yok, başka projenin, uydurma
-    let creds = json!({"email": "ali@ornek.com", "password": PW});
+    // API key: missing, another project's, made up
+    let creds = json!({"email": "alice@example.com", "password": PW});
     assert_eq!(
         call(app, "POST", &pa("signup"), "", None, creds.clone())
             .await
@@ -173,21 +173,25 @@ async fn signup_login_user_and_isolation() {
         StatusCode::UNAUTHORIZED
     );
 
-    // Kayıt: zayıf parola, bozuk gövde, başarı, aynı e-posta (büyük/küçük harf farkıyla)
-    let weak = json!({"email": "ali@ornek.com", "password": "kısa"});
+    // Signup: weak password, malformed body, success, same email (differing only in case)
+    let weak = json!({"email": "alice@example.com", "password": "short"});
     let (s, body) = call(app, "POST", &pa("signup"), key_a, None, weak).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"]["code"], "unprocessable");
-    // Kara liste: uzun ama tahmin edilebilir, ya da e-postanın kendisi
-    for pw in ["passwordpassword1", "ali@ornek.com12345", "123456789012345"] {
-        let common = json!({"email": "ali@ornek.com", "password": pw});
+    // Blocklist: long but guessable, or the email itself
+    for pw in [
+        "passwordpassword1",
+        "alice@example.com12345",
+        "123456789012345",
+    ] {
+        let common = json!({"email": "alice@example.com", "password": pw});
         let (s, body) = call(app, "POST", &pa("signup"), key_a, None, common).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{pw}");
         assert!(
             body["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("yaygın"),
+                .contains("too common"),
             "{pw}"
         );
     }
@@ -197,18 +201,18 @@ async fn signup_login_user_and_isolation() {
             .0,
         StatusCode::BAD_REQUEST
     );
-    let (s, ali) = call(app, "POST", &pa("signup"), key_a, None, creds.clone()).await;
-    assert_eq!(s, StatusCode::CREATED, "{ali}");
-    let dup = json!({"email": "ALI@ornek.com", "password": PW});
+    let (s, alice) = call(app, "POST", &pa("signup"), key_a, None, creds.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{alice}");
+    let dup = json!({"email": "ALICE@example.com", "password": PW});
     assert_eq!(
         call(app, "POST", &pa("signup"), key_a, None, dup).await.0,
         StatusCode::CONFLICT
     );
-    let veli = json!({"email": "veli@ornek.com", "password": PW});
-    let (s, veli) = call(app, "POST", &pa("signup"), key_a, None, veli).await;
+    let bob = json!({"email": "bob@example.com", "password": PW});
+    let (s, bob) = call(app, "POST", &pa("signup"), key_a, None, bob).await;
     assert_eq!(s, StatusCode::CREATED);
 
-    // Giriş: grant_type zorunlu; yanlış parola ve olmayan kullanıcı aynı yanıtı alır
+    // Login: grant_type is required; a wrong password and a missing user get the same response
     let token = |q: &str| format!("{}?grant_type={q}", pa("token"));
     assert_eq!(
         call(app, "POST", &pa("token"), key_a, None, creds.clone())
@@ -216,8 +220,8 @@ async fn signup_login_user_and_isolation() {
             .0,
         StatusCode::BAD_REQUEST
     );
-    let wrong = json!({"email": "ali@ornek.com", "password": "yanlış ama uzun bir parola"});
-    let ghost = json!({"email": "yok@ornek.com", "password": PW});
+    let wrong = json!({"email": "alice@example.com", "password": "a wrong but long password"});
+    let ghost = json!({"email": "nobody@example.com", "password": PW});
     let (s1, b1) = call(app, "POST", &token("password"), key_a, None, wrong).await;
     let (s2, b2) = call(app, "POST", &token("password"), key_a, None, ghost).await;
     assert_eq!(
@@ -227,16 +231,16 @@ async fn signup_login_user_and_isolation() {
     assert_eq!(b1["error"]["code"], b2["error"]["code"]);
     let (s, login) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(login["user"]["id"], ali["user"]["id"]);
+    assert_eq!(login["user"]["id"], alice["user"]["id"]);
     assert_eq!(login["expires_in"], 900);
-    // Giriş sınırı: 5 yanlış denemeden sonra doğru parola da 429 alır; başka e-posta etkilenmez.
-    let bad = json!({"email": "veli@ornek.com", "password": "yanlış ama uzun bir parola"});
+    // Login limit: after 5 wrong attempts even the right password gets 429; other emails are fine.
+    let bad = json!({"email": "bob@example.com", "password": "a wrong but long password"});
     for _ in 0..5 {
         let r = call(app, "POST", &token("password"), key_a, None, bad.clone()).await;
         assert_eq!(r.0, StatusCode::UNAUTHORIZED);
     }
-    let good_veli = json!({"email": "VELI@ornek.com", "password": PW});
-    let (s, body) = call(app, "POST", &token("password"), key_a, None, good_veli).await;
+    let good_bob = json!({"email": "BOB@example.com", "password": PW});
+    let (s, body) = call(app, "POST", &token("password"), key_a, None, good_bob).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(
         call(app, "POST", &token("password"), key_a, None, creds.clone())
@@ -245,14 +249,15 @@ async fn signup_login_user_and_isolation() {
         StatusCode::OK
     );
 
-    // Refresh: her kullanımda döner; eski token'ı tekrar sunmak tüm aileyi (kullanıcının tokenlarını) kapatır.
+    // Refresh: rotates on every use; replaying an old token revokes the whole family (the user's
+    // tokens).
     let rt0 = login["refresh_token"].as_str().unwrap();
     let by = |rt: &str| json!({"refresh_token": rt});
     let (s, r1) = call(app, "POST", &token("refresh_token"), key_a, None, by(rt0)).await;
     assert_eq!(s, StatusCode::OK, "{r1}");
     let rt1 = r1["refresh_token"].as_str().unwrap();
     assert_ne!(rt0, rt1);
-    assert_eq!(r1["user"]["id"], ali["user"]["id"]);
+    assert_eq!(r1["user"]["id"], alice["user"]["id"]);
     let (s, _) = call(
         app,
         "GET",
@@ -263,8 +268,8 @@ async fn signup_login_user_and_isolation() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    // Tolerans penceresi (30 sn) içindeki tekrar istemcinin yeniden denemesi sayılır: aynı oturumda
-    // yeni çift döner, kaybolan yanıttaki halef (rt1) geçersizleşir, oturumlar sürer.
+    // A replay within the grace window (30 s) counts as a client retry: a new pair is returned in
+    // the same session, the successor from the lost response (rt1) is invalidated, sessions live.
     let (s, r1b) = call(app, "POST", &token("refresh_token"), key_a, None, by(rt0)).await;
     assert_eq!(s, StatusCode::OK, "{r1b}");
     assert_eq!(r1b["session_id"], r1["session_id"]);
@@ -295,7 +300,7 @@ async fn signup_login_user_and_isolation() {
     meta.close().await.unwrap();
     let (s, _) = call(app, "POST", &token("refresh_token"), key_a, None, by(rt0)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // pencere dışında yeniden kullanım: o an açık access token da düşer
+    // reuse outside the window: the currently open access token is revoked too
     let (s, _) = call(
         app,
         "GET",
@@ -308,7 +313,7 @@ async fn signup_login_user_and_isolation() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _) = call(app, "POST", &token("refresh_token"), key_a, None, by(rt1b)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // B projesinde A'nın refresh token'ı geçmez
+    // A's refresh token is not valid in project B
     let (_, again) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     let rt2 = again["refresh_token"].as_str().unwrap();
     let (s, _) = call(
@@ -324,37 +329,45 @@ async fn signup_login_user_and_isolation() {
     let access2 = again["access_token"].as_str().unwrap();
     let (s, _) = call(app, "GET", &pa("user"), key_a, Some(access2), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
-    // Çıkış: 204, sonra token işe yaramaz; bilinmeyen token da 204 (varlık sızmaz)
+    // Logout: 204, then the token is useless; an unknown token also gets 204 (no existence leak)
     let (s, _) = call(app, "POST", &pa("logout"), key_a, None, by(rt2)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    let (s, _) = call(app, "POST", &pa("logout"), key_a, None, by("qala_rt_yok")).await;
+    let (s, _) = call(
+        app,
+        "POST",
+        &pa("logout"),
+        key_a,
+        None,
+        by("qala_rt_missing"),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = call(app, "POST", &token("refresh_token"), key_a, None, by(rt2)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // çıkıştan önce verilmiş access token da hemen düşer (`tv` sürümü arttı)
+    // an access token issued before logout is revoked at once too (`tv` version was bumped)
     let (s, _) = call(app, "GET", &pa("user"), key_a, Some(access2), Value::Null).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (_, login) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
-    let t_ali = login["access_token"].as_str().unwrap();
+    let t_alice = login["access_token"].as_str().unwrap();
 
-    // Kullanıcı: her token yalnızca kendi satırını görür
-    let (s, me) = call(app, "GET", &pa("user"), key_a, Some(t_ali), Value::Null).await;
+    // User: each token only sees its own row
+    let (s, me) = call(app, "GET", &pa("user"), key_a, Some(t_alice), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         me,
-        json!({"id": ali["user"]["id"], "email": "ali@ornek.com"})
+        json!({"id": alice["user"]["id"], "email": "alice@example.com"})
     );
-    let t_veli = veli["access_token"].as_str().unwrap();
-    let (_, me) = call(app, "GET", &pa("user"), key_a, Some(t_veli), Value::Null).await;
-    assert_eq!(me["email"], "veli@ornek.com");
+    let t_bob = bob["access_token"].as_str().unwrap();
+    let (_, me) = call(app, "GET", &pa("user"), key_a, Some(t_bob), Value::Null).await;
+    assert_eq!(me["email"], "bob@example.com");
     assert_eq!(
         call(app, "GET", &pa("user"), key_a, None, Value::Null)
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
-    // imzanın ortasındaki bir karakter değişir
-    let mut forged = t_ali.to_owned().into_bytes();
+    // change one character in the middle of the signature
+    let mut forged = t_alice.to_owned().into_bytes();
     let i = forged.len() - 20;
     forged[i] = if forged[i] == b'A' { b'B' } else { b'A' };
     let forged = String::from_utf8(forged).unwrap();
@@ -365,16 +378,17 @@ async fn signup_login_user_and_isolation() {
         StatusCode::UNAUTHORIZED
     );
 
-    // A'nın token'ı B'de geçmez (B kendi imza anahtarını üretir)
+    // A's token is not valid in B (B generates its own signing key)
     assert_eq!(
-        call(app, "GET", &pb("user"), key_b, Some(t_ali), Value::Null)
+        call(app, "GET", &pb("user"), key_b, Some(t_alice), Value::Null)
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
 
-    // Veritabanı: user rolü başkasının satırını ve parola özetini göremez, anon tabloyu hiç okuyamaz
-    let ali_id = ali["user"]["id"].as_str().unwrap();
+    // Database: the user role cannot see others' rows or the password hash, anon cannot read the
+    // table at all
+    let alice_id = alice["user"]["id"].as_str().unwrap();
     let mut db = st.db(a).await;
     let as_role = |role: &str, claims: &str, sql: &str| {
         format!(
@@ -382,7 +396,7 @@ async fn signup_login_user_and_isolation() {
             a.get()
         )
     };
-    let claims = format!(r#"{{"sub":"{ali_id}"}}"#);
+    let claims = format!(r#"{{"sub":"{alice_id}"}}"#);
     let mut tx = db.begin().await.unwrap();
     sqlx::raw_sql(AssertSqlSafe(as_role("user", &claims, "")))
         .execute(&mut *tx)
@@ -396,7 +410,10 @@ async fn signup_login_user_and_isolation() {
     let hash = sqlx::query("SELECT password_hash FROM auth.users")
         .fetch_all(&mut *tx)
         .await;
-    assert!(hash.is_err(), "user rolü parola özetini okuyamamalı");
+    assert!(
+        hash.is_err(),
+        "the user role must not read the password hash"
+    );
     tx.rollback().await.unwrap();
     let mut tx = db.begin().await.unwrap();
     sqlx::raw_sql(AssertSqlSafe(as_role("anon", "", "")))
@@ -410,14 +427,15 @@ async fn signup_login_user_and_isolation() {
             .is_err()
     );
     tx.rollback().await.unwrap();
-    let stored: String =
-        sqlx::query_scalar("SELECT password_hash FROM auth.users WHERE email = 'ali@ornek.com'")
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
+    let stored: String = sqlx::query_scalar(
+        "SELECT password_hash FROM auth.users WHERE email = 'alice@example.com'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
     assert!(stored.starts_with("$argon2id$"));
 
-    // Süresi dolmuş refresh token çıkışla kullanıcının diğer oturumlarını kapatamaz.
+    // An expired refresh token cannot close the user's other sessions via logout.
     let (_, s1) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     let (_, s2) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     let (rt_old, rt_live) = (
@@ -436,7 +454,7 @@ async fn signup_login_user_and_isolation() {
     meta.close().await.unwrap();
     let (s, _) = call(app, "POST", &pa("logout"), key_a, None, by(rt_old)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    // periyodik bakım süresi dolanı siler
+    // periodic maintenance deletes the expired one
     assert!(st.meta.db.delete_expired_refresh_tokens(100).await.unwrap() >= 1);
     let (s, r) = call(
         app,
@@ -448,10 +466,10 @@ async fn signup_login_user_and_isolation() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    // Tüketimle yarışan bir çıkış sürümü artırdıysa yeni nesil token yenilenemez.
+    // If a logout racing the consumption bumped the version, the new generation cannot refresh.
     let rt_next = r["refresh_token"].as_str().unwrap();
     sqlx::query("SELECT auth.bump_token_version($1::uuid)")
-        .bind(ali_id)
+        .bind(alice_id)
         .execute(&mut db)
         .await
         .unwrap();
@@ -465,23 +483,23 @@ async fn signup_login_user_and_isolation() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // Eski nesilden kalan token (rt_live, sürüm artışından önce) yeni oturumu kapatamaz.
+    // A token left from the old generation (rt_live, before the bump) cannot close the new session.
     let (_, s4) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     let (s, _) = call(app, "POST", &pa("logout"), key_a, None, by(rt_live)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let t4 = s4["access_token"].as_str().unwrap();
     let (s, _) = call(app, "GET", &pa("user"), key_a, Some(t4), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
-    // Çıkışın silmesi yalnızca eski nesle dokunur: güncel nesildeki token yenilenebilir.
+    // Logout's delete only touches the old generation: a token of the current one can refresh.
     let tv: i32 = sqlx::query_scalar("SELECT token_version FROM auth.users WHERE id = $1::uuid")
-        .bind(ali_id)
+        .bind(alice_id)
         .fetch_one(&mut db)
         .await
         .unwrap();
-    let ali_uuid: uuid::Uuid = ali_id.parse().unwrap();
+    let alice_uuid: uuid::Uuid = alice_id.parse().unwrap();
     st.meta
         .db
-        .revoke_refresh_tokens(a, ali_uuid, tv)
+        .revoke_refresh_tokens(a, alice_uuid, tv)
         .await
         .unwrap();
     let (s, r) = call(
@@ -494,7 +512,7 @@ async fn signup_login_user_and_isolation() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    // Küçük harfli şema da token sayılır (tanınmayan başlıklar: sunucu birim testi).
+    // A lowercase scheme counts as a token too (unrecognized headers: server unit test).
     let (_, s3) = call(app, "POST", &token("password"), key_a, None, creds.clone()).await;
     let t3 = s3["access_token"].as_str().unwrap();
     let with_auth = |v: String| {
@@ -529,8 +547,8 @@ async fn revoked_api_key_is_rejected() {
     let (fresh, cached) = (auth(Duration::ZERO), auth(qala_auth::API_KEY_TTL));
     let key = st.key(a).await;
     assert!(cached.check_api_key(a, &key).await.is_ok());
-    // anahtar geçerliyken olmayan tablo 404; iptalden sonra anahtar yüzünden 401
-    let uri = format!("/p/{}/v1/rest/yok", a.get());
+    // while the key is valid a missing table is 404; after revocation, 401 because of the key
+    let uri = format!("/p/{}/v1/rest/missing", a.get());
     let (s, _) = call(&st.app, "GET", &uri, &key, None, Value::Null).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
@@ -545,7 +563,7 @@ async fn revoked_api_key_is_rejected() {
             .await
             .unwrap()
     );
-    // Önbellekte olmayan anahtar hemen düşer; önbellekteki en geç API_KEY_TTL sonra.
+    // An uncached key is rejected at once; a cached one after API_KEY_TTL at the latest.
     assert!(fresh.check_api_key(a, &key).await.is_err());
     assert!(cached.check_api_key(a, &key).await.is_ok());
     let app = qala_server::router(Arc::new(auth(Duration::ZERO)));
@@ -574,26 +592,26 @@ async fn password_change_ip_limit_and_project_cors() {
     let url = |s: &str| format!("/p/{}/v1/auth/{s}", p.get());
     let login = url("token?grant_type=password");
     let refresh = url("token?grant_type=refresh_token");
-    let new_pw = "bambaşka ve yine uzun parola";
-    let creds = json!({"email": "ali@ornek.com", "password": PW});
+    let new_pw = "a completely different long password";
+    let creds = json!({"email": "alice@example.com", "password": PW});
     let (s, first) = call(app, "POST", &url("signup"), key, None, creds.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{first}");
     let (s, other) = call(app, "POST", &login, key, None, creds.clone()).await;
     assert_eq!(s, StatusCode::OK);
     let token = other["access_token"].as_str().unwrap();
 
-    // Yanlış mevcut parola ve zayıf yeni parola hiçbir şeyi değiştirmez.
-    let wrong = json!({"current_password": "yanlış ama uzun bir parola", "password": new_pw});
+    // A wrong current password or a weak new password changes nothing.
+    let wrong = json!({"current_password": "a wrong but long password", "password": new_pw});
     let r = call(app, "PUT", &url("user"), key, Some(token), wrong).await;
     assert_eq!(r.0, StatusCode::UNAUTHORIZED);
-    let weak = json!({"current_password": PW, "password": "kısa"});
+    let weak = json!({"current_password": PW, "password": "short"});
     let r = call(app, "PUT", &url("user"), key, Some(token), weak).await;
     assert_eq!(r.0, StatusCode::UNPROCESSABLE_ENTITY);
 
     let change = json!({"current_password": PW, "password": new_pw});
     let (s, fresh) = call(app, "PUT", &url("user"), key, Some(token), change).await;
     assert_eq!(s, StatusCode::OK, "{fresh}");
-    // Eski oturumlar kapanır, dönen yeni oturum çalışır.
+    // Old sessions are closed, the returned new session works.
     let r = call(app, "GET", &url("user"), key, Some(token), Value::Null).await;
     assert_eq!(r.0, StatusCode::UNAUTHORIZED);
     let body = json!({"refresh_token": first["refresh_token"]});
@@ -607,11 +625,11 @@ async fn password_change_ip_limit_and_project_cors() {
     assert_eq!(r.0, StatusCode::OK);
     let r = call(app, "POST", &login, key, None, creds).await;
     assert_eq!(r.0, StatusCode::UNAUTHORIZED);
-    let creds = json!({"email": "ali@ornek.com", "password": new_pw});
+    let creds = json!({"email": "alice@example.com", "password": new_pw});
     let r = call(app, "POST", &login, key, None, creds).await;
     assert_eq!(r.0, StatusCode::OK);
 
-    // IP sınırı: aynı adres sınırı aşınca 429, başka adres etkilenmez.
+    // IP limit: 429 once the same address exceeds the limit, other addresses are unaffected.
     let send = |ip| {
         app.clone()
             .oneshot(from_ip("POST", &url("signup"), key, ip))
@@ -630,8 +648,8 @@ async fn password_change_ip_limit_and_project_cors() {
         StatusCode::BAD_REQUEST
     );
 
-    // Proje CORS listesi genel ayarın (burada: herkese açık) yerine geçer.
-    let own = vec!["https://proje.com".to_owned()];
+    // The project CORS list overrides the global setting (here: open to all).
+    let own = vec!["https://project.example".to_owned()];
     assert!(
         st.meta
             .db
@@ -639,7 +657,10 @@ async fn password_change_ip_limit_and_project_cors() {
             .await
             .unwrap()
     );
-    for (origin, allowed) in [("https://proje.com", true), ("https://kotu.com", false)] {
+    for (origin, allowed) in [
+        ("https://project.example", true),
+        ("https://evil.example", false),
+    ] {
         let req = Request::builder()
             .method("OPTIONS")
             .uri(url("user"))
@@ -662,14 +683,14 @@ async fn sessions_jwks_and_replica_logout() {
     let key = st.key(a).await;
     let app = &st.app;
     let url = |p: &str| format!("/p/{}/v1/auth/{p}", a.get());
-    let creds = json!({"email": "ali@ornek.com", "password": PW});
+    let creds = json!({"email": "alice@example.com", "password": PW});
     let (s, first) = call(app, "POST", &url("signup"), &key, None, creds.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{first}");
     let login = url("token?grant_type=password");
     let (_, second) = call(app, "POST", &login, &key, None, creds.clone()).await;
     let access = second["access_token"].as_str().unwrap();
 
-    // İki oturum, en son açılan önce
+    // Two sessions, most recent first
     let (s, list) = call(
         app,
         "GET",
@@ -683,7 +704,7 @@ async fn sessions_jwks_and_replica_logout() {
     let ids: Vec<&Value> = list.as_array().unwrap().iter().map(|s| &s["id"]).collect();
     assert_eq!(ids, [&second["session_id"], &first["session_id"]]);
     assert!(list[0]["expires_at"].as_i64() > list[0]["started_at"].as_i64());
-    // Döndürme oturumu değiştirmez, listede tek satır kalır
+    // Rotation keeps the session, it stays a single row in the list
     let refresh = url("token?grant_type=refresh_token");
     let body = json!({"refresh_token": first["refresh_token"]});
     let (s, rotated) = call(app, "POST", &refresh, &key, None, body).await;
@@ -701,7 +722,7 @@ async fn sessions_jwks_and_replica_logout() {
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert_eq!(list[0]["id"], first["session_id"]);
 
-    // Tek oturumu kapatma: o oturum yenilenemez, diğeri sürer; başkasının / olmayan oturum 404
+    // Closing one session: it cannot refresh, the other lives on; another's / missing one is 404
     let one = format!("sessions/{}", first["session_id"].as_str().unwrap());
     let (s, _) = call(app, "DELETE", &url(&one), &key, Some(access), Value::Null).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -725,22 +746,22 @@ async fn sessions_jwks_and_replica_logout() {
     assert_eq!(s, StatusCode::OK);
     let (s, _) = call(app, "GET", &url("sessions"), &key, None, Value::Null).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // Veli, Ali'nin oturumunu kapatamaz
-    let veli = json!({"email": "veli@ornek.com", "password": PW});
-    let (_, veli) = call(app, "POST", &url("signup"), &key, None, veli).await;
+    // Bob cannot close Alice's session
+    let bob = json!({"email": "bob@example.com", "password": PW});
+    let (_, bob) = call(app, "POST", &url("signup"), &key, None, bob).await;
     let theirs = format!("sessions/{}", third["session_id"].as_str().unwrap());
     let (s, _) = call(
         app,
         "DELETE",
         &url(&theirs),
         &key,
-        veli["access_token"].as_str(),
+        bob["access_token"].as_str(),
         Value::Null,
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // JWKS: apikey gerekmez; access token'ı yayımlanan açık anahtar doğrular
+    // JWKS: no apikey needed; the published public key verifies the access token
     let jwks_uri = format!("/p/{}/.well-known/jwks.json", a.get());
     let res = app
         .clone()
@@ -768,7 +789,7 @@ async fn sessions_jwks_and_replica_logout() {
     )
     .verify(input.as_bytes(), &b64(sig))
     .unwrap();
-    // Olmayan proje 404 (anahtar üretilmez)
+    // A missing project is 404 (no key is generated)
     let res = app
         .clone()
         .oneshot(
@@ -780,7 +801,8 @@ async fn sessions_jwks_and_replica_logout() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-    // Çok kopya: kopya 1'deki çıkış, `tv`'yi önbelleğe almış kopya 2'de TTL dolunca etkili olur.
+    // Multiple replicas: a logout on replica 1 takes effect on replica 2, which cached `tv`,
+    // once the TTL expires.
     let replica = |ttl: Duration| {
         let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
         Arc::new(

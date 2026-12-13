@@ -1,5 +1,5 @@
-//! Passkey kayıtları, tek kullanımlık WebAuthn görevleri ve proje RP ayarı (`qala_meta`).
-//! İmza doğrulaması `qala-webauthn`'dadır; burada yalnızca kalıcı durum vardır.
+//! Passkey records, single-use WebAuthn challenges and the project RP setting (`qala_meta`).
+//! Signature verification lives in `qala-webauthn`; only persistent state is kept here.
 
 use qala_types::ProjectId;
 use uuid::Uuid;
@@ -7,9 +7,9 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Görevin ömrü.
+/// Lifetime of a challenge.
 pub const CHALLENGE_TTL_SECS: i64 = 300;
-/// Kullanıcı başına en çok passkey.
+/// Maximum passkeys per user.
 pub const MAX_PASSKEYS: i64 = 20;
 
 #[derive(Debug, Clone)]
@@ -56,7 +56,7 @@ fn stored(r: Row) -> StoredPasskey {
 }
 
 impl MetaDb {
-    /// Projenin kısa adı; yoksa `None`.
+    /// The project's short name; `None` if missing.
     pub async fn project_slug(&self, id: ProjectId) -> Result<Option<String>, DbError> {
         Ok(
             sqlx::query_scalar("SELECT slug FROM projects WHERE id = $1")
@@ -66,7 +66,7 @@ impl MetaDb {
         )
     }
 
-    /// (RP kimliği, origin'ler); ayarlanmamışsa `None`.
+    /// (RP id, origins); `None` if not configured.
     pub async fn project_webauthn(
         &self,
         id: ProjectId,
@@ -82,7 +82,7 @@ impl MetaDb {
         })
     }
 
-    /// RP ayarını yazar (`None`: passkey kapalı). Proje yoksa `false`.
+    /// Writes the RP setting (`None`: passkeys off). `false` if the project does not exist.
     pub async fn set_project_webauthn(
         &self,
         id: ProjectId,
@@ -128,7 +128,8 @@ impl MetaDb {
         Ok(id)
     }
 
-    /// Görevi tüketir (bir kez): süresi geçmemiş, aynı proje / tür / kullanıcı ise görev baytları.
+    /// Consumes the challenge (once): returns its bytes if unexpired and for the same project /
+    /// kind / user.
     pub async fn take_webauthn_challenge(
         &self,
         project: ProjectId,
@@ -163,7 +164,7 @@ impl MetaDb {
         .await?)
     }
 
-    /// Yeni passkey; kimlik bilgisi zaten kayıtlıysa ya da sınır dolmuşsa `None`.
+    /// A new passkey; `None` if the credential is already registered or the limit is reached.
     pub async fn add_passkey(
         &self,
         project: ProjectId,
@@ -171,7 +172,7 @@ impl MetaDb {
         p: &NewPasskey<'_>,
     ) -> Result<Option<Uuid>, DbError> {
         let mut tx = self.pool().begin().await?;
-        // Aynı kullanıcı için eşzamanlı kayıtları sıraya koyar (sınır yarışı).
+        // Serializes concurrent registrations for the same user (limit race).
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(format!("passkey:{}:{user}", project.get()))
             .execute(&mut *tx)
@@ -224,8 +225,8 @@ impl MetaDb {
         Ok(row.map(stored))
     }
 
-    /// Girişten sonra sayaç; yalnızca ileri gider (eşzamanlı girişte eski değer yazılmaz).
-    /// Sayaç eskiyse `false`.
+    /// Counter after sign-in; only moves forward (a stale value is not written on concurrent
+    /// sign-ins). `false` if the counter is stale.
     pub async fn touch_passkey(
         &self,
         id: Uuid,

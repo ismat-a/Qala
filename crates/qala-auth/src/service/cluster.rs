@@ -1,41 +1,41 @@
-//! Çok düğümlü çalışma: paylaşılan deneme sayaçları, `qala_cluster` kanalından önbellek
-//! geçersizleştirme ve düğüm kalp atışı. Ayrıntı: `docs/cluster.md`.
+//! Multi-node operation: shared attempt counters, cache invalidation over the `qala_cluster`
+//! channel and the node heartbeat. Details: `docs/cluster.md`.
 
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::*;
 
-/// Hangi deneme sınırı.
+/// Which attempt limit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Limit {
-    /// Parola denemeleri, (proje, e-posta) başına.
+    /// Password attempts, per (project, email).
     Login,
-    /// İkinci adım kodları, kullanıcı başına.
+    /// Second-factor codes, per user.
     Mfa,
 }
 
-/// Bir denemenin sonucu.
+/// The outcome of an attempt.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Settle {
-    /// Başarılı: sayaç sıfırlanır.
+    /// Success: the counter is reset.
     Success,
-    /// Yanlış parola / kod: sayılır.
+    /// Wrong password / code: counted.
     Counted,
-    /// Altyapı hatası: hak geri verilir.
+    /// Infrastructure error: the attempt is given back.
     Refund,
 }
 
-/// `qala_cluster` kanalından gelen olay.
+/// An event from the `qala_cluster` channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterEvent {
-    /// Projenin API anahtarlarından biri iptal edildi / süresi değişti / silindi.
+    /// One of the project's API keys was revoked / had its expiry changed / was deleted.
     Keys(ProjectId),
-    /// İmza anahtarı eklendi / emekliye ayrıldı.
+    /// A signing key was added / retired.
     Signing(ProjectId),
-    /// Proje durumu ya da CORS listesi değişti, ya da proje silindi.
+    /// The project status or CORS list changed, or the project was deleted.
     Project(ProjectId),
-    /// Kullanıcının çıkış sürümü değişti (çıkış, parola değişimi, silme).
+    /// The user's sign-out version changed (sign-out, password change, deletion).
     TokenVersion(ProjectId, Uuid),
 }
 
@@ -63,8 +63,8 @@ fn shared_key(limit: Limit, project: ProjectId, key: &str) -> [u8; 32] {
 }
 
 impl Auth {
-    /// Giriş ve ikinci adım sayaçlarını tüm düğümlerde ortak tutar (`rate_counters`). Kapalıyken
-    /// sayaçlar süreç içidir (tek düğüm, testler).
+    /// Shares the sign-in and second-factor counters across all nodes (`rate_counters`). When off,
+    /// the counters are in-process (single node, tests).
     pub fn with_shared_limits(mut self, on: bool) -> Self {
         self.shared_limits = on;
         self
@@ -77,7 +77,7 @@ impl Auth {
         }
     }
 
-    /// Bir deneme hakkı düşer; kilitliyse `TooManyAttempts`.
+    /// Uses up one attempt; `TooManyAttempts` if locked.
     pub(crate) async fn limit_attempt(
         &self,
         limit: Limit,
@@ -127,19 +127,19 @@ impl Auth {
             Settle::Refund => self.meta.rate_refund(&k).await,
         };
         if let Err(e) = r {
-            tracing::warn!(error = %e, "paylaşılan deneme sayacı güncellenemedi");
+            tracing::warn!(error = %e, "failed to update shared attempt counter");
         }
     }
 
-    /// Çıkış sürümü değişikliğini diğer düğümlere duyurur (en iyi çaba; düğümler en geç
-    /// `TV_CACHE_TTL` sonra yine görür).
+    /// Announces a sign-out version change to other nodes (best effort; nodes see it anyway after
+    /// at most `TV_CACHE_TTL`).
     pub(crate) async fn announce_token_version(&self, project: ProjectId, user: Uuid) {
         if let Err(e) = self.meta.cluster_notify("tv", project, Some(user)).await {
-            tracing::warn!(error = %e, "çıkış sürümü duyurulamadı");
+            tracing::warn!(error = %e, "failed to announce sign-out version");
         }
     }
 
-    /// Bir olayın etkilediği önbellek kayıtlarını siler.
+    /// Removes the cache entries affected by an event.
     pub async fn apply_cluster_event(&self, ev: &ClusterEvent) {
         match *ev {
             ClusterEvent::Keys(p) => self.api_keys.retain(|_, v| v.0.project != p),
@@ -150,7 +150,7 @@ impl Auth {
                 self.api_keys.retain(|_, v| v.0.project != p);
                 self.cors.remove(&p);
                 self.signing_keys.remove(&p);
-                // Etkin değilse havuz kapanır; etkinse ilk istekte yeniden açılır.
+                // If inactive, the pool is closed; if active, it is reopened on the first request.
                 self.registry.evict(p).await;
             }
             ClusterEvent::TokenVersion(p, u) => {
@@ -159,7 +159,8 @@ impl Auth {
         }
     }
 
-    /// Kanal koptuysa arada kaçan olaylar bilinemez: bütün geçersizleştirilebilir önbellek gider.
+    /// If the channel dropped, events missed in between are unknown, so every invalidatable cache
+    /// is cleared.
     pub fn invalidate_all(&self) {
         self.api_keys.clear();
         self.cors.clear();
@@ -167,19 +168,20 @@ impl Auth {
         self.token_versions.clear();
     }
 
-    /// `qala_cluster` kanalını dinler; bağlantı koparsa önbelleği boşaltıp yeniden bağlanır.
+    /// Listens on the `qala_cluster` channel; if the connection drops, it clears the cache and
+    /// reconnects.
     pub async fn run_cluster(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut backoff = Duration::from_millis(500);
         loop {
             let mut listener = match self.meta.cluster_listener().await {
                 Ok(l) => {
                     backoff = Duration::from_millis(500);
-                    // Bağlanana kadar kaçmış olabilecek olaylar.
+                    // Events that may have been missed before connecting.
                     self.invalidate_all();
                     l
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "küme kanalı açılamadı");
+                    tracing::warn!(error = %e, "failed to open cluster channel");
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         _ = stop.changed() => return,
@@ -196,12 +198,12 @@ impl Auth {
                 match n {
                     Ok(Some(n)) => match ClusterEvent::parse(n.payload()) {
                         Some(ev) => self.apply_cluster_event(&ev).await,
-                        None => tracing::debug!(payload = n.payload(), "bilinmeyen küme olayı"),
+                        None => tracing::debug!(payload = n.payload(), "unknown cluster event"),
                     },
-                    // Bağlantı koptu; `try_recv` yeniden bağlanır ama arada olay kaçmış olabilir.
+                    // Connection dropped; `try_recv` reconnects, but events may have been missed.
                     Ok(None) => self.invalidate_all(),
                     Err(e) => {
-                        tracing::warn!(error = %e, "küme kanalı koptu");
+                        tracing::warn!(error = %e, "cluster channel dropped");
                         self.invalidate_all();
                         break;
                     }
@@ -210,8 +212,8 @@ impl Auth {
         }
     }
 
-    /// Düğüm kaydı ve kalp atışı; proje hız sınırı canlı düğüm sayısına bölünür. Kapanışta kayıt
-    /// silinir.
+    /// Node registration and heartbeat; the project rate limit is divided by the number of live
+    /// nodes. The registration is removed on shutdown.
     pub async fn run_heartbeat(
         self: Arc<Self>,
         node: Uuid,
@@ -230,11 +232,11 @@ impl Auth {
                 Ok(n) => self
                     .project_rate
                     .set_nodes(u32::try_from(n).unwrap_or(u32::MAX)),
-                Err(e) => tracing::warn!(error = %e, "düğüm kalp atışı yazılamadı"),
+                Err(e) => tracing::warn!(error = %e, "failed to write node heartbeat"),
             }
         }
         if let Err(e) = self.meta.node_leave(node).await {
-            tracing::warn!(error = %e, "düğüm kaydı silinemedi");
+            tracing::warn!(error = %e, "failed to remove node registration");
         }
     }
 }

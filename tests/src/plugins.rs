@@ -1,6 +1,7 @@
-//! WASM eklentileri uçtan uca: endpoint (girdi zarfı, rol, zarf yanıtı), `before_insert` ile satırı
-//! değiştiren ve `before_update` ile reddeden hook'lar, yakıt sınırı (504), kapatma ve silme.
-//! Modüller WAT'tan derlenir; kum havuzu ayrıntıları `qala-plugins` birim testlerinde.
+//! WASM plugins end to end: endpoints (input envelope, role, envelope response), hooks that
+//! change a row with `before_insert` and reject with `before_update`, the fuel limit (504),
+//! disabling and deleting. Modules are compiled from WAT; sandbox details are in the
+//! `qala-plugins` unit tests.
 
 use axum::http::StatusCode;
 use qala_db::plugins::NewPlugin;
@@ -11,9 +12,9 @@ use serde_json::{Value, json};
 use crate::auth::{Stack, call};
 use crate::support::admin_or_skip;
 
-const PW: &str = "eklenti-testi-uzun-parola-42";
+const PW: &str = "plugin-test-long-password-42";
 
-/// `qala_alloc` + `qala_handle` iskeleti; `handle` gövdesi i64 sonucu yığında bırakır.
+/// `qala_alloc` + `qala_handle` skeleton; the `handle` body leaves the i64 result on the stack.
 fn module(data: &str, handle: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
@@ -31,7 +32,7 @@ fn module(data: &str, handle: &str) -> Vec<u8> {
     .unwrap()
 }
 
-/// Girdiyi aynen döner.
+/// Returns the input unchanged.
 fn echo() -> Vec<u8> {
     module(
         "",
@@ -39,7 +40,7 @@ fn echo() -> Vec<u8> {
     )
 }
 
-/// Hep aynı JSON'u döner.
+/// Always returns the same JSON.
 fn constant(json: &str) -> Vec<u8> {
     let escaped: String = json.bytes().map(|b| format!("\\{b:02x}")).collect();
     module(
@@ -87,14 +88,14 @@ async fn plugins_end_to_end() {
         &format!("/p/{n}/v1/auth/signup"),
         &pk,
         None,
-        json!({"email": "eklenti@example.com", "password": PW}),
+        json!({"email": "plugin@example.com", "password": PW}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let token = v["access_token"].as_str().unwrap().to_owned();
     let user = v["user"]["id"].as_str().unwrap().to_owned();
 
-    // Endpoint: girdi zarfı ve çağıranın rolü eklentiye gider.
+    // Endpoint: the input envelope and the caller's role reach the plugin.
     install(
         &st,
         p,
@@ -115,7 +116,7 @@ async fn plugins_end_to_end() {
     let (_, v) = call(&st.app, "POST", &url, &sk, None, json!([1])).await;
     assert_eq!(v["auth"]["role"], "service");
 
-    // Zarf yanıtı: durum kodu eklentiden.
+    // Envelope response: the status code comes from the plugin.
     install(
         &st,
         p,
@@ -134,7 +135,7 @@ async fn plugins_end_to_end() {
     .await;
     assert_eq!((s, v), (StatusCode::CREATED, json!({"ok": true})));
 
-    // Yakıt sınırı: sonsuz döngü 504 ile durur.
+    // Fuel limit: an infinite loop stops with 504.
     install(
         &st,
         p,
@@ -153,11 +154,11 @@ async fn plugins_end_to_end() {
     .await;
     assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
 
-    // Olmayan, kapatılmış ve silinmiş eklenti: 404.
+    // Missing, disabled and deleted plugins: 404.
     let (s, _) = call(
         &st.app,
         "POST",
-        &format!("/p/{n}/v1/fn/yok"),
+        &format!("/p/{n}/v1/fn/missing"),
         &pk,
         None,
         json!({}),
@@ -186,7 +187,7 @@ async fn plugins_end_to_end() {
     let (s, _) = call(&st.app, "POST", &url, &pk, None, json!({})).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Hook'lar: Data API yazımından önce.
+    // Hooks: before the Data API write.
     st.prov
         .run_user_sql(
             p,
@@ -204,14 +205,14 @@ async fn plugins_end_to_end() {
         &st,
         p,
         "name = 'stamp'\nversion = '1'\nkind = 'hook'\nevents = ['before_insert:notes']",
-        &constant(r#"{"row":{"id":7,"title":"damgalı"}}"#),
+        &constant(r#"{"row":{"id":7,"title":"stamped"}}"#),
     )
     .await;
     install(
         &st,
         p,
         "name = 'guard'\nversion = '1'\nkind = 'hook'\nevents = ['before_update:notes']",
-        &constant(r#"{"reject":"güncelleme kapalı"}"#),
+        &constant(r#"{"reject":"updates are disabled"}"#),
     )
     .await;
     let rest = format!("/p/{n}/v1/rest/notes");
@@ -221,24 +222,24 @@ async fn plugins_end_to_end() {
         &rest,
         &pk,
         Some(&token),
-        json!({"id": 1, "title": "ham"}),
+        json!({"id": 1, "title": "raw"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let (_, v) = call(&st.app, "GET", &rest, &sk, None, json!(null)).await;
-    assert_eq!(v, json!([{"id": 7, "title": "damgalı"}]));
+    assert_eq!(v, json!([{"id": 7, "title": "stamped"}]));
     let (s, v) = call(
         &st.app,
         "PATCH",
         &format!("{rest}?id=eq.7"),
         &pk,
         Some(&token),
-        json!({"title": "yeni"}),
+        json!({"title": "new"}),
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    assert_eq!(v["error"]["message"], "güncelleme kapalı");
-    // Kapatılan hook çalışmaz.
+    assert_eq!(v["error"]["message"], "updates are disabled");
+    // A disabled hook does not run.
     assert!(
         st.meta
             .db
@@ -252,7 +253,7 @@ async fn plugins_end_to_end() {
         &format!("{rest}?id=eq.7"),
         &pk,
         Some(&token),
-        json!({"title": "yeni"}),
+        json!({"title": "new"}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");

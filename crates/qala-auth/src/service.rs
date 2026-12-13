@@ -1,6 +1,6 @@
-//! Kayıt, giriş, token ve API anahtarı doğrulaması. Proje verisine yalnızca `ScopedTx` ile gidilir:
-//! kayıt / giriş `anon` rolündeki `auth.create_user` / `auth.login_lookup` fonksiyonlarını,
-//! kullanıcı bilgisi RLS altındaki `auth.users`'ı kullanır.
+//! Sign-up, sign-in, token and API key verification. Project data is reached only through
+//! `ScopedTx`: sign-up / sign-in use the `auth.create_user` / `auth.login_lookup` functions under
+//! the `anon` role, and user info uses `auth.users` under RLS.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -44,43 +44,46 @@ pub use privacy::Forgotten;
 
 const UNIQUE_VIOLATION: &str = "23505";
 const UNDEFINED_FUNCTION: &str = "42883";
-/// Bir taşımada okunan en çok olay.
+/// Maximum number of events read in one relay pass.
 const RELAY_BATCH: i32 = 200;
-/// `tv` önbelleğinin kayıt tavanı.
+/// Entry cap of the `tv` cache.
 const TV_CACHE_CAP: usize = 100_000;
-/// Önbellekteki `tv` bu süreden eskiyse DB'den yeniden okunur: çok kopyalı çalışmada başka
-/// kopyada yapılan çıkış en geç bu kadar sonra burada da etkili olur.
+/// A cached `tv` older than this is re-read from the DB: with multiple replicas, a sign-out on
+/// another replica takes effect here after at most this long.
 pub const TV_CACHE_TTL: Duration = Duration::from_secs(15);
-/// Kullanılmış refresh token bu süre içinde yeniden sunulursa istemcinin yanıtı kaybettiği
-/// varsayılır: aynı oturumda yeni bir çift verilir. Sonrasında yeniden kullanım çalınma sayılır.
+/// If a used refresh token is presented again within this time, the client is assumed to have
+/// lost the response, and a new pair is issued in the same session. Reuse after that counts as
+/// theft.
 pub const REFRESH_GRACE: Duration = Duration::from_secs(30);
-/// Tolerans penceresinin üst sınırı (uzun pencere çalınmış token'a zaman tanır).
+/// Upper bound of the grace window (a long window gives a stolen token time).
 pub const REFRESH_GRACE_MAX: Duration = Duration::from_secs(60);
-/// Geçerli anahtar bu süre önbellekte kalır; iptal en geç bu kadar sonra etkili olur
-/// (iptal başka süreçten, CLI'dan gelir).
+/// A valid key stays cached this long; a revocation takes effect after at most this long
+/// (revocations come from another process, the CLI).
 pub const API_KEY_TTL: Duration = Duration::from_secs(60);
-/// IP başına (proje içinde) pencere içinde en çok auth isteği.
-// shortcut: sayılar sabit; aynı NAT arkasındaki çok kullanıcı sınırı paylaşır, ayar modülüyle yapılandırılır.
+/// Maximum auth requests per IP (within a project) per window.
+// shortcut: the numbers are fixed; many users behind the same NAT share the limit; it becomes
+// configurable with the settings module.
 pub const IP_MAX_REQUESTS: u32 = 30;
 const IP_WINDOW: Duration = Duration::from_secs(60);
-/// CORS listesi önbelleğinin kayıt tavanı (preflight kimliksizdir, uydurma proje kimlikleri gelebilir).
+/// Entry cap of the CORS list cache (preflights are unauthenticated, so made-up project ids may
+/// arrive).
 const CORS_CACHE_CAP: usize = 10_000;
 
 type CorsList = Option<Arc<[String]>>;
 
-/// Başarılı kayıt / giriş yanıtı.
+/// Response to a successful sign-up / sign-in.
 #[derive(Debug, Serialize)]
 pub struct Session {
     pub access_token: String,
     pub refresh_token: String,
     pub token_type: &'static str,
     pub expires_in: i64,
-    /// Oturum kimliği (`GET /auth/sessions` listesindeki `id`).
+    /// Session id (the `id` in the `GET /auth/sessions` list).
     pub session_id: Uuid,
     pub user: UserRef,
 }
 
-/// Açık oturum; zamanlar unix saniye.
+/// An open session; times are unix seconds.
 #[derive(Debug, Serialize)]
 pub struct SessionView {
     pub id: Uuid,
@@ -89,7 +92,7 @@ pub struct SessionView {
     pub expires_at: i64,
 }
 
-/// Doğrulanmış API anahtarı.
+/// A verified API key.
 #[derive(Debug, Clone)]
 pub struct VerifiedKey {
     pub id: ApiKeyId,
@@ -98,13 +101,13 @@ pub struct VerifiedKey {
 }
 
 impl VerifiedKey {
-    /// `sk` anahtarıysa servis bağlamı (`service` rolü, BYPASSRLS).
+    /// For an `sk` key, the service context (`service` role, BYPASSRLS).
     pub fn service(&self) -> Option<Service> {
         (self.kind == KeyKind::Secret).then(|| Service::from_verified_key(self.project, self.id))
     }
 }
 
-/// JSON Web Key Set (RFC 7517): projenin imza doğrulama anahtarları.
+/// JSON Web Key Set (RFC 7517): the project's signature verification keys.
 #[derive(Debug, Serialize)]
 pub struct Jwks {
     pub keys: Vec<serde_json::Value>,
@@ -128,34 +131,34 @@ pub struct Auth {
     registry: Arc<PoolRegistry>,
     hasher: Hasher,
     limiter: LoginLimiter,
-    /// İkinci adım denemeleri, kullanıcı başına.
+    /// Second-factor attempts, per user.
     mfa_limiter: LoginLimiter,
     ip_limiter: LoginLimiter,
-    /// Proje → (CORS listesi, okunduğu an).
+    /// Project → (CORS list, time it was read).
     cors: DashMap<ProjectId, (CorsList, Instant)>,
-    // shortcut: hiç boşalmaz; imza anahtarı rotasyonu gelince TTL veya sürüm sayacı.
+    // shortcut: never emptied; a TTL or version counter comes with signing key rotation.
     signing_keys: DashMap<ProjectId, Arc<SigningKey>>,
-    /// Geçerli anahtar → (anahtar, doğrulandığı an, süreliyse geçersizleştiği an).
+    /// Valid key → (key, time it was verified, expiry time if it has a TTL).
     api_keys: DashMap<TokenHash, (VerifiedKey, Instant, Option<Instant>)>,
-    /// Son yazımdan beri kullanılan anahtarlar; `flush_key_usage` topluca `last_used_at` yazar.
+    /// Keys used since the last write; `flush_key_usage` writes `last_used_at` in bulk.
     used_keys: DashMap<ApiKeyId, ()>,
     api_key_ttl: Duration,
-    /// Güncel `tv` → (sürüm, okunduğu an). Bu kopyadaki çıkış anında etkilidir; başka kopyadaki
-    /// çıkış en geç `tv_ttl` sonra.
+    /// Current `tv` → (version, time it was read). A sign-out on this replica takes effect
+    /// immediately; one on another replica after at most `tv_ttl`.
     token_versions: DashMap<(ProjectId, Uuid), (u32, Instant)>,
     tv_ttl: Duration,
     refresh_grace: Duration,
     project_rate: ProjectRate,
     usage: Usage,
-    /// Deneme sayaçları meta'da, tüm düğümlerde ortak (`with_shared_limits`).
+    /// Attempt counters live in meta, shared by all nodes (`with_shared_limits`).
     shared_limits: bool,
 }
 
-/// Data API'de proje başına saniyede istek (süreç başına); patlama payı iki katı.
+/// Data API requests per second per project (per process); the burst allowance is double.
 pub const DEFAULT_PROJECT_RPS: u32 = 200;
 
 impl Auth {
-    /// `max_concurrent_hashes`: aynı anda çalışan Argon2 sayısı (her biri ~19 MiB).
+    /// `max_concurrent_hashes`: number of Argon2 runs at once (each ~19 MiB).
     pub fn new(
         meta: MetaDb,
         master: Arc<MasterKeys>,
@@ -184,7 +187,7 @@ impl Auth {
         })
     }
 
-    /// Data API proje hız sınırı (saniyede istek, patlama payı); `rps` 0: sınır yok.
+    /// Data API project rate limit (requests per second, burst allowance); `rps` 0: no limit.
     pub fn with_project_rate(mut self, rps: u32, burst: u32) -> Self {
         self.project_rate = ProjectRate::new(rps, burst);
         self
@@ -194,10 +197,11 @@ impl Auth {
         &self.meta
     }
 
-    /// Projenin veritabanında (`qala.events`) bekleyen olayları webhook teslim kuyruğuna taşır;
-    /// taşınan olay sayısı. Olaylar işin kendi transaction'ında yazılır (tetikleyiciler), burada
-    /// yalnızca taşınır: süreç arada çökerse olay kaybolmaz, sonraki taşımada gider. Tenant
-    /// migration 5'i henüz almamış projede iş yoktur.
+    /// Moves pending events in the project database (`qala.events`) to the webhook delivery
+    /// queue; returns the number moved. Events are written in the work's own transaction
+    /// (triggers) and only relayed here: if the process crashes in between, no event is lost and
+    /// it goes out on the next pass. A project that has not yet received tenant migration 5 has
+    /// nothing to do.
     pub async fn relay_events(&self, project: ProjectId) -> Result<usize, AuthError> {
         let pool = self.registry.get(project).await?;
         let mut total = 0;
@@ -248,15 +252,15 @@ impl Auth {
         }
     }
 
-    /// Yazma isteğinden sonra hemen taşır; hata isteği bozmaz (olay yerinde kalır, düzenli
-    /// tarama ya da sonraki yazma taşır).
+    /// Relays right after a write request; an error does not break the request (the event stays
+    /// in place and the periodic scan or the next write relays it).
     pub async fn relay_events_now(&self, project: ProjectId) {
         if let Err(e) = self.relay_events(project).await {
-            tracing::warn!(%project, error = %e, "olaylar webhook kuyruğuna taşınamadı");
+            tracing::warn!(%project, error = %e, "failed to move events to the webhook queue");
         }
     }
 
-    /// Bir Data API isteği: hız sınırı ve sayaç. Sınıra takılan istek ayrıca sayılır.
+    /// One Data API request: rate limit and counter. A rate-limited request is counted separately.
     pub fn admit_rest(&self, project: ProjectId) -> Result<(), AuthError> {
         if let Err(retry_after_secs) = self.project_rate.take(project) {
             self.usage.record(project, Metric::RateLimited);
@@ -266,12 +270,12 @@ impl Auth {
         Ok(())
     }
 
-    /// Kullanım sayacını artırır (yalnızca bellekte).
+    /// Increments the usage counter (in memory only).
     pub fn record_usage(&self, project: ProjectId, metric: Metric) {
         self.usage.record(project, metric);
     }
 
-    /// Bellekteki kullanım sayaçlarını meta'ya ekler; yazılamazsa sayaçlar korunur.
+    /// Adds the in-memory usage counters to meta; if the write fails, the counters are kept.
     pub async fn flush_usage(&self) -> Result<usize, AuthError> {
         let rows = self.usage.drain();
         let batch: Vec<_> = rows
@@ -285,19 +289,20 @@ impl Auth {
         Ok(rows.len())
     }
 
-    /// Refresh tolerans penceresi; `REFRESH_GRACE_MAX` ile sınırlanır.
+    /// Refresh grace window; capped at `REFRESH_GRACE_MAX`.
     pub fn with_refresh_grace(mut self, grace: Duration) -> Self {
         self.refresh_grace = grace.min(REFRESH_GRACE_MAX);
         self
     }
 
-    /// `tv` önbelleğinin süresi (testler başka kopyadaki çıkışı beklemeden görmek için kısaltır).
+    /// Lifetime of the `tv` cache (tests shorten it to see a sign-out on another replica without
+    /// waiting).
     pub fn with_tv_ttl(mut self, ttl: Duration) -> Self {
         self.tv_ttl = ttl;
         self
     }
 
-    /// Anahtar önbelleğinin süresi (testler iptali beklemeden görmek için kısaltır).
+    /// Lifetime of the key cache (tests shorten it to see a revocation without waiting).
     pub fn with_api_key_ttl(mut self, ttl: Duration) -> Self {
         self.api_key_ttl = ttl;
         self
@@ -307,13 +312,13 @@ impl Auth {
         &self.registry
     }
 
-    /// `apikey` başlığı bu projenin geçerli (iptal edilmemiş, süresi dolmamış) anahtarı mı.
+    /// Whether the `apikey` header is a valid (not revoked, not expired) key of this project.
     pub async fn check_api_key(
         &self,
         project: ProjectId,
         key: &str,
     ) -> Result<VerifiedKey, AuthError> {
-        // Biçim ve sağlama toplamı veritabanına gitmeden: uydurma anahtar sorgu üretmez.
+        // Format and checksum are checked without the database: a made-up key causes no query.
         if apikey::project_of(key) != Some(project) {
             return Err(AuthError::InvalidApiKey);
         }
@@ -326,9 +331,11 @@ impl Auth {
             self.used_keys.insert(e.0.id, ());
             return Ok(e.0.clone());
         }
-        // Süre sorgudan önce başlar: gecikmiş olumlu yanıt iptalden sonra tam TTL kazanamaz.
+        // The clock starts before the query, so a delayed positive answer cannot earn a full TTL
+        // after a revocation.
         let checked_at = Instant::now();
-        // shortcut: bilinmeyen (ama biçimi ve CRC'si doğru) anahtarlar önbelleğe alınmaz, her biri bir meta sorgusu.
+        // shortcut: unknown keys (with a valid format and CRC) are not cached; each one costs a
+        // meta query.
         match self.meta.api_key(&hash).await? {
             Some(k) if k.project == project => {
                 let kind = KeyKind::parse(&k.kind).ok_or(DbError::Inconsistent("api_keys.kind"))?;
@@ -350,15 +357,15 @@ impl Auth {
         }
     }
 
-    /// Son çağrıdan beri kullanılan anahtarların `last_used_at`'ını tek sorguyla yazar
-    /// (`qala serve` birkaç saniyede bir çağırır). Yazılan anahtar sayısı.
+    /// Writes `last_used_at` for keys used since the last call in a single query
+    /// (`qala serve` calls it every few seconds). Returns the number of keys written.
     pub async fn flush_key_usage(&self) -> Result<usize, AuthError> {
         let ids: Vec<ApiKeyId> = self.used_keys.iter().map(|e| *e.key()).collect();
         for id in &ids {
             self.used_keys.remove(id);
         }
         if let Err(e) = self.meta.touch_api_keys(&ids).await {
-            // yazılamadıysa bir sonraki turda yeniden denenir
+            // if the write failed, it is retried on the next round
             for id in ids {
                 self.used_keys.insert(id, ());
             }
@@ -367,7 +374,8 @@ impl Auth {
         Ok(ids.len())
     }
 
-    /// Parola ve token uçları için IP sınırı: her istek sayılır. IPv6 /64 tek istemcidir.
+    /// IP limit for the password and token endpoints: every request counts. An IPv6 /64 is one
+    /// client.
     pub fn check_ip(&self, project: ProjectId, ip: IpAddr) -> Result<(), AuthError> {
         let client = match ip.to_canonical() {
             IpAddr::V4(v4) => v4.to_string(),
@@ -381,7 +389,7 @@ impl Auth {
             .map_err(|retry_after_secs| AuthError::TooManyAttempts { retry_after_secs })
     }
 
-    /// Projeye özel CORS listesi (`None`: atanmamış), `API_KEY_TTL` kadar önbellekte.
+    /// The project's own CORS list (`None`: not set), cached for `API_KEY_TTL`.
     pub async fn cors_origins(&self, project: ProjectId) -> Result<CorsList, AuthError> {
         if let Some(e) = self.cors.get(&project)
             && e.1.elapsed() < self.api_key_ttl
@@ -401,8 +409,8 @@ impl Auth {
         Ok(list)
     }
 
-    /// Mevcut parolayı doğrulayıp yenisini yazar. Sürüm artar: diğer tüm oturumlar kapanır,
-    /// çağırana yeni bir oturum döner.
+    /// Verifies the current password and writes the new one. The version is bumped: all other
+    /// sessions are closed and the caller gets a new session.
     pub async fn change_password(
         &self,
         ctx: &Ctx<Authed>,
@@ -416,7 +424,8 @@ impl Auth {
             .hasher
             .hash(Password::parse_with(new, &[user.email.as_str()])?)
             .await?;
-        // Girişle aynı sayaç: çalınmış access token parola denemesine sınırsız kapı açmaz.
+        // Same counter as sign-in, so a stolen access token does not allow unlimited password
+        // guesses.
         self.limit_attempt(Limit::Login, project, &user.email)
             .await?;
         let r = self
@@ -431,12 +440,13 @@ impl Auth {
             .await;
         let tv = r?;
         let id = *user.id.as_uuid();
-        let below = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?;
+        let below =
+            i32::try_from(tv).map_err(|_| AuthError::Internal("token_version overflowed"))?;
         self.meta.revoke_refresh_tokens(project, id, below).await?;
         self.session(project, user.id, tv, None).await
     }
 
-    /// Yeni `token_version`.
+    /// The new `token_version`.
     async fn write_password(
         &self,
         project: ProjectId,
@@ -470,14 +480,15 @@ impl Auth {
         }
         .await;
         if written.is_err() {
-            // Commit olmuş, yanıtı kaybolmuş olabilir: sonraki doğrulama sürümü DB'den okur.
+            // It may have committed with the response lost: the next verification reads the
+            // version from the DB.
             self.token_versions.remove(&(project, id));
         }
-        // Diğer düğümler önbellekteki eski sürümü bıraksın.
+        // Make other nodes drop the old cached version.
         self.announce_token_version(project, id).await;
-        // NULL: arada parola başka istekle değişti.
+        // NULL: the password was changed by another request in the meantime.
         let tv = written?.ok_or(AuthError::InvalidCredentials)?;
-        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
+        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version is negative"))?;
         Ok(self.remember_token_version(project, id, tv))
     }
 
@@ -488,7 +499,7 @@ impl Auth {
         password: &str,
     ) -> Result<Session, AuthError> {
         let email = parse_email(email)?;
-        // Ağır iş bağlantı tutulmadan önce.
+        // Heavy work happens before a connection is held.
         let hash = self
             .hasher
             .hash(Password::parse_with(password, &[email])?)
@@ -512,23 +523,26 @@ impl Auth {
         self.session(project, UserId::from_uuid(id), 0, None).await
     }
 
-    /// Aynı (proje, e-posta) için art arda başarısız denemeler sınırlanır; kilitliyken doğru parola da reddedilir.
+    /// Consecutive failed attempts for the same (project, email) are limited; while locked, even
+    /// the correct password is rejected.
     pub async fn login(
         &self,
         project: ProjectId,
         email: &str,
         password: &str,
     ) -> Result<LoginResult, AuthError> {
-        // Biçimi bozuk girdi sayaca ve Argon2'ye ulaşmaz; sayaç anahtarı en çok 254 bayt.
+        // Malformed input reaches neither the counter nor Argon2; the counter key is at most
+        // 254 bytes.
         let email = parse_email(email).map_err(|_| AuthError::InvalidCredentials)?;
         let password = Password::for_login(password).map_err(|_| AuthError::InvalidCredentials)?;
-        // Hak doğrulamadan önce düşülür: paralel denemeler sınırı aşamaz.
+        // The attempt is consumed before verification, so parallel attempts cannot exceed the
+        // limit.
         self.limit_attempt(Limit::Login, project, email).await?;
         let r = self.try_login(project, email, password).await;
         let settle = match &r {
             Ok(_) => Settle::Success,
             Err(AuthError::InvalidCredentials) => Settle::Counted,
-            // Altyapı hatası (veritabanı, kuyruk) deneme sayılmaz.
+            // An infrastructure error (database, queue) does not count as an attempt.
             Err(_) => Settle::Refund,
         };
         self.limit_settle(Limit::Login, project, email, settle)
@@ -550,7 +564,7 @@ impl Auth {
         .bind(email)
         .fetch_optional(tx.conn())
         .await?;
-        // Bağlantı Argon2'den önce havuza döner.
+        // The connection goes back to the pool before Argon2.
         tx.commit().await?;
         let (id, tv, stored) = match row {
             Some((id, hash, tv)) => (Some(id), tv, Some(hash)),
@@ -560,14 +574,15 @@ impl Auth {
             return Err(AuthError::InvalidCredentials);
         }
         let id = id.ok_or(AuthError::InvalidCredentials)?;
-        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
+        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version is negative"))?;
         self.after_password(project, id, tv).await
     }
 
-    /// Refresh token'ı döndürür: eski token tükenir, aynı oturumda yeni access + refresh çifti döner.
-    /// Kullanılmış token tolerans penceresi içinde yeniden sunulursa (yanıt yolda kaybolmuş) önceki
-    /// halef silinir ve yeni çift verilir; pencereden sonra sunulursa çalınma varsayılır ve
-    /// kullanıcının tüm oturumları kapanır.
+    /// Rotates the refresh token: the old token is consumed and a new access + refresh pair is
+    /// returned in the same session. If a used token is presented again within the grace window
+    /// (the response was lost in transit), the previous successor is deleted and a new pair is
+    /// issued; if it is presented after the window, theft is assumed and all of the user's
+    /// sessions are closed.
     pub async fn refresh(&self, project: ProjectId, token: &str) -> Result<Session, AuthError> {
         let hash = TokenHash::of(&SecretString::from(token.to_owned()));
         let rt = match self.meta.consume_refresh_token(project, &hash).await? {
@@ -601,15 +616,16 @@ impl Auth {
         .await
     }
 
-    /// Token'ın nesli hâlâ güncel mi: tüketimle yarışan bir çıkış / yeniden kullanım sürümü
-    /// artırdıysa eski nesil sürmez. Önbellek değil veritabanı: sürüm başka yoldan da artmış olabilir.
+    /// Whether the token's generation is still current: if a sign-out / reuse racing with the
+    /// consumption bumped the version, the old generation does not continue. Uses the database,
+    /// not the cache, because the version may have been bumped another way.
     async fn current_generation(
         &self,
         project: ProjectId,
         rt: &RefreshToken,
     ) -> Result<u32, AuthError> {
         let tv = u32::try_from(rt.token_version)
-            .map_err(|_| AuthError::Internal("token_version negatif"))?;
+            .map_err(|_| AuthError::Internal("token_version is negative"))?;
         let current = self
             .token_version_call(project, rt.user, "auth.current_token_version")
             .await?;
@@ -619,7 +635,7 @@ impl Auth {
         Ok(tv)
     }
 
-    /// Token'ın sahibinin tüm oturumlarını kapatır. Bilinmeyen veya süresi dolmuş token sessizce geçer.
+    /// Closes all sessions of the token's owner. An unknown or expired token is silently ignored.
     pub async fn logout(&self, project: ProjectId, token: &str) -> Result<(), AuthError> {
         let hash = TokenHash::of(&SecretString::from(token.to_owned()));
         if let Some(rt) = self.meta.refresh_token(project, &hash).await? {
@@ -629,10 +645,10 @@ impl Auth {
         Ok(())
     }
 
-    /// Kullanıcının açık oturumları (en son yenilenen önce).
+    /// The user's open sessions (most recently refreshed first).
     pub async fn sessions(&self, ctx: &Ctx<Authed>) -> Result<Vec<SessionView>, AuthError> {
         let tv = i32::try_from(ctx.claims().tv())
-            .map_err(|_| AuthError::Internal("token_version taştı"))?;
+            .map_err(|_| AuthError::Internal("token_version overflowed"))?;
         let list = self
             .meta
             .list_sessions(ctx.project(), *ctx.user().as_uuid(), tv)
@@ -648,9 +664,10 @@ impl Auth {
             .collect())
     }
 
-    /// Kullanıcının tek bir oturumunu kapatır: o oturumun refresh token'ı artık yenilenemez. O
-    /// oturumdan verilmiş access token süresi (en çok 15 dk) dolana kadar geçerlidir; hepsini hemen
-    /// düşürmek için `logout`. Oturum bu kullanıcının değilse veya yoksa `false`.
+    /// Closes a single session of the user: that session's refresh token can no longer be
+    /// refreshed. Access tokens issued from that session stay valid until they expire (at most
+    /// 15 min); use `logout` to drop all of them at once. `false` if the session does not exist or
+    /// belongs to another user.
     pub async fn revoke_session(&self, ctx: &Ctx<Authed>, id: Uuid) -> Result<bool, AuthError> {
         Ok(self
             .meta
@@ -658,10 +675,11 @@ impl Auth {
             .await?)
     }
 
-    /// Projenin JWKS'si. Proje etkin değilse (yok, silinmiş) hata; anahtar yoksa üretilir.
+    /// The project's JWKS. Errors if the project is not active (missing, deleted); generates a key
+    /// if there is none.
     pub async fn jwks(&self, project: ProjectId) -> Result<Jwks, AuthError> {
         if !self.signing_keys.contains_key(&project) {
-            // Anahtarı olmayan bir proje kimliği için anahtar üretmeden önce proje etkin mi.
+            // Before generating a key for a project id with no key, check the project is active.
             self.registry.get(project).await?;
         }
         let key = self.signing_key(project).await?;
@@ -670,9 +688,10 @@ impl Auth {
         })
     }
 
-    /// Token'ın nesli (`token_tv`) güncelse kullanıcının oturumlarını kapatır: eski nesilden kalmış
-    /// bir token yeni oturumlara dokunamaz. Önce sürüm artar, sonra eski nesil refresh token'lar
-    /// silinir: artış başarısız olursa token yerinde kalır ve çıkış yeniden denenebilir.
+    /// Closes the user's sessions if the token's generation (`token_tv`) is current: a token left
+    /// over from an old generation cannot touch new sessions. The version is bumped first, then
+    /// the old generation's refresh tokens are deleted: if the bump fails, the token stays in
+    /// place and the sign-out can be retried.
     async fn end_sessions(
         &self,
         project: ProjectId,
@@ -688,11 +707,12 @@ impl Auth {
         let Some(new) = self.bump_token_version(project, user).await? else {
             return Ok(());
         };
-        let new = i32::try_from(new).map_err(|_| AuthError::Internal("token_version taştı"))?;
+        let new =
+            i32::try_from(new).map_err(|_| AuthError::Internal("token_version overflowed"))?;
         Ok(self.meta.revoke_refresh_tokens(project, user, new).await?)
     }
 
-    /// `Authorization: Bearer` token'ından oturumlu bağlam.
+    /// Authenticated context from the `Authorization: Bearer` token.
     pub async fn authenticate(
         &self,
         project: ProjectId,
@@ -702,7 +722,7 @@ impl Auth {
             .signing_key(project)
             .await?
             .verify(token, project, now())?;
-        // Çıkıştan önce verilmiş token'lar `tv` yüzünden burada düşer.
+        // Tokens issued before a sign-out fail here because of `tv`.
         let current = self
             .current_token_version(project, *claims.sub().as_uuid())
             .await?;
@@ -712,7 +732,7 @@ impl Auth {
         Ok(Ctx::authed(project, claims)?)
     }
 
-    /// Çıkış sürümü; bilinmeyen kullanıcı için `None`.
+    /// The sign-out version; `None` for an unknown user.
     async fn current_token_version(
         &self,
         project: ProjectId,
@@ -727,7 +747,7 @@ impl Auth {
             .await
     }
 
-    /// Sürümü artırır ve önbelleği günceller; yeni sürüm (kullanıcı yoksa `None`).
+    /// Bumps the version and updates the cache; returns the new version (`None` if no such user).
     async fn bump_token_version(
         &self,
         project: ProjectId,
@@ -737,7 +757,8 @@ impl Auth {
             .token_version_call(project, user, "auth.bump_token_version")
             .await;
         if r.is_err() {
-            // Commit olmuş, yanıtı kaybolmuş olabilir: sonraki doğrulama sürümü DB'den okur.
+            // It may have committed with the response lost: the next verification reads the
+            // version from the DB.
             self.token_versions.remove(&(project, user));
         }
         self.announce_token_version(project, user).await;
@@ -759,16 +780,17 @@ impl Auth {
                 .await?;
         tx.commit().await?;
         let Some(tv) = tv else { return Ok(None) };
-        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
+        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version is negative"))?;
         Ok(Some(self.remember_token_version(project, user, tv)))
     }
 
-    /// Sürümü önbelleğe işler; geçerli (en büyük) sürümü döner.
+    /// Records the version in the cache; returns the current (largest) version.
     fn remember_token_version(&self, project: ProjectId, user: Uuid, tv: u32) -> u32 {
-        // Sürüm yalnızca artar: çıkıştan önce başlamış bir okuma eski değeri geri yazamaz. Önbellek
-        // dolunca temizlenmez (temizlik bu korumayı siler); yeni kullanıcılar her seferinde DB'den okunur.
-        // shortcut: kayıtlar hiç çıkmaz (silinen projeler dahil, en çok TV_CACHE_CAP); silinen
-        // kullanıcının kaydı silmede çıkarılır.
+        // The version only grows: a read that started before a sign-out cannot write back the
+        // old value. The cache is not purged when full (purging would remove this protection);
+        // new users are read from the DB every time.
+        // shortcut: entries are never evicted (including deleted projects, at most TV_CACHE_CAP);
+        // a deleted user's entry is removed on deletion.
         let key = (project, user);
         if self.token_versions.len() >= TV_CACHE_CAP && !self.token_versions.contains_key(&key) {
             return tv;
@@ -781,7 +803,7 @@ impl Auth {
             .0
     }
 
-    /// Oturumdaki kullanıcı; RLS kendi satırı dışında bir şey göstermez.
+    /// The signed-in user; RLS shows nothing but their own row.
     pub async fn user(&self, ctx: &Ctx<Authed>) -> Result<UserInfo, AuthError> {
         let pool = self.registry.get(ctx.project()).await?;
         let mut tx = pool.begin(ctx).await?;
@@ -797,8 +819,8 @@ impl Auth {
         })
     }
 
-    /// Yeni access + refresh çifti. `family`: döndürülen oturumun `(kimlik, başlangıç)`'ı; `None`
-    /// ise yeni oturum.
+    /// A new access + refresh pair. `family`: the `(id, start)` of the session being rotated;
+    /// `None` for a new session.
     async fn session(
         &self,
         project: ProjectId,
@@ -816,7 +838,7 @@ impl Auth {
             .insert_refresh_token(
                 project,
                 *user.as_uuid(),
-                i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?,
+                i32::try_from(tv).map_err(|_| AuthError::Internal("token_version overflowed"))?,
                 &TokenHash::of(&refresh_token),
                 REFRESH_TTL_SECS,
                 session_id,
@@ -833,7 +855,7 @@ impl Auth {
         })
     }
 
-    /// Önbellekte yoksa meta'dan okur; projede hiç yoksa üretip yazar.
+    /// Reads from meta if not cached; if the project has none, generates and writes one.
     async fn signing_key(&self, project: ProjectId) -> Result<Arc<SigningKey>, AuthError> {
         if let Some(k) = self.signing_keys.get(&project) {
             return Ok(k.clone());
@@ -852,11 +874,11 @@ impl Auth {
                 self.meta
                     .insert_signing_key_if_absent(project, kid.as_str(), &sealed?)
                     .await?;
-                // Eşzamanlı ilk istek kazandıysa onun anahtarı okunur.
+                // If a concurrent first request won, its key is read.
                 self.meta
                     .signing_key(project)
                     .await?
-                    .ok_or(DbError::Inconsistent("imza anahtarı yazıldıktan sonra yok"))?
+                    .ok_or(DbError::Inconsistent("signing key missing after write"))?
             }
         };
         let (kid, sealed) = stored;
@@ -882,7 +904,8 @@ fn now() -> UnixTime {
     UnixTime::from_secs(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
-/// Biçim denetimi; adresin gerçekten var olduğunu yalnızca doğrulama e-postası kanıtlar (henüz yok).
+/// Format check only; only a verification email proves the address really exists (not yet
+/// implemented).
 fn parse_email(raw: &str) -> Result<&str, AuthError> {
     let e = raw.trim();
     let ok = (3..=254).contains(&e.len())
@@ -903,12 +926,15 @@ mod tests {
 
     #[test]
     fn email_shape() {
-        assert_eq!(parse_email("  ali@ornek.com ").unwrap(), "ali@ornek.com");
+        assert_eq!(
+            parse_email("  alice@example.com ").unwrap(),
+            "alice@example.com"
+        );
         for bad in [
             "",
-            "ali",
-            "@ornek.com",
-            "ali@",
+            "alice",
+            "@example.com",
+            "alice@",
             "a b@c.d",
             "a@b@c",
             "a\n@b.c",

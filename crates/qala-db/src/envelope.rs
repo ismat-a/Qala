@@ -1,15 +1,16 @@
-//! Zarf şifreleme (AES-256-GCM): proje başına veri anahtarı (DEK) ana anahtarla sarılır,
-//! proje sırları DEK ile şifrelenir. Ana anahtar rotasyonu yalnızca DEK'i yeniden sarar
-//! ([`MasterKeys::rewrap`]); sırrın kendisi (şifreli metin) değişmez.
+//! Envelope encryption (AES-256-GCM): a per-project data key (DEK) is wrapped with the master
+//! key, and project secrets are encrypted with the DEK. Master key rotation only rewraps the DEK
+//! ([`MasterKeys::rewrap`]); the secret itself (the ciphertext) does not change.
 //!
-//! Ana anahtarlar bir anahtar halkasında ([`MasterKeys`]) tutulur: yeni sırlar yalnızca etkin
-//! (en yüksek sürümlü) anahtarla sarılır, eski sürümler yalnızca çözmek için yüklü kalır.
+//! Master keys are kept in a key ring ([`MasterKeys`]): new secrets are wrapped only with the
+//! active (highest version) key, and older versions stay loaded only for decryption.
 //!
-//! Her şifreli değer `nonce (12) || şifreli metin || etiket (16)` biçimindedir. AAD, değeri
-//! proje kimliğine, amacına ve (DEK için) ana anahtar sürümüne bağlar: bir projenin satırı
-//! başka projeye kopyalanırsa çözülmez.
+//! Every encrypted value has the form `nonce (12) || ciphertext || tag (16)`. The AAD binds the
+//! value to the project id, its purpose and (for the DEK) the master key version: a project's
+//! row copied into another project does not decrypt.
 //!
-//! `ring` kullanılır: rustls üzerinden zaten ağaçta, ayrı bir kripto crate'i eklemez.
+//! `ring` is used: it is already in the tree through rustls, so no separate crypto crate is
+//! added.
 
 use std::fmt;
 
@@ -23,39 +24,39 @@ const TAG_LEN: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
-    /// Yanlış anahtar, değiştirilmiş veri veya yanlış AAD. Ayrıntı bilinçli olarak yok.
-    #[error("şifreli değer çözülemedi")]
+    /// Wrong key, tampered data or wrong AAD. Details are deliberately left out.
+    #[error("encrypted value could not be decrypted")]
     Open,
-    #[error("şifreleme başarısız")]
+    #[error("encryption failed")]
     Seal,
-    /// Satırın ana anahtar sürümü halkada yok; `active` etkin sürümdür.
-    #[error("ana anahtar sürümü {stored} yüklü değil (etkin: {active})")]
+    /// The row's master key version is not in the ring; `active` is the active version.
+    #[error("master key version {stored} is not loaded (active: {active})")]
     UnknownMasterKey { stored: i16, active: i16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeyRingError {
-    #[error("ana anahtar yok")]
+    #[error("no master key")]
     Empty,
-    #[error("ana anahtar sürümü pozitif olmalı: {0}")]
+    #[error("master key version must be positive: {0}")]
     InvalidId(i16),
-    #[error("ana anahtar sürümü {0} iki kez yüklendi")]
+    #[error("master key version {0} loaded twice")]
     DuplicateId(i16),
-    /// Aynı anahtar iki sürümle yüklenmiş: rotasyon hiçbir şeyi değiştirmezdi.
-    #[error("ana anahtar sürüm {0} ile {1} aynı")]
+    /// The same key loaded under two versions: rotation would change nothing.
+    #[error("master key versions {0} and {1} are the same")]
     SameKey(i16, i16),
 }
 
-/// Ana anahtar. Yalnızca ortam değişkeni / dosyadan yüklenir (önyükleme ayarı).
+/// Master key. Loaded only from an environment variable / file (bootstrap setting).
 pub struct MasterKey {
     id: i16,
     key: LessSafeKey,
-    /// Aynı anahtarın iki sürümle yüklenmesini yakalamak için anahtarın SHA-256 özeti.
+    /// SHA-256 digest of the key, to catch the same key loaded under two versions.
     fingerprint: [u8; 32],
 }
 
 impl MasterKey {
-    /// `id`: rotasyonda artan sürüm numarası, `project_secrets.master_key_id`'ye yazılır.
+    /// `id`: version number that grows on rotation, written to `project_secrets.master_key_id`.
     pub fn from_bytes(id: i16, bytes: &[u8; KEY_LEN]) -> Self {
         let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
         let mut fingerprint = [0u8; 32];
@@ -72,14 +73,14 @@ impl MasterKey {
     }
 }
 
-/// Ana anahtar halkası: etkin anahtar en yüksek sürümlüdür ve yeni sırları o sarar; diğerleri
-/// yalnızca eski satırları çözmek ve [`MasterKeys::rewrap`] ile etkin anahtara taşımak içindir.
+/// Master key ring: the active key has the highest version and wraps new secrets; the others are
+/// only for decrypting old rows and moving them to the active key with [`MasterKeys::rewrap`].
 ///
-/// Rotasyon: yeni sürümü halkaya ekle, sunucuları yeniden başlat, `qala master-key rotate`
-/// çalıştır, eski sürüm hiçbir satırda kalmayınca halkadan çıkar.
+/// Rotation: add the new version to the ring, restart the servers, run `qala master-key rotate`,
+/// and remove the old version from the ring once no row uses it.
 #[derive(Debug)]
 pub struct MasterKeys {
-    /// Sürüme göre azalan; ilki etkin.
+    /// Descending by version; the first is active.
     keys: Vec<MasterKey>,
 }
 
@@ -106,12 +107,12 @@ impl MasterKeys {
         Ok(Self { keys })
     }
 
-    /// Tek anahtarlı halka (rotasyon yokken olağan durum).
+    /// A single-key ring (the usual case when not rotating).
     pub fn single(key: MasterKey) -> Self {
         Self { keys: vec![key] }
     }
 
-    /// Yeni sırları saran anahtar.
+    /// The key that wraps new secrets.
     pub fn active(&self) -> &MasterKey {
         &self.keys[0]
     }
@@ -120,7 +121,7 @@ impl MasterKeys {
         self.keys.iter().find(|k| k.id == id)
     }
 
-    /// Yüklü sürümler, azalan sırada.
+    /// Loaded versions, in descending order.
     pub fn ids(&self) -> impl Iterator<Item = i16> + '_ {
         self.keys.iter().map(|k| k.id)
     }
@@ -133,8 +134,9 @@ impl MasterKeys {
             })
     }
 
-    /// DEK'i etkin anahtarla yeniden sarar; şifreli metin aynen kalır. Sır zaten etkin
-    /// anahtarla sarılıysa `None`. DEK çözülemezse (yanlış anahtar, değiştirilmiş veri) hata.
+    /// Rewraps the DEK with the active key; the ciphertext stays as is. `None` if the secret is
+    /// already wrapped with the active key. Error if the DEK cannot be decrypted (wrong key,
+    /// tampered data).
     pub fn rewrap(
         &self,
         project: ProjectId,
@@ -168,7 +170,7 @@ impl fmt::Debug for MasterKey {
     }
 }
 
-/// Meta veritabanında saklanan şifreli proje sırrı.
+/// An encrypted project secret stored in the meta database.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealedSecret {
     pub master_key_id: i16,
@@ -184,18 +186,19 @@ impl fmt::Debug for SealedSecret {
     }
 }
 
-/// Şifreli proje sırrının amacı: AAD'ye girer, bir amaçla şifrelenen değer başka amaçla çözülmez.
+/// Purpose of an encrypted project secret: it goes into the AAD, so a value encrypted for one
+/// purpose does not decrypt for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretPurpose {
-    /// `p_<id>_login` şifresi.
+    /// Password of `p_<id>_login`.
     LoginPassword,
-    /// JWT imza anahtarı (Ed25519 PKCS#8).
+    /// JWT signing key (Ed25519 PKCS#8).
     SigningKey,
-    /// Webhook imza sırrı (HMAC-SHA256 anahtarı).
+    /// Webhook signing secret (HMAC-SHA256 key).
     WebhookSecret,
-    /// Kullanıcının TOTP sırrı (HMAC-SHA1 anahtarı).
+    /// A user's TOTP secret (HMAC-SHA1 key).
     TotpSecret,
-    /// OAuth sağlayıcısının istemci gizli anahtarı.
+    /// The OAuth provider's client secret.
     OAuthClientSecret,
 }
 
@@ -211,7 +214,7 @@ impl SecretPurpose {
     }
 }
 
-/// Sırrı yeni bir DEK ile şifreler ve DEK'i ana anahtarla sarar.
+/// Encrypts the secret with a new DEK and wraps the DEK with the master key.
 pub fn seal_project_secret(
     keys: &MasterKeys,
     project: ProjectId,
@@ -231,7 +234,7 @@ pub fn seal_project_secret(
     })
 }
 
-/// Çözülmüş sır; çağıran işi bitince sıfırlamalıdır.
+/// A decrypted secret; the caller must zero it when done.
 pub fn open_project_secret(
     keys: &MasterKeys,
     project: ProjectId,
@@ -255,7 +258,7 @@ pub fn open_project_secret(
     )
 }
 
-/// `p_<id>_login` şifresini şifreler.
+/// Encrypts the `p_<id>_login` password.
 pub fn seal_login_password(
     keys: &MasterKeys,
     project: ProjectId,
@@ -282,7 +285,7 @@ pub fn open_login_password(
     password
 }
 
-/// Yeni ana anahtar için 32 rastgele bayt (`qala master-key generate`).
+/// 32 random bytes for a new master key (`qala master-key generate`).
 pub fn generate_key() -> Result<[u8; KEY_LEN], CryptoError> {
     let mut key = [0u8; KEY_LEN];
     fill_random(&mut key)?;
@@ -293,22 +296,23 @@ fn dek_aad(project: ProjectId, master_key_id: i16) -> Vec<u8> {
     format!("qala/dek/v1/{}/{master_key_id}", project.get()).into_bytes()
 }
 
-/// `login-password` için önceki sürümle bayt bayt aynı: mevcut şifreli değerler geçerli kalır.
+/// Byte-for-byte the same as the previous version for `login-password`: existing encrypted
+/// values stay valid.
 fn purpose_aad(purpose: SecretPurpose, project: ProjectId) -> Vec<u8> {
     format!("qala/{}/v1/{}", purpose.as_str(), project.get()).into_bytes()
 }
 
 fn aes_key(bytes: &[u8; KEY_LEN]) -> LessSafeKey {
-    // 32 baytlık anahtar AES-256 için her zaman geçerlidir.
-    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).expect("32 bayt AES-256 anahtarı"))
+    // A 32-byte key is always valid for AES-256.
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).expect("32-byte AES-256 key"))
 }
 
 fn fill_random(buf: &mut [u8]) -> Result<(), CryptoError> {
     SystemRandom::new().fill(buf).map_err(|_| CryptoError::Seal)
 }
 
-/// Rastgele nonce: anahtar başına şifreleme sayısı çok düşük (DEK: 1, ana anahtar: sır başına 1,
-/// rotasyonda sır başına 1 daha).
+/// Random nonce: very few encryptions per key (DEK: 1, master key: 1 per secret, plus 1 per
+/// secret on rotation).
 fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut nonce = [0u8; NONCE_LEN];
     fill_random(&mut nonce)?;
@@ -382,17 +386,17 @@ mod tests {
         let m = master(1, 7);
         let s = seal_login_password(&m, pid(42), &SecretString::from("pw")).unwrap();
 
-        // aynı sürüm numarası, farklı anahtar
+        // same version number, different key
         assert!(matches!(
             open_login_password(&master(1, 8), pid(42), &s),
             Err(CryptoError::Open)
         ));
-        // başka projenin satırına kopyalanmış değer
+        // a value copied into another project's row
         assert!(matches!(
             open_login_password(&m, pid(43), &s),
             Err(CryptoError::Open)
         ));
-        // yüklü olmayan ana anahtar sürümü
+        // a master key version that is not loaded
         assert!(matches!(
             open_login_password(&master(2, 7), pid(42), &s),
             Err(CryptoError::UnknownMasterKey {
@@ -400,7 +404,7 @@ mod tests {
                 active: 2
             })
         ));
-        // değiştirilmiş şifreli metin ve kısa girdi
+        // tampered ciphertext and short input
         let mut t = s.clone();
         *t.ciphertext.last_mut().unwrap() ^= 1;
         assert!(matches!(
@@ -431,7 +435,7 @@ mod tests {
         let k = key(3, 0xAB);
         assert_eq!(format!("{k:?}"), "MasterKey { id: 3, .. }");
         let m = MasterKeys::single(k);
-        assert!(!format!("{m:?}").contains("171")); // 0xAB baytı hiçbir biçimde görünmez
+        assert!(!format!("{m:?}").contains("171")); // the 0xAB byte never shows up in any form
         let s = seal_login_password(&m, pid(1), &SecretString::from("pw")).unwrap();
         assert_eq!(format!("{s:?}"), "SealedSecret { master_key_id: 3, .. }");
     }
@@ -439,20 +443,20 @@ mod tests {
     #[test]
     fn ring_seals_with_highest_and_opens_all() {
         let old = master(1, 7);
-        let s1 = seal_login_password(&old, pid(9), &SecretString::from("eski")).unwrap();
+        let s1 = seal_login_password(&old, pid(9), &SecretString::from("old")).unwrap();
 
         let ring = MasterKeys::new(vec![key(1, 7), key(2, 8)]).unwrap();
         assert_eq!(ring.active().id(), 2);
         assert_eq!(ring.ids().collect::<Vec<_>>(), [2, 1]);
-        // eski satır halkadaki eski anahtarla çözülür
+        // the old row decrypts with the old key in the ring
         assert_eq!(
             open_login_password(&ring, pid(9), &s1)
                 .unwrap()
                 .expose_secret(),
-            "eski"
+            "old"
         );
-        // yeni satır etkin anahtarla sarılır
-        let s2 = seal_login_password(&ring, pid(9), &SecretString::from("yeni")).unwrap();
+        // a new row is wrapped with the active key
+        let s2 = seal_login_password(&ring, pid(9), &SecretString::from("new")).unwrap();
         assert_eq!(s2.master_key_id, 2);
         assert!(matches!(
             open_login_password(&old, pid(9), &s2),
@@ -466,25 +470,25 @@ mod tests {
     #[test]
     fn rewrap_moves_dek_to_active_key_only() {
         let old = master(1, 7);
-        let s = seal_project_secret(&old, pid(3), SecretPurpose::SigningKey, b"gizli").unwrap();
+        let s = seal_project_secret(&old, pid(3), SecretPurpose::SigningKey, b"secret").unwrap();
 
         let ring = MasterKeys::new(vec![key(2, 8), key(1, 7)]).unwrap();
         let r = ring.rewrap(pid(3), &s).unwrap().unwrap();
         assert_eq!(r.master_key_id, 2);
-        assert_eq!(r.ciphertext, s.ciphertext, "sır yeniden şifrelenmez");
+        assert_eq!(r.ciphertext, s.ciphertext, "the secret is not re-encrypted");
         assert_ne!(r.wrapped_dek, s.wrapped_dek);
 
-        // eski anahtar halkadan çıkarılınca da çözülür
+        // still decrypts once the old key is removed from the ring
         let new_only = master(2, 8);
         assert_eq!(
             open_project_secret(&new_only, pid(3), SecretPurpose::SigningKey, &r).unwrap(),
-            b"gizli"
+            b"secret"
         );
-        // zaten etkin anahtardaysa dokunulmaz
+        // left alone if already on the active key
         assert!(ring.rewrap(pid(3), &r).unwrap().is_none());
-        // başka projeye kopyalanmış satır yeniden sarılamaz
+        // a row copied to another project cannot be rewrapped
         assert!(matches!(ring.rewrap(pid(4), &s), Err(CryptoError::Open)));
-        // halkada olmayan sürüm
+        // a version not in the ring
         let s5 = seal_login_password(&master(5, 1), pid(3), &SecretString::from("x")).unwrap();
         assert!(matches!(
             ring.rewrap(pid(3), &s5),

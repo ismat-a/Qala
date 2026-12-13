@@ -1,6 +1,7 @@
-//! Vektör benzerlik araması (pgvector). Çağıranın rolüyle ve RLS altında, Data API'ye açık
-//! tablolarda çalışır: `ORDER BY kolon <işleç> $vektör LIMIT n`. Kolon tipi katalogdan denetlenir,
-//! boyut uyuşmazlığı sorgudan önce 400 döner. `hnsw` / `ivfflat` indeksi varsa PostgreSQL kullanır.
+//! Vector similarity search (pgvector). Runs with the caller's role and under RLS, on tables
+//! exposed by the Data API: `ORDER BY column <operator> $vector LIMIT n`. The column type is
+//! checked against the catalog, and a dimension mismatch returns 400 before the query. PostgreSQL
+//! uses an `hnsw` / `ivfflat` index if there is one.
 
 use serde_json::{Map, Value};
 
@@ -10,18 +11,18 @@ use crate::pool::TenantPool;
 use crate::rest::{Select, filters_sql};
 use crate::schema_cache::exposed_table;
 
-/// En fazla boyut (pgvector `vector` sınırı).
+/// Maximum dimensions (pgvector `vector` limit).
 pub const MAX_DIMS: usize = 16_000;
 pub const DEFAULT_K: u32 = 10;
 pub const MAX_K: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
-    /// `<=>`, 0 (aynı yön) .. 2.
+    /// `<=>`, 0 (same direction) .. 2.
     Cosine,
-    /// `<->`, Öklid uzaklığı.
+    /// `<->`, Euclidean distance.
     L2,
-    /// `<#>`, negatif iç çarpım (küçük olan daha benzer).
+    /// `<#>`, negative inner product (smaller is more similar).
     InnerProduct,
 }
 
@@ -50,9 +51,9 @@ pub struct VectorQuery {
     pub embedding: Vec<f32>,
     pub metric: Metric,
     pub k: u32,
-    /// Yalnızca kolon filtreleri (`order` / `limit` / `offset` yok).
+    /// Column filters only (no `order` / `limit` / `offset`).
     pub filter: Select,
-    /// Bu uzaklıktan büyük sonuçlar elenir.
+    /// Results farther than this distance are dropped.
     pub max_distance: Option<f64>,
 }
 
@@ -60,7 +61,8 @@ fn invalid(msg: impl Into<std::borrow::Cow<'static, str>>) -> DbError {
     DbError::InvalidQuery(msg.into())
 }
 
-/// En benzer satırlar, JSON dizi metni olarak; her satırda `_distance`, aranan kolon çıkarılmış.
+/// The most similar rows as JSON array text; each row has `_distance` and omits the searched
+/// column.
 pub async fn search<S: RoleState>(
     pool: &TenantPool,
     ctx: &Ctx<S>,
@@ -68,24 +70,26 @@ pub async fn search<S: RoleState>(
     q: &VectorQuery,
 ) -> Result<String, DbError> {
     if q.embedding.is_empty() || q.embedding.len() > MAX_DIMS {
-        return Err(invalid(format!("vektör 1..{MAX_DIMS} boyutlu olmalı")));
+        return Err(invalid(format!(
+            "vector must have 1..{MAX_DIMS} dimensions"
+        )));
     }
     if q.embedding.iter().any(|x| !x.is_finite()) {
-        return Err(invalid("vektörde NaN / sonsuz değer olamaz"));
+        return Err(invalid("vector cannot contain NaN / infinite values"));
     }
     if !q.filter.order.is_empty() || q.filter.limit.is_some() || q.filter.offset.is_some() {
-        return Err(invalid("filter yalnızca kolon koşulu alır"));
+        return Err(invalid("filter only accepts column conditions"));
     }
     if let Some(d) = q.max_distance
         && !d.is_finite()
     {
-        return Err(invalid("max_distance sayı olmalı"));
+        return Err(invalid("max_distance must be a number"));
     }
     let mut tx = pool.begin(ctx).await?;
     let t = exposed_table(&mut tx, table).await?;
     let col = t
         .column(&q.column)
-        .ok_or_else(|| invalid(format!("bilinmeyen kolon: {}", q.column)))?
+        .ok_or_else(|| invalid(format!("unknown column: {}", q.column)))?
         .clone();
     let name = t.name();
     let ty: Option<(String, i32)> = sqlx::query_as(
@@ -103,12 +107,12 @@ pub async fn search<S: RoleState>(
         Some((t, dims)) if t == "vector" => {
             if dims > 0 && usize::try_from(dims).ok() != Some(q.embedding.len()) {
                 return Err(invalid(format!(
-                    "kolon {dims} boyutlu, vektör {} boyutlu",
+                    "column has {dims} dimensions, vector has {}",
                     q.embedding.len()
                 )));
             }
         }
-        _ => return Err(invalid(format!("{} bir vector kolonu değil", q.column))),
+        _ => return Err(invalid(format!("{} is not a vector column", q.column))),
     }
     let (filter, conds) = filters_sql(&t, &q.filter.filters, 1)?;
     let op = q.metric.op();
@@ -145,16 +149,16 @@ pub async fn search<S: RoleState>(
     Ok(rows)
 }
 
-/// İstek gövdesi `filter` nesnesini (`{"kolon": "eq.değer"}`) `Select`'e çevirir.
+/// Converts the request body's `filter` object (`{"column": "eq.value"}`) into a `Select`.
 pub fn filter_from_json(v: Option<&Map<String, Value>>) -> Result<Select, DbError> {
     let mut params = Vec::new();
     for (k, v) in v.into_iter().flatten() {
         if matches!(k.as_str(), "order" | "limit" | "offset") {
-            return Err(invalid("filter yalnızca kolon koşulu alır"));
+            return Err(invalid("filter only accepts column conditions"));
         }
         let s = v
             .as_str()
-            .ok_or_else(|| invalid("filter değerleri metin olmalı (ör. \"eq.5\")"))?;
+            .ok_or_else(|| invalid("filter values must be strings (e.g. \"eq.5\")"))?;
         params.push((k.clone(), s.to_owned()));
     }
     Select::from_query(params)

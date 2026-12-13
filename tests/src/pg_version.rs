@@ -1,16 +1,16 @@
-//! Sunucu sürümü.
+//! Server version.
 
 use sqlx::{Connection, PgConnection};
 
 async fn connect() -> Option<PgConnection> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL yok, test atlandı");
+        eprintln!("DATABASE_URL not set, test skipped");
         return None;
     };
     Some(
         PgConnection::connect(&url)
             .await
-            .expect("PostgreSQL'e bağlanılamadı"),
+            .expect("could not connect to PostgreSQL"),
     )
 }
 
@@ -24,5 +24,5 @@ async fn server_is_pg19_or_newer() {
         .await
         .unwrap();
     let v: u32 = v.parse().unwrap();
-    assert!(v >= 190000, "PostgreSQL 19 gerekli, bulunan {v}");
+    assert!(v >= 190000, "PostgreSQL 19 required, found {v}");
 }

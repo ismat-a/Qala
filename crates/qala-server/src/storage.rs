@@ -1,16 +1,17 @@
-//! Storage (Faz 5, ilk dilim): bucket'lardaki dosyalar, yerel diskte.
+//! Storage (Phase 5, first slice): files in buckets, on local disk.
 //!
-//! - `PUT    /p/{id}/v1/storage/{bucket}/{*name}`: yükle (varsa 409; üzerine yazma yok)
-//! - `GET    /p/{id}/v1/storage/{bucket}/{*name}`: indir
-//! - `DELETE /p/{id}/v1/storage/{bucket}/{*name}`: sil
-//! - `GET    /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=`: listele
+//! - `PUT    /p/{id}/v1/storage/{bucket}/{*name}`: upload (409 if it exists; no overwrite)
+//! - `GET    /p/{id}/v1/storage/{bucket}/{*name}`: download
+//! - `DELETE /p/{id}/v1/storage/{bucket}/{*name}`: delete
+//! - `GET    /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=`: list
 //!
-//! Erişim Data API ile aynı: `apikey` + isteğe bağlı Bearer (`Caller`), kurallar
-//! `storage.objects` üzerindeki RLS politikaları. Dosya `QALA_STORAGE_DIR/<proje>/<nesne id>`
-//! yolunda; ad diske hiç yazılmaz (yol enjeksiyonu yok). Yükleme önce geçici dosyaya akar
-//! (boyut sınırı ve sha256 burada), kayıt çağıranın rolüyle eklenir, dosya yerine taşınır,
-//! sonra commit. Tarayıcı takılıysa (`Storage::with_scanner`) dosya kayıttan önce taranır
-//! (`crate::scan`). Tek düğüm içindir; S3 ve çok düğümlü depo sonraki dilimde.
+//! Access is the same as the Data API: `apikey` + optional Bearer (`Caller`); the rules are the
+//! RLS policies on `storage.objects`. The file lives at `QALA_STORAGE_DIR/<project>/<object id>`;
+//! the name is never written to disk (no path injection). An upload first streams to a temporary
+//! file (size limit and sha256 happen here), the record is inserted with the caller's role, the
+//! file is moved into place, then commit. If a scanner is attached (`Storage::with_scanner`), the
+//! file is scanned before the record (`crate::scan`). Single node only; S3 and multi-node
+//! storage come in a later slice.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -31,13 +32,13 @@ use uuid::Uuid;
 use crate::scan::{Verdict, VirusScanner};
 use crate::{ApiResult, Caller, json_text, rest_key};
 
-/// Bucket'ta sınır yoksa tek dosyanın üst sınırı.
+/// Maximum size of a single file when the bucket sets no limit.
 pub const DEFAULT_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_LIST: i64 = 1000;
 const READ_CHUNK: usize = 64 * 1024;
 
-/// Disk deposu.
+/// Disk storage.
 #[derive(Debug, Clone)]
 pub struct Storage {
     dir: PathBuf,
@@ -46,7 +47,7 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// `dir` yoksa ilk yüklemede oluşturulur.
+    /// `dir` is created on the first upload if it does not exist.
     pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
         Self {
             dir: dir.into(),
@@ -55,7 +56,8 @@ impl Storage {
         }
     }
 
-    /// Her yüklemeyi kayıttan önce tarar; zararlıysa `422`, tarayıcıya ulaşılamazsa `503`.
+    /// Scans every upload before the record is written; `422` if malicious, `503` if the scanner
+    /// is unreachable.
     pub fn with_scanner(mut self, scanner: Arc<dyn VirusScanner>) -> Self {
         self.scanner = Some(scanner);
         self
@@ -68,19 +70,20 @@ impl Storage {
         match s.scan(file).await {
             Ok(Verdict::Clean) => Ok(()),
             Ok(Verdict::Infected(sig)) => {
-                // Denetim: proje, bucket ve imza; nesne adı istemciden geldiği için yazılmaz.
+                // Audit: project, bucket and signature; the object name comes from the client,
+                // so it is not logged.
                 tracing::warn!(
                     target: "qala::audit",
                     project = project.get(),
                     bucket,
                     scanner = s.name(),
                     signature = %sig,
-                    "zararlı dosya yüklemesi reddedildi"
+                    "rejected malicious file upload"
                 );
-                Err(ApiError::Unprocessable("dosya zararlı içerik taşıyor".into()).into())
+                Err(ApiError::Unprocessable("file contains malicious content".into()).into())
             }
             Err(e) => {
-                tracing::error!(project = project.get(), scanner = s.name(), error = %e, "dosya taranamadı");
+                tracing::error!(project = project.get(), scanner = s.name(), error = %e, "scan failed");
                 Err(ApiError::Unavailable {
                     retry_after_secs: 30,
                 }
@@ -98,8 +101,8 @@ impl Storage {
     }
 }
 
-/// Nesne adı: `/` ile ayrılmış, boş, `.` ya da `..` parçası olmayan, NFC, en çok 1024 bayt;
-/// NUL, ters bölü ve kontrol karakteri yok.
+/// Object name: `/`-separated with no empty, `.` or `..` segment, NFC, at most 1024 bytes;
+/// no NUL, backslash or control characters.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
@@ -110,7 +113,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name.nfc().eq(name.chars())
 }
 
-/// Tarayıcıda betik çalıştırabilecek türler satır içi gösterilmez, indirilir.
+/// Types that could run scripts in the browser are not shown inline; they are downloaded.
 fn inline_safe(content_type: &str) -> bool {
     let base = content_type
         .split(';')
@@ -133,12 +136,12 @@ fn content_type(headers: &HeaderMap) -> ApiResult<String> {
         .to_str()
         .ok()
         .filter(|s| !s.is_empty() && s.len() <= 255 && s.contains('/'))
-        .ok_or_else(|| ApiError::InvalidInput("geçersiz content-type".into()))?;
+        .ok_or_else(|| ApiError::InvalidInput("invalid content-type".into()))?;
     Ok(s.to_owned())
 }
 
 fn storage_of(st: &Option<Arc<Storage>>) -> ApiResult<&Storage> {
-    // Depo yapılandırılmamışsa uç yok sayılır.
+    // If storage is not configured, the endpoint does not exist.
     Ok(st.as_deref().ok_or(ApiError::NotFound)?)
 }
 
@@ -149,12 +152,12 @@ fn check(bucket: &str, name: &str) -> ApiResult<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
     if !bucket_ok || !valid_name(name) {
-        return Err(ApiError::InvalidInput("geçersiz bucket veya nesne adı".into()).into());
+        return Err(ApiError::InvalidInput("invalid bucket or object name".into()).into());
     }
     Ok(())
 }
 
-/// Geçici dosya; bırakılırsa silinir (başarıda yerine taşınmış olur, silme sessizce başarısız).
+/// Temporary file; deleted on drop (on success it has been moved, so the delete quietly fails).
 struct TempFile(PathBuf);
 
 impl Drop for TempFile {
@@ -163,15 +166,15 @@ impl Drop for TempFile {
     }
 }
 
-/// Gövdeyi geçici dosyaya akıtır; (boyut, sha256). Sınır aşılırsa 413.
+/// Streams the body to a temporary file; returns (size, sha256). 413 if the limit is exceeded.
 async fn spool(body: Body, tmp: &FsPath, limit: u64) -> ApiResult<(u64, Vec<u8>)> {
-    let io = |e: std::io::Error| ApiError::internal(format!("depo yazılamadı: {e}"));
+    let io = |e: std::io::Error| ApiError::internal(format!("could not write to storage: {e}"));
     let mut file = tokio::fs::File::create(tmp).await.map_err(io)?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut size: u64 = 0;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| ApiError::InvalidInput("istek gövdesi okunamadı".into()))?;
+        let chunk = chunk.map_err(|_| ApiError::InvalidInput("cannot read request body".into()))?;
         size += chunk.len() as u64;
         if size > limit {
             return Err(ApiError::PayloadTooLarge.into());
@@ -210,7 +213,7 @@ pub(crate) async fn upload(
     }
 
     let dir = st.project_dir(key.project);
-    let io = |e: std::io::Error| ApiError::internal(format!("depo hazırlanamadı: {e}"));
+    let io = |e: std::io::Error| ApiError::internal(format!("could not prepare storage: {e}"));
     tokio::fs::create_dir_all(dir.join(".tmp"))
         .await
         .map_err(io)?;
@@ -236,7 +239,7 @@ pub(crate) async fn upload(
             Ok(json_text(StatusCode::CREATED, row))
         }
         Err(e) => {
-            // Taşındıysa ama commit olmadıysa dosya kayıtsız kalmasın.
+            // If the file was moved but the commit failed, do not leave it without a record.
             let _ = tokio::fs::remove_file(&dest).await;
             Err(e.into())
         }
@@ -259,10 +262,10 @@ pub(crate) async fn download(
     let file = match tokio::fs::File::open(st.object_path(key.project, obj.id)).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(object = %obj.id, "kaydı olan dosya diskte yok");
+            tracing::warn!(object = %obj.id, "file with a record is missing on disk");
             return Err(ApiError::NotFound.into());
         }
-        Err(e) => return Err(ApiError::internal(format!("dosya açılamadı: {e}")).into()),
+        Err(e) => return Err(ApiError::internal(format!("could not open file: {e}")).into()),
     };
     let stream = futures_util::stream::try_unfold(file, |mut f| async move {
         let mut buf = vec![0; READ_CHUNK];
@@ -320,7 +323,7 @@ pub(crate) async fn remove(
     if let Err(e) = tokio::fs::remove_file(st.object_path(key.project, obj)).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(object = %obj, error = %e, "silinen nesnenin dosyası kaldırılamadı");
+        tracing::warn!(object = %obj, error = %e, "could not remove a deleted object's file");
     }
     auth.relay_events_now(key.project).await;
     Ok(StatusCode::NO_CONTENT.into_response())

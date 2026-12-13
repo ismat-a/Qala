@@ -1,6 +1,6 @@
 [package]
 name = "qala-oauth"
-description = "OAuth 2.0 / OIDC sağlayıcıları: takılabilir arayüz, GitHub / Google / genel OIDC ayarları, PKCE"
+description = "OAuth 2.0 / OIDC providers: pluggable interface, GitHub / Google / generic OIDC settings, PKCE"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

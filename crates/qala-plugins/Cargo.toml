@@ -1,6 +1,6 @@
 [package]
 name = "qala-plugins"
-description = "WASM eklentileri: manifest, kum havuzu (fuel, bellek, süre), hook ve endpoint protokolü"
+description = "WASM plugins: manifest, sandbox (fuel, memory, time), hook and endpoint protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

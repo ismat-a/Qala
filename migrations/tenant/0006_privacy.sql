@@ -1,14 +1,15 @@
--- Kişisel veri hakları (KVKK md. 11, GDPR md. 15, 17, 20): kullanıcının verisini dışa aktarma
--- ve kullanıcıyı unutma. "Kullanıcının verisi": `auth.users (id)`'ye tek kolonlu yabancı anahtarla
--- bağlanan her tablodaki satırlar ve sahibi (`owner`) o kullanıcı olan Storage nesneleri.
+-- Personal data rights (KVKK Art. 11, GDPR Art. 15, 17, 20): exporting a user's data and
+-- forgetting the user. "The user's data": rows in every table linked to `auth.users (id)` by a
+-- single-column foreign key, plus Storage objects whose `owner` is that user.
 --
--- Silmede yabancı anahtarın kuralı ne olursa olsun satırlar açıkça silinir; zincirleme tablolar
--- birkaç turda (çocuk önce) temizlenir. Silinemeyen bir satır varsa (ör. FORCE RLS politikası
--- sahibin silmesine izin vermiyor) işlem tümüyle geri alınır, kullanıcı yarım silinmez.
--- Dosyaların kendisi diskte: silinen nesne kimlikleri döner, sunucu dosyaları kaldırır.
+-- On delete, rows are deleted explicitly whatever the foreign key's rule; chained tables are
+-- cleared over several passes (children first). If some row cannot be deleted (e.g. a FORCE RLS
+-- policy does not let the owner delete it) the whole transaction rolls back, so a user is never
+-- half deleted. The files themselves are on disk: deleted object ids are returned and the server
+-- removes the files.
 
--- Storage: `storage.objects` FORCE RLS altında. Sahip bu fonksiyonun içinde tüm nesneleri görür
--- (tablonun sahibi zaten odur; yeni yetki değil).
+-- Storage: `storage.objects` is under FORCE RLS. Inside this function the owner sees all objects
+-- (it already owns the table; this is not a new privilege).
 SET LOCAL ROLE {owner};
 DROP POLICY IF EXISTS qala_privacy ON storage.objects;
 CREATE POLICY qala_privacy ON storage.objects FOR ALL TO {owner}
@@ -16,13 +17,13 @@ CREATE POLICY qala_privacy ON storage.objects FOR ALL TO {owner}
     WITH CHECK (false);
 SET LOCAL ROLE {system};
 
--- Sahip kendi tablolarından kullanıcıya yabancı anahtar verebilir (`REFERENCES auth.users (id)`).
+-- The owner may add foreign keys from its own tables to users (`REFERENCES auth.users (id)`).
 GRANT REFERENCES (id) ON auth.users TO {owner};
 
 GRANT CREATE ON SCHEMA qala TO {owner};
 SET LOCAL ROLE {owner};
--- Kullanıcıyı gösteren kolonlar: `auth.users (id)`'ye tek kolonlu yabancı anahtar ya da yorumu
--- `qala:user` olan uuid kolon (`COMMENT ON COLUMN notes.owner IS 'qala:user'`).
+-- Columns that point to a user: a single-column foreign key to `auth.users (id)`, or a uuid column
+-- whose comment is `qala:user` (`COMMENT ON COLUMN notes.owner IS 'qala:user'`).
 CREATE OR REPLACE FUNCTION qala.user_columns() RETURNS TABLE (tbl text, col text)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -57,7 +58,7 @@ DECLARE
 BEGIN
     PERFORM set_config('qala.privacy', 'on', true);
     IF p_forget THEN
-        -- Çocuk tablolar önce silinmeli; sıra bilinmediği için ilerleme durana kadar turlar.
+        -- Child tables must go first; the order is unknown, so loop until progress stops.
         LOOP
             pass := pass + 1;
             failed := 0;
@@ -73,7 +74,7 @@ BEGIN
             END LOOP;
             EXIT WHEN failed = 0;
             IF pass > 1 AND failed >= pending THEN
-                RAISE EXCEPTION 'kullanıcının satırları silinemedi: yabancı anahtar döngüsü'
+                RAISE EXCEPTION 'could not delete the user''s rows: foreign key cycle'
                     USING ERRCODE = 'foreign_key_violation';
             END IF;
             pending := failed;
@@ -100,7 +101,7 @@ GRANT EXECUTE ON FUNCTION qala.user_data(uuid, boolean) TO {system};
 SET LOCAL ROLE {system};
 REVOKE CREATE ON SCHEMA qala FROM {owner};
 
--- Kullanıcı yoksa NULL.
+-- NULL if the user does not exist.
 CREATE OR REPLACE FUNCTION qala.export_user(p_id uuid) RETURNS jsonb
 LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -110,8 +111,8 @@ SET search_path = pg_catalog, pg_temp AS $$
     FROM auth.users u WHERE u.id = p_id
 $$;
 
--- Kullanıcı yoksa NULL; varsa verisi ve kaydı aynı transaction'da silinir, `user.deleted` olayı
--- da aynı transaction'da yazılır.
+-- NULL if the user does not exist; otherwise its data and record are deleted in one transaction,
+-- and the `user.deleted` event is written in the same transaction.
 CREATE OR REPLACE FUNCTION qala.forget_user(p_id uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$

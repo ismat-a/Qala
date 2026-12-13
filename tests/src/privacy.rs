@@ -1,5 +1,5 @@
-//! Kişisel veri hakları: kullanıcı verisini dışa aktarır, kendini siler; gizli anahtar aynısını
-//! bir kullanıcı için yapar. Silme yalnızca o kullanıcının satırlarına dokunur ve tek parçadır.
+//! Personal data rights: a user exports their data and deletes themselves; the secret key does
+//! the same for a given user. Deletion only touches that user's rows and is atomic.
 
 use axum::http::StatusCode;
 use qala_auth::apikey::KeyKind;
@@ -39,7 +39,7 @@ async fn users_can_export_and_forget_their_data() {
     let st = Stack::new(admin_or_skip!(), 1).await;
     let p = st.projects[0];
     let url = |s: &str| format!("/p/{}/v1/auth/{s}", p.get());
-    // `b_comments` `a_notes`'a bağlı: silme çocuk tabloyu önce temizlemeli.
+    // `b_comments` depends on `a_notes`: deletion must clear the child table first.
     st.prov
         .run_user_sql(
             p,
@@ -53,18 +53,18 @@ async fn users_can_export_and_forget_their_data() {
         .await
         .unwrap();
     let key = st.key(p).await;
-    let (ali, ali_t) = signup(&st, &key, "ali@ornek.com").await;
-    let (veli, veli_t) = signup(&st, &key, "veli@ornek.com").await;
+    let (alice, alice_t) = signup(&st, &key, "alice@example.com").await;
+    let (bob, bob_t) = signup(&st, &key, "bob@example.com").await;
     let mut db = st.db(p).await;
     for sql in [
-        "INSERT INTO a_notes VALUES (1, $1, 'ali not'), (2, $2, 'veli not')",
-        "INSERT INTO b_comments VALUES (1, 1, $1, 'ali yorum'), (2, 2, $2, 'veli yorum')",
-        "INSERT INTO c_tags VALUES ($1, 'ali etiket'), ($2, 'veli etiket')",
-        "INSERT INTO storage.buckets (id) VALUES ('belge')",
+        "INSERT INTO a_notes VALUES (1, $1, 'alice note'), (2, $2, 'bob note')",
+        "INSERT INTO b_comments VALUES (1, 1, $1, 'alice comment'), (2, 2, $2, 'bob comment')",
+        "INSERT INTO c_tags VALUES ($1, 'alice tag'), ($2, 'bob tag')",
+        "INSERT INTO storage.buckets (id) VALUES ('docs')",
     ] {
         let q = sqlx::query(sqlx::AssertSqlSafe(sql));
         let q = if sql.contains("$1") {
-            q.bind(ali).bind(veli)
+            q.bind(alice).bind(bob)
         } else {
             q
         };
@@ -72,31 +72,31 @@ async fn users_can_export_and_forget_their_data() {
     }
     sqlx::query(
         "INSERT INTO storage.objects (bucket, name, owner, size, content_type, sha256)
-         VALUES ('belge', 'ali.txt', $1, 3, 'text/plain', '\\x00'),
-                ('belge', 'veli.txt', $2, 4, 'text/plain', '\\x00')",
+         VALUES ('docs', 'alice.txt', $1, 3, 'text/plain', '\\x00'),
+                ('docs', 'bob.txt', $2, 4, 'text/plain', '\\x00')",
     )
-    .bind(ali)
-    .bind(veli)
+    .bind(alice)
+    .bind(bob)
     .execute(&mut db)
     .await
     .unwrap();
 
-    // Dışa aktarma: yalnızca kendi verisi; günde bir kez.
+    // Export: only the user's own data; once per day.
     let (s, v) = call(
         &st.app,
         "POST",
         &url("user/export"),
         &key,
-        Some(&ali_t),
+        Some(&alice_t),
         json!({}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["user"]["email"], "ali@ornek.com");
-    assert_eq!(v["tables"]["public.a_notes.owner"][0]["body"], "ali not");
+    assert_eq!(v["user"]["email"], "alice@example.com");
+    assert_eq!(v["tables"]["public.a_notes.owner"][0]["body"], "alice note");
     assert_eq!(
         v["tables"]["public.b_comments.author"][0]["body"],
-        "ali yorum"
+        "alice comment"
     );
     assert_eq!(
         v["tables"]["public.a_notes.owner"]
@@ -105,7 +105,7 @@ async fn users_can_export_and_forget_their_data() {
             .len(),
         1
     );
-    assert_eq!(v["storage"][0]["name"], "ali.txt");
+    assert_eq!(v["storage"][0]["name"], "alice.txt");
     assert_eq!(v["storage"].as_array().unwrap().len(), 1);
     assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(v["mfa"]["totp"], false);
@@ -114,20 +114,20 @@ async fn users_can_export_and_forget_their_data() {
         "POST",
         &url("user/export"),
         &key,
-        Some(&ali_t),
+        Some(&alice_t),
         json!({}),
     )
     .await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 
-    // Silme parola ister.
+    // Deletion requires the password.
     let (s, _) = call(
         &st.app,
         "POST",
         &url("user/forget"),
         &key,
-        Some(&ali_t),
-        json!({ "password": "yanlis-parola-123" }),
+        Some(&alice_t),
+        json!({ "password": "wrong-password-123" }),
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -136,7 +136,7 @@ async fn users_can_export_and_forget_their_data() {
         "POST",
         &url("user/forget"),
         &key,
-        Some(&ali_t),
+        Some(&alice_t),
         json!({ "password": PW }),
     )
     .await;
@@ -153,32 +153,32 @@ async fn users_can_export_and_forget_their_data() {
     .fetch_all(&mut db)
     .await
     .unwrap();
-    assert_eq!(left, ["veli etiket", "veli not", "veli yorum"]);
+    assert_eq!(left, ["bob comment", "bob note", "bob tag"]);
     let users: Vec<String> = sqlx::query_scalar("SELECT email FROM auth.users")
         .fetch_all(&mut db)
         .await
         .unwrap();
-    assert_eq!(users, ["veli@ornek.com"]);
+    assert_eq!(users, ["bob@example.com"]);
     let objs: Vec<String> = sqlx::query_scalar("SELECT name FROM storage.objects")
         .fetch_all(&mut db)
         .await
         .unwrap();
-    assert_eq!(objs, ["veli.txt"]);
+    assert_eq!(objs, ["bob.txt"]);
     let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM qala.events")
         .fetch_one(&mut db)
         .await
         .unwrap();
-    assert_eq!(pending, 0, "web kancası yok: olaylar taşınıp silindi");
-    assert!(st.meta.db.was_forgotten(p, ali).await.unwrap());
-    assert!(!st.meta.db.was_forgotten(p, veli).await.unwrap());
+    assert_eq!(pending, 0, "no webhook: events were moved and deleted");
+    assert!(st.meta.db.was_forgotten(p, alice).await.unwrap());
+    assert!(!st.meta.db.was_forgotten(p, bob).await.unwrap());
 
-    // Eski token ve parola artık geçmez.
+    // The old token and password no longer work.
     let (s, _) = call(
         &st.app,
         "GET",
         &url("user"),
         &key,
-        Some(&ali_t),
+        Some(&alice_t),
         Value::Null,
     )
     .await;
@@ -189,18 +189,18 @@ async fn users_can_export_and_forget_their_data() {
         &url("token?grant_type=password"),
         &key,
         None,
-        json!({ "email": "ali@ornek.com", "password": PW }),
+        json!({ "email": "alice@example.com", "password": PW }),
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Sunucu (gizli anahtar) bir kullanıcı için: yayımlanabilir anahtar ve Bearer reddedilir.
+    // Server (secret key) for a user: the publishable key and a Bearer are rejected.
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let admin = |u: Uuid| format!("admin/users/{u}");
     let (s, _) = call(
         &st.app,
         "GET",
-        &url(&format!("{}/export", admin(veli))),
+        &url(&format!("{}/export", admin(bob))),
         &key,
         None,
         Value::Null,
@@ -210,9 +210,9 @@ async fn users_can_export_and_forget_their_data() {
     let (s, _) = call(
         &st.app,
         "DELETE",
-        &url(&admin(veli)),
+        &url(&admin(bob)),
         &sk,
-        Some(&veli_t),
+        Some(&bob_t),
         Value::Null,
     )
     .await;
@@ -220,43 +220,27 @@ async fn users_can_export_and_forget_their_data() {
     let (s, v) = call(
         &st.app,
         "GET",
-        &url(&format!("{}/export", admin(veli))),
+        &url(&format!("{}/export", admin(bob))),
         &sk,
         None,
         Value::Null,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["user"]["email"], "veli@ornek.com");
+    assert_eq!(v["user"]["email"], "bob@example.com");
     let (s, _) = call(
         &st.app,
         "GET",
-        &url(&format!("{}/export", admin(ali))),
+        &url(&format!("{}/export", admin(alice))),
         &sk,
         None,
         Value::Null,
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, v) = call(
-        &st.app,
-        "DELETE",
-        &url(&admin(veli)),
-        &sk,
-        None,
-        Value::Null,
-    )
-    .await;
+    let (s, v) = call(&st.app, "DELETE", &url(&admin(bob)), &sk, None, Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (s, _) = call(
-        &st.app,
-        "DELETE",
-        &url(&admin(veli)),
-        &sk,
-        None,
-        Value::Null,
-    )
-    .await;
+    let (s, _) = call(&st.app, "DELETE", &url(&admin(bob)), &sk, None, Value::Null).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let n: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM a_notes) + (SELECT count(*) FROM auth.users)",
@@ -270,8 +254,8 @@ async fn users_can_export_and_forget_their_data() {
     st.cleanup().await;
 }
 
-/// Başkasının satırı kullanıcının satırına bağlıysa silme tümüyle geri alınır: kullanıcı yarım
-/// silinmez.
+/// If someone else's row depends on the user's row, the deletion is fully rolled back: the user is
+/// never half deleted.
 #[tokio::test]
 async fn forget_is_all_or_nothing() {
     let st = Stack::new(admin_or_skip!(), 1).await;
@@ -285,10 +269,10 @@ async fn forget_is_all_or_nothing() {
         .await
         .unwrap();
     let key = st.key(p).await;
-    let (ali, _) = signup(&st, &key, "ali@ornek.com").await;
+    let (alice, _) = signup(&st, &key, "alice@example.com").await;
     let mut db = st.db(p).await;
     sqlx::query("INSERT INTO posts VALUES (1, $1)")
-        .bind(ali)
+        .bind(alice)
         .execute(&mut db)
         .await
         .unwrap();
@@ -300,7 +284,7 @@ async fn forget_is_all_or_nothing() {
     let (s, v) = call(
         &st.app,
         "DELETE",
-        &format!("/p/{}/v1/auth/admin/users/{ali}", p.get()),
+        &format!("/p/{}/v1/auth/admin/users/{alice}", p.get()),
         &sk,
         None,
         Value::Null,
@@ -313,8 +297,8 @@ async fn forget_is_all_or_nothing() {
     .fetch_one(&mut db)
     .await
     .unwrap();
-    assert_eq!(n, 2, "hiçbir şey silinmedi");
-    assert!(!st.meta.db.was_forgotten(p, ali).await.unwrap());
+    assert_eq!(n, 2, "nothing was deleted");
+    assert!(!st.meta.db.was_forgotten(p, alice).await.unwrap());
 
     drop(db);
     st.cleanup().await;

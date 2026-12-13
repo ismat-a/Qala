@@ -1,5 +1,5 @@
-//! Yönetim paneli: sayfa sır içermez ve sıkı başlıklarla gelir; panel uçları yalnızca gizli
-//! anahtarla (Bearer olmadan) çalışır, tabloların Data API durumunu ve kullanıcıları gösterir.
+//! Admin panel: the page holds no secrets and is served with strict headers; panel endpoints
+//! only work with the secret key (without a Bearer) and show tables' Data API status and users.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -19,7 +19,7 @@ async fn admin_panel_and_endpoints() {
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let app = &st.app;
 
-    // Sayfa ve dosyaları: anahtarsız, sır yok, CSP + çerçeve yasağı.
+    // The page and its files: no key, no secrets, CSP + framing ban.
     for (path, ty) in [
         ("admin", "text/html"),
         ("admin/app.js", "text/javascript"),
@@ -47,7 +47,7 @@ async fn admin_panel_and_endpoints() {
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(
             !text.contains("innerHTML"),
-            "{path}: veri yalnızca textContent ile yazılır"
+            "{path}: data is only written via textContent"
         );
     }
 
@@ -65,7 +65,7 @@ async fn admin_panel_and_endpoints() {
         )
         .await
         .unwrap();
-    for email in ["ayse@ornek.com", "mehmet@ornek.com", "ali@baska.net"] {
+    for email in ["alice@example.com", "bob@example.com", "carol@other.net"] {
         let (s, _) = call(
             app,
             "POST",
@@ -79,19 +79,19 @@ async fn admin_panel_and_endpoints() {
     }
 
     let overview = format!("/p/{n}/v1/admin/overview");
-    // Yayımlanabilir anahtar ve anahtarsız istek reddedilir.
+    // The publishable key and a request without a key are rejected.
     let (s, _) = call(app, "GET", &overview, &pk, None, Value::Null).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = call(app, "GET", &overview, "", None, Value::Null).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // Gizli anahtar + Bearer (kullanıcı adına) da reddedilir.
+    // Secret key + Bearer (on behalf of a user) is rejected too.
     let (_, v) = call(
         app,
         "POST",
         &format!("/p/{n}/v1/auth/token?grant_type=password"),
         &pk,
         None,
-        json!({"email": "ayse@ornek.com", "password": PW}),
+        json!({"email": "alice@example.com", "password": PW}),
     )
     .await;
     let at = v["access_token"].as_str().unwrap().to_owned();
@@ -110,7 +110,7 @@ async fn admin_panel_and_endpoints() {
     assert_eq!(find("secret_stuff")["api_exposed"], false);
     assert!(v["usage"].is_array() && v["webhooks"].is_array());
 
-    // Panelin tablo görünümü Data API'yi kullanır.
+    // The panel's table view uses the Data API.
     let (s, rows) = call(
         app,
         "GET",
@@ -123,7 +123,7 @@ async fn admin_panel_and_endpoints() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(rows.as_array().unwrap().len(), 2);
 
-    // Kullanıcılar: arama, sayfalama, parola özeti yok.
+    // Users: search, paging, no password hash.
     let users = format!("/p/{n}/v1/admin/users");
     let (s, v) = call(app, "GET", &users, &sk, None, Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -134,7 +134,7 @@ async fn admin_panel_and_endpoints() {
     let (_, v) = call(
         app,
         "GET",
-        &format!("{users}?search=ORNEK.com"),
+        &format!("{users}?search=EXAMPLE.com"),
         &sk,
         None,
         Value::Null,
@@ -144,7 +144,7 @@ async fn admin_panel_and_endpoints() {
     let (_, v) = call(
         app,
         "GET",
-        &format!("{users}?search=ornek&limit=1&offset=1"),
+        &format!("{users}?search=example&limit=1&offset=1"),
         &sk,
         None,
         Value::Null,
@@ -155,7 +155,7 @@ async fn admin_panel_and_endpoints() {
     let (_, v) = call(
         app,
         "GET",
-        &format!("{users}?search=yok"),
+        &format!("{users}?search=nobody"),
         &sk,
         None,
         Value::Null,
@@ -165,7 +165,7 @@ async fn admin_panel_and_endpoints() {
     let (s, _) = call(
         app,
         "GET",
-        &format!("{users}?bilinmeyen=1"),
+        &format!("{users}?unknown=1"),
         &sk,
         None,
         Value::Null,

@@ -1,5 +1,6 @@
-//! WASM eklenti kayıtları (`qala_meta.plugins`). Manifest ve modül burada saklanır; derleme ve çalıştırma
-//! `qala-plugins`'tedir. Modül baytları yalnızca sunucunun önbelleğinde yoksa okunur.
+//! WASM plugin records (`qala_meta.plugins`). The manifest and module are stored here; compiling
+//! and running them lives in `qala-plugins`. Module bytes are read only when they are not in the
+//! server's cache.
 
 use qala_types::ProjectId;
 use serde_json::Value;
@@ -7,10 +8,10 @@ use serde_json::Value;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Proje başına en çok eklenti.
+/// Maximum plugins per project.
 pub const MAX_PLUGINS: i64 = 32;
 
-/// Yüklenecek eklenti.
+/// A plugin to install.
 #[derive(Debug, Clone)]
 pub struct NewPlugin<'a> {
     pub name: &'a str,
@@ -22,7 +23,7 @@ pub struct NewPlugin<'a> {
     pub sha256: &'a [u8; 32],
 }
 
-/// Çalıştırmak için gereken bilgi (modül baytları olmadan).
+/// What is needed to run it (without the module bytes).
 #[derive(Debug, Clone)]
 pub struct PluginRef {
     pub name: String,
@@ -30,7 +31,7 @@ pub struct PluginRef {
     pub sha256: Vec<u8>,
 }
 
-/// Liste görünümü.
+/// List view.
 #[derive(Debug, Clone)]
 pub struct PluginView {
     pub name: String,
@@ -43,7 +44,7 @@ pub struct PluginView {
     pub updated_at: String,
 }
 
-/// (ad, tür, sürüm, olaylar, açık, boyut, özet, güncellenme).
+/// (name, kind, version, events, enabled, size, digest, updated at).
 type ViewRow = (
     String,
     String,
@@ -56,7 +57,7 @@ type ViewRow = (
 );
 
 impl MetaDb {
-    /// Ekler ya da aynı adlı eklentiyi değiştirir. Sınır aşılırsa `InvalidQuery`.
+    /// Adds a plugin or replaces the one with the same name. `InvalidQuery` past the limit.
     pub async fn put_plugin(&self, project: ProjectId, p: &NewPlugin<'_>) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('qala.plugins', $1))")
@@ -72,7 +73,7 @@ impl MetaDb {
         .await?;
         if !exists && count >= MAX_PLUGINS {
             return Err(DbError::InvalidQuery(
-                "proje başına en çok 32 eklenti".into(),
+                "at most 32 plugins per project".into(),
             ));
         }
         sqlx::query(
@@ -121,7 +122,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Siler; yoksa `false`.
+    /// Deletes it; `false` if missing.
     pub async fn delete_plugin(&self, project: ProjectId, name: &str) -> Result<bool, DbError> {
         let r = sqlx::query("DELETE FROM plugins WHERE project_id = $1 AND name = $2")
             .bind(project.get())
@@ -131,7 +132,7 @@ impl MetaDb {
         Ok(r.rows_affected() > 0)
     }
 
-    /// Açar / kapatır; yoksa `false`.
+    /// Enables / disables it; `false` if missing.
     pub async fn set_plugin_enabled(
         &self,
         project: ProjectId,
@@ -149,7 +150,7 @@ impl MetaDb {
         Ok(r.rows_affected() > 0)
     }
 
-    /// Açık endpoint eklentisi.
+    /// An enabled endpoint plugin.
     pub async fn endpoint_plugin(
         &self,
         project: ProjectId,
@@ -170,7 +171,7 @@ impl MetaDb {
         }))
     }
 
-    /// Bir olaya bağlı açık hook'lar, ad sırasıyla.
+    /// Enabled hooks bound to an event, in name order.
     pub async fn hook_plugins(
         &self,
         project: ProjectId,
@@ -194,7 +195,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Modül baytları (önbellekte yoksa).
+    /// Module bytes (when not in the cache).
     pub async fn plugin_wasm(
         &self,
         project: ProjectId,

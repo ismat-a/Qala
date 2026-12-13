@@ -1,6 +1,6 @@
 [package]
 name = "qala-server"
-description = "axum router, tower katmanları, handler'lar, admin API"
+description = "axum router, tower layers, handlers, admin API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

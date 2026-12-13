@@ -1,9 +1,10 @@
-//! Passkey (WebAuthn) kaydı ve girişi. Proje RP kimliği ile izinli origin'leri ayarlamadıysa uçlar
-//! kapalıdır. Kayıt oturum açmış kullanıcıyla yapılır; giriş keşfedilebilir anahtarla, e-posta
-//! sormadan olur. Passkey kullanıcı doğrulaması (UV) zorunlu olduğundan kendi başına iki etkenlidir:
-//! TOTP açık kullanıcı da passkey ile ikinci adım istenmeden girer.
-// shortcut: attestation istenmez ("none"); kurumsal cihaz kısıtı gerekirse attestation doğrulaması
-// ve AAGUID listesi eklenir.
+//! Passkey (WebAuthn) registration and sign-in. The endpoints are disabled unless the project has
+//! set its RP id and allowed origins. Registration is done by a signed-in user; sign-in uses a
+//! discoverable credential, without asking for an email. User verification (UV) is required, so a
+//! passkey is two-factor on its own: a user with TOTP enabled also signs in with a passkey without
+//! being asked for a second factor.
+// shortcut: no attestation is requested ("none"); attestation verification and an AAGUID list
+// are added if enterprise device restrictions are needed.
 
 use qala_db::passkeys::{NewPasskey, PasskeyView, StoredPasskey};
 use qala_webauthn as wa;
@@ -11,7 +12,7 @@ use serde_json::Value as Json;
 
 use super::*;
 
-/// Tarayıcıya verilecek seçenekler ve doğrulamada geri gönderilecek görev kimliği.
+/// Options for the browser, and the challenge id to send back for verification.
 #[derive(Debug, Serialize)]
 pub struct PasskeyOptions {
     pub challenge_id: Uuid,
@@ -32,7 +33,7 @@ impl Auth {
             .await?
             .ok_or(AuthError::PasskeysDisabled)?;
         wa::RelyingParty::new(&id, &id, origins)
-            .map_err(|_| AuthError::Internal("projenin WebAuthn ayarı geçersiz"))
+            .map_err(|_| AuthError::Internal("invalid project WebAuthn settings"))
     }
 
     pub async fn passkey_register_options(
@@ -77,9 +78,11 @@ impl Auth {
             .filter(|n| !n.is_empty())
             .unwrap_or("passkey");
         if name.chars().count() > 64 || name.chars().any(char::is_control) {
-            return Err(AuthError::PasskeyRejected("ad en çok 64 karakter olmalı"));
+            return Err(AuthError::PasskeyRejected(
+                "name must be at most 64 characters",
+            ));
         }
-        let alg = i32::try_from(cred.alg).map_err(|_| AuthError::PasskeyRejected("algoritma"))?;
+        let alg = i32::try_from(cred.alg).map_err(|_| AuthError::PasskeyRejected("algorithm"))?;
         self.meta
             .add_passkey(
                 project,
@@ -119,7 +122,8 @@ impl Auth {
         }
     }
 
-    /// Giriş seçenekleri; kimlik bilgisi listesi boştur (tarayıcı keşfedilebilir anahtarı sunar).
+    /// Sign-in options; the credential list is empty (the browser offers a discoverable
+    /// credential).
     pub async fn passkey_login_options(
         &self,
         project: ProjectId,
@@ -136,8 +140,8 @@ impl Auth {
         })
     }
 
-    /// İmzalı yanıt → oturum. Görev tek kullanımlıktır; her hata 401'dir (hangi adımın
-    /// tutmadığı söylenmez).
+    /// Signed response → session. The challenge is single-use; every error is 401 (which step
+    /// failed is not disclosed).
     pub async fn passkey_login(
         &self,
         project: ProjectId,

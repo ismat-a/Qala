@@ -1,90 +1,90 @@
-# WASM eklentileri
+# WASM plugins
 
-Eklenti, proje başına yüklenen bir WebAssembly modülüdür. İki türü vardır:
+A plugin is a WebAssembly module uploaded per project. There are two kinds:
 
-- **endpoint:** `POST /p/{id}/v1/fn/{ad}` ile çağrılan küçük bir sunucu fonksiyonu.
-- **hook:** Data API yazımından hemen önce çalışır (`before_insert:<tablo>`, `before_update:<tablo>`);
-  satırı değiştirebilir ya da isteği reddedebilir.
+- **endpoint:** a small server function called with `POST /p/{id}/v1/fn/{name}`.
+- **hook:** runs right before a Data API write (`before_insert:<table>`, `before_update:<table>`); it can change
+  the row or reject the request.
 
-Modül, Qala sürecinin içinde wasmtime kum havuzunda çalışır. Dosya sistemi, ağ, ortam değişkeni ve saat
-yoktur; WASI bağlanmaz. Tek host fonksiyonu, manifest izin verirse `qala.log`'dur.
+The module runs inside the Qala process in a wasmtime sandbox. There is no file system, network, environment
+variables or clock; WASI is not linked. The only host function is `qala.log`, if the manifest allows it.
 
-## Yükleme
+## Uploading
 
 ```sh
-qala plugin add <proje> slug.wasm --manifest qala-plugin.toml   # aynı adlı eklentiyi değiştirir
-qala plugin list <proje>
-qala plugin disable <proje> slug    # enable ile geri açılır
-qala plugin rm <proje> slug
+qala plugin add <project> slug.wasm --manifest qala-plugin.toml   # replaces a plugin with the same name
+qala plugin list <project>
+qala plugin disable <project> slug    # re-enable with enable
+qala plugin rm <project> slug
 ```
 
-`add` modülü derler, ABI'yi ve içe aktarımları denetler; izinsiz bir içe aktarım isteyen modül yüklenmez.
-Modül ve manifest meta veritabanında (`plugins` tablosu) durur; sunucular derlenmiş modülü özetine göre
-bellekte tutar, değişiklik yeniden başlatma istemez. Proje başına en çok 32 eklenti, modül başına 8 MB.
+`add` compiles the module and checks its ABI and imports; a module that asks for an import it is not allowed is
+not loaded. The module and manifest live in the meta database (`plugins` table); servers keep the compiled module
+in memory keyed by its digest, and changes need no restart. At most 32 plugins per project, 8 MB per module.
 
 ## Manifest (`qala-plugin.toml`)
 
 ```toml
-name        = "slug"                    # a-z ile başlar; a-z 0-9 - _
+name        = "slug"                    # starts with a-z; a-z 0-9 - _
 version     = "0.1.0"
 kind        = "hook"                    # hook | endpoint
-events      = ["before_insert:notes", "before_update:notes"]   # yalnızca hook
-description = "Başlıktan slug üretir"
+events      = ["before_insert:notes", "before_update:notes"]   # hooks only
+description = "Builds a slug from the title"
 
 [permissions]
-log         = true                      # qala.log (sunucu loguna, çağrı başına en çok 50 satır)
-max_memory  = "16MB"                    # varsayılan 16MB, en çok 64MB
-max_fuel    = 100_000_000               # yaklaşık komut sayısı; varsayılan 100M, en çok 5G
-timeout_ms  = 1000                      # duvar saati; varsayılan 1000, en çok 10000
+log         = true                      # qala.log (to the server log, at most 50 lines per call)
+max_memory  = "16MB"                    # default 16MB, at most 64MB
+max_fuel    = 100_000_000               # roughly the instruction count; default 100M, at most 5G
+timeout_ms  = 1000                      # wall clock; default 1000, at most 10000
 ```
 
-Bilinmeyen alan reddedilir (örneğin `net` izni henüz yok).
+Unknown fields are rejected (for example, there is no `net` permission yet).
 
 ## ABI (v1)
 
-Hedef `wasm32-unknown-unknown`. Modül şunları dışa aktarır:
+The target is `wasm32-unknown-unknown`. The module exports:
 
-| Ad | İmza | Görev |
+| Name | Signature | Purpose |
 | --- | --- | --- |
-| `memory` | 32 bit, paylaşımsız | Girdi ve çıktı burada |
-| `qala_alloc` | `(len: i32) -> i32` | Girdi için `len` baytlık yer ayırır |
-| `qala_handle` | `(ptr: i32, len: i32) -> i64` | Girdiyi işler, çıktıyı `(ptr << 32) \| len` olarak döner (len 0: çıktı yok) |
+| `memory` | 32-bit, not shared | Input and output live here |
+| `qala_alloc` | `(len: i32) -> i32` | Reserves `len` bytes for the input |
+| `qala_handle` | `(ptr: i32, len: i32) -> i64` | Processes the input, returns the output as `(ptr << 32) \| len` (len 0: no output) |
 
-İsteğe bağlı içe aktarım: `qala.log(ptr: i32, len: i32)`. Girdi ve çıktı UTF-8 JSON'dur, en çok 1 MB.
-Her çağrı yeni bir örnek demektir; çağrılar arası durum kalmaz.
+Optional import: `qala.log(ptr: i32, len: i32)`. Input and output are UTF-8 JSON, at most 1 MB. Every call gets a
+new instance; no state is kept between calls.
 
 ### Endpoint
 
-Girdi:
+Input:
 
 ```json
-{"kind": "endpoint", "name": "slug", "body": <istek gövdesi ya da null>,
- "auth": {"role": "anon" | "user" | "service", "user": "<kullanıcı kimliği>" | null}}
+{"kind": "endpoint", "name": "slug", "body": <request body or null>,
+ "auth": {"role": "anon" | "user" | "service", "user": "<user id>" | null}}
 ```
 
-Çıktı yalnızca `status` ve / veya `body` anahtarlı bir nesneyse zarf sayılır (`status` 200-499).
-Başka her JSON 200 ile gövde olarak döner; boş çıktı `204`'tür. İstek `apikey` ister; Bearer varsa
-`auth.role` `user` olur. `auth` bilgi amaçlıdır, eklenti veritabanına erişemez.
+The output counts as an envelope only if it is an object whose keys are `status` and / or `body` (`status`
+200-499). Any other JSON is returned as the body with 200; empty output is `204`. The request needs `apikey`; with
+a Bearer token `auth.role` is `user`. `auth` is informational; the plugin cannot access the database.
 
 ### Hook
 
-Girdi:
+Input:
 
 ```json
 {"kind": "hook", "event": "before_insert", "table": "notes", "row": {...}, "auth": {...}}
 ```
 
-Çıktı: boş ya da `{}` satırı değiştirmez; `{"row": {...}}` satırın yerine geçer; `{"reject": "mesaj"}`
-isteği `422` ile reddeder (mesaj istemciye gider, en çok 200 karakter). Aynı olaya bağlı hook'lar ad
-sırasıyla zincirlenir. `before_update`'te `row` güncellenecek alanlardır, mevcut satır değildir.
-Değişen satıra RLS ve kolon izinleri yine uygulanır: hook yetki yükseltemez.
+Output: empty or `{}` leaves the row unchanged; `{"row": {...}}` replaces the row; `{"reject": "message"}`
+rejects the request with `422` (the message goes to the client, at most 200 characters). Hooks bound to the same
+event are chained in name order. In `before_update`, `row` is the fields being updated, not the existing row.
+RLS and column permissions still apply to the changed row: a hook cannot escalate privileges.
 
-### Hatalar
+### Errors
 
-Yakıt ya da süre biterse istek `504`, bellek sınırı, tuzak ya da geçersiz çıktı `500` döner ve ayrıntı
-sunucu loguna yazılır. Hook başarısız olursa yazım yapılmaz.
+If fuel or time runs out the request returns `504`; a memory limit, a trap or invalid output returns `500`, and
+the details go to the server log. If a hook fails, the write does not happen.
 
-## Rust ile örnek
+## Example in Rust
 
 ```toml
 # Cargo.toml
@@ -111,7 +111,7 @@ pub extern "C" fn qala_handle(ptr: i32, len: i32) -> i64 {
     let req: serde_json::Value = serde_json::from_slice(input).unwrap_or_default();
     let mut row = req["row"].as_object().cloned().unwrap_or_default();
     let Some(title) = row.get("title").and_then(|t| t.as_str()) else {
-        return 0; // değişiklik yok
+        return 0; // no change
     };
     let slug: String = title
         .to_lowercase()
@@ -126,16 +126,16 @@ pub extern "C" fn qala_handle(ptr: i32, len: i32) -> i64 {
 }
 ```
 
-Testlerde kullanılan küçük WAT modülleri `tests/src/plugins.rs` ve `crates/qala-plugins/src/runtime.rs`
-içindedir.
+The small WAT modules used in tests are in `tests/src/plugins.rs` and `crates/qala-plugins/src/runtime.rs`.
 
-## Sınırlar ve kalanlar
+## Limits and remaining work
 
-- Tasarımdaki `qala.query()` (çağıranın RLS'iyle Data API sorgusu) ve `qala.fetch()` (izinli alan
-  adlarına, SSRF korumalı) host fonksiyonları henüz yok; eklentiler yalnızca girdiyle çalışır.
-- `before_signup` / `after_signup`, dosya işleme adımı ve `abuse-check` türleri yok.
-- MCP yazma araçları ve formlar hook'lardan geçmez; yalnızca Data API `POST` / `PATCH`.
-- Proje kopyası ve yedek eklentileri taşımaz; yeni projede `qala plugin add` ile yeniden yüklenir.
-- Panelden yükleme ve izin onayı yok; yükleme CLI ile operatörün işidir.
-- Kum havuzu süreç içidir. Güvenilmeyen, çok kiracılı kurulumlarda eklenti yükleme yetkisi yalnızca
-  operatörde kalmalıdır (tasarım Y27: süreç izolasyonu).
+- The design's `qala.query()` (a Data API query with the caller's RLS) and `qala.fetch()` (to allowed domains,
+  SSRF protected) host functions do not exist yet; plugins work only with their input.
+- No `before_signup` / `after_signup`, file processing step or `abuse-check` kinds.
+- MCP write tools and forms do not go through hooks; only Data API `POST` / `PATCH` do.
+- Project branches and backups do not carry plugins; upload them again in the new project with
+  `qala plugin add`.
+- No uploading or permission approval from the panel; uploading is the operator's job, through the CLI.
+- The sandbox is in-process. In untrusted, multi-tenant setups the right to upload plugins must stay with the
+  operator only (design Y27: process isolation).

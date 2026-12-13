@@ -1,5 +1,5 @@
-//! API anahtarı yaşam döngüsü uçtan uca: gizli anahtar `service` rolü, süre sonu, rotasyon
-//! örtüşmesi, toplu `last_used_at` yazımı.
+//! API key lifecycle end to end: the secret key's `service` role, expiry, rotation overlap,
+//! batched `last_used_at` writes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,7 @@ async fn secret_key_is_service_role_and_bypasses_rls() {
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     let app = &st.app;
 
-    // `service` için ayrı GRANT yazılmaz: varsayılan yetkiler (tenant migration 2) verir.
+    // No separate GRANT for `service`: default privileges (tenant migration 2) grant it.
     st.prov
         .run_user_sql(
             p,
@@ -44,33 +44,41 @@ async fn secret_key_is_service_role_and_bypasses_rls() {
         .await
         .unwrap();
     let rest = format!("/p/{n}/v1/rest/notes");
-    let (_, ali) = call(
+    let (_, alice) = call(
         app,
         "POST",
         &format!("/p/{n}/v1/auth/signup"),
         &pk,
         None,
-        json!({"email": "ali@ornek.com", "password": PW}),
+        json!({"email": "alice@example.com", "password": PW}),
     )
     .await;
-    let t_ali = ali["access_token"].as_str().unwrap();
-    let (s, _) = call(app, "POST", &rest, &pk, Some(t_ali), json!({"body": "ali"})).await;
+    let t_alice = alice["access_token"].as_str().unwrap();
+    let (s, _) = call(
+        app,
+        "POST",
+        &rest,
+        &pk,
+        Some(t_alice),
+        json!({"body": "alice"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
 
-    // anon hiçbir şey göremez (grant yok)
+    // anon sees nothing (no grant)
     let (s, _) = call(app, "GET", &rest, &pk, None, Value::Null).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    // sk: RLS atlanır, sahipsiz satır yazılabilir, hepsi okunur
-    let (s, row) = call(app, "POST", &rest, &sk, None, json!({"body": "sistem"})).await;
+    // sk: RLS is bypassed, an ownerless row can be written, all rows are read
+    let (s, row) = call(app, "POST", &rest, &sk, None, json!({"body": "system"})).await;
     assert_eq!(s, StatusCode::CREATED, "{row}");
     assert_eq!(row["owner"], Value::Null);
     let (s, rows) = call(app, "GET", &rest, &sk, None, Value::Null).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(rows.as_array().unwrap().len(), 2);
-    // sk + Bearer: kullanıcının yetkisi geçerli, servis değil
-    let (_, rows) = call(app, "GET", &rest, &sk, Some(t_ali), Value::Null).await;
+    // sk + Bearer: the user's privileges apply, not the service's
+    let (_, rows) = call(app, "GET", &rest, &sk, Some(t_alice), Value::Null).await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
-    // sk başka projede geçmez
+    // sk is not valid in another project
     let (s, _) = call(
         app,
         "GET",
@@ -81,7 +89,7 @@ async fn secret_key_is_service_role_and_bypasses_rls() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // sk ile güncelleme / silme de RLS'siz
+    // update / delete with sk also bypass RLS
     let (s, out) = call(
         app,
         "DELETE",
@@ -101,9 +109,9 @@ async fn expiry_rotation_and_usage() {
     let st = Stack::new(admin_or_skip!(), 1).await;
     let p = st.projects[0];
     let n = p.get();
-    let uri = format!("/p/{n}/v1/rest/yok");
+    let uri = format!("/p/{n}/v1/rest/missing");
     let master = || Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
-    // Önbelleksiz sunucu: her istek meta'ya gider.
+    // Server without a cache: every request goes to meta.
     let auth = Arc::new(
         Auth::new(st.meta.db.clone(), master(), st.registry.clone(), 1)
             .unwrap()
@@ -115,7 +123,7 @@ async fn expiry_rotation_and_usage() {
         async move { call(&app, "GET", &uri, &key, None, Value::Null).await.0 }
     };
 
-    // Süresi dolmuş anahtar 401 (geçerli anahtarla olmayan tablo 404).
+    // An expired key is 401 (with a valid key, a missing table is 404).
     let (_, short) = st
         .key_of(p, KeyKind::Publishable, Some(Duration::from_secs(1)))
         .await;
@@ -123,7 +131,7 @@ async fn expiry_rotation_and_usage() {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(status(short).await, StatusCode::UNAUTHORIZED);
 
-    // Önbellekteki anahtar da süre sonunda düşer (TTL'den bağımsız).
+    // A cached key is also rejected on expiry (regardless of the TTL).
     let cached = Auth::new(st.meta.db.clone(), master(), st.registry.clone(), 1).unwrap();
     let (_, short) = st
         .key_of(p, KeyKind::Publishable, Some(Duration::from_secs(1)))
@@ -132,7 +140,7 @@ async fn expiry_rotation_and_usage() {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert!(cached.check_api_key(p, &short).await.is_err());
 
-    // Rotasyon: yeni anahtar aynı tür; eski örtüşme boyunca çalışır, sonra düşer.
+    // Rotation: the new key has the same kind; the old one works during the overlap, then not.
     let (old_id, old) = st.key_of(p, KeyKind::Secret, None).await;
     let (new_id, new) = apikey::rotate(
         &st.meta.db,
@@ -150,7 +158,7 @@ async fn expiry_rotation_and_usage() {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(status(old.clone()).await, StatusCode::UNAUTHORIZED);
     assert_eq!(status(new.clone()).await, StatusCode::NOT_FOUND);
-    // Süresi dolan anahtar yeniden döndürülemez.
+    // An expired key cannot be rotated again.
     assert!(
         apikey::rotate(&st.meta.db, &SecretString::from(old), Duration::ZERO)
             .await
@@ -158,7 +166,7 @@ async fn expiry_rotation_and_usage() {
             .is_none()
     );
 
-    // Kullanım zamanı istekte değil, toplu yazımda kaydedilir.
+    // Usage time is recorded in the batched write, not on the request.
     let used = |id| {
         let meta = st.meta.db.clone();
         async move {
@@ -176,7 +184,7 @@ async fn expiry_rotation_and_usage() {
     assert!(used(new_id).await.is_some());
     assert_eq!(auth.flush_key_usage().await.unwrap(), 0);
 
-    // Kimlikle iptal
+    // Revocation by ID
     assert!(st.meta.db.revoke_api_key_id(new_id).await.unwrap());
     assert_eq!(status(new).await, StatusCode::UNAUTHORIZED);
     st.cleanup().await;

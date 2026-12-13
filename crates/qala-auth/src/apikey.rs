@@ -1,12 +1,14 @@
-//! API anahtarları. Saklanan tek şey SHA-256 özetidir; ham değer yalnızca üretimde bir kez görünür.
+//! API keys. Only the SHA-256 digest is stored; the raw value is seen once, at generation.
 //!
-//! - **Publishable (`pk`):** tarayıcıda durabilir; projeyi tanıtır ve `anon` rolünü verir.
-//! - **Secret (`sk`):** yalnızca sunucuda; `service` rolünü (BYPASSRLS) verir.
+//! - **Publishable (`pk`):** may live in the browser; identifies the project and grants the
+//!   `anon` role.
+//! - **Secret (`sk`):** server-side only; grants the `service` role (BYPASSRLS).
 //!
-//! Biçim (Y13): `qala_<pk|sk>_v1_<proje>_<base62(24 bayt), 33 karakter>_<crc32, base62 6 karakter>`.
-//! Proje kimliği veritabanına gitmeden çözülür; CRC32 sayesinde tarayıcılar (`qala secrets scan`,
-//! GitHub secret scanning) rastgele dizeleri eleyip gerçek anahtarları çevrimdışı doğrular. Eski
-//! `qala_pk_<proje>_<base64url>` anahtarları geçerli kalır.
+//! Format (Y13):
+//! `qala_<pk|sk>_v1_<project>_<base62(24 bytes), 33 chars>_<crc32, base62 6 chars>`.
+//! The project id is parsed without touching the database; thanks to the CRC32, scanners
+//! (`qala secrets scan`, GitHub secret scanning) discard random strings and verify real keys
+//! offline. Legacy `qala_pk_<project>_<base64url>` keys remain valid.
 
 use std::time::Duration;
 
@@ -19,14 +21,14 @@ use crate::error::AuthError;
 
 const LEGACY_PK: &str = "qala_pk_";
 const RANDOM_BYTES: usize = 24;
-/// base62(24 bayt): 62^33 > 2^192.
+/// base62(24 bytes): 62^33 > 2^192.
 const RANDOM_CHARS: usize = 33;
 /// base62(u32): 62^6 > 2^32.
 const CRC_CHARS: usize = 6;
-/// Rotasyonda eski anahtarın en uzun ek ömrü.
+/// Longest extra lifetime of the old key during rotation.
 pub const MAX_ROTATION_OVERLAP: Duration = Duration::from_secs(24 * 3600);
 
-/// Anahtar türü.
+/// Key type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyKind {
     Publishable,
@@ -50,15 +52,15 @@ impl KeyKind {
     }
 }
 
-/// Biçimi doğru bir anahtarın çevrimdışı çözülen kısmı.
+/// The part of a well-formed key that is parsed offline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Parsed {
     pub kind: KeyKind,
     pub project: ProjectId,
 }
 
-/// Yeni anahtarı üretir ve özetini meta'ya yazar; ham değer yalnızca burada bir kez döner.
-/// `ttl`: verilirse anahtar bu süre sonunda geçersizleşir.
+/// Generates a new key and writes its digest to meta; the raw value is returned only here, once.
+/// `ttl`: if given, the key becomes invalid after this duration.
 pub async fn create(
     meta: &MetaDb,
     project: ProjectId,
@@ -72,14 +74,15 @@ pub async fn create(
     Ok((id, key))
 }
 
-/// Anahtarı iptal eder; bilinmiyor veya zaten iptal edilmişse `false`. Çalışan sunucular
-/// önbelleklerindeki kaydı en geç `API_KEY_TTL` sonra bırakır.
+/// Revokes the key; `false` if it is unknown or already revoked. Running servers drop the
+/// cached entry after at most `API_KEY_TTL`.
 pub async fn revoke(meta: &MetaDb, key: &SecretString) -> Result<bool, AuthError> {
     Ok(meta.revoke_api_key(&TokenHash::of(key)).await?)
 }
 
-/// Aynı proje ve türde yeni anahtar üretir; eski anahtar `overlap` (en çok 24 saat) daha geçerli
-/// kalır, sonra kendiliğinden düşer. Eski anahtar yoksa, iptal edilmiş veya süresi dolmuşsa `None`.
+/// Generates a new key for the same project and type; the old key stays valid for `overlap`
+/// (at most 24 hours) and then expires on its own. `None` if the old key is unknown, revoked or
+/// expired.
 pub async fn rotate(
     meta: &MetaDb,
     old: &SecretString,
@@ -96,7 +99,7 @@ pub async fn rotate(
         .map(|id| (id, new)))
 }
 
-/// Projenin anahtarları (iptal edilenler dahil).
+/// The project's keys (including revoked ones).
 pub async fn list(meta: &MetaDb, project: ProjectId) -> Result<Vec<ApiKeyInfo>, AuthError> {
     Ok(meta.list_api_keys(project).await?)
 }
@@ -105,7 +108,7 @@ pub fn generate(project: ProjectId, kind: KeyKind) -> Result<SecretString, AuthE
     let mut b = [0u8; RANDOM_BYTES];
     SystemRandom::new()
         .fill(&mut b)
-        .map_err(|_| AuthError::Internal("rastgele anahtar üretilemedi"))?;
+        .map_err(|_| AuthError::Internal("failed to generate random key"))?;
     let body = format!(
         "qala_{}_v1_{}_{}",
         kind.as_str(),
@@ -117,7 +120,7 @@ pub fn generate(project: ProjectId, kind: KeyKind) -> Result<SecretString, AuthE
     Ok(SecretString::from(format!("{body}_{crc}")))
 }
 
-/// Anahtarın türü ve projesi; biçim veya sağlama toplamı yanlışsa `None`.
+/// The key's type and project; `None` if the format or checksum is wrong.
 pub fn parse(key: &str) -> Option<Parsed> {
     if let Some(rest) = key.strip_prefix("qala_") {
         let (kind, rest) = rest.split_once('_')?;
@@ -140,7 +143,7 @@ pub fn parse(key: &str) -> Option<Parsed> {
             return Some(Parsed { kind, project });
         }
     }
-    // Eski biçim: `qala_pk_<proje>_<base64url(24 bayt)>`
+    // Legacy format: `qala_pk_<project>_<base64url(24 bytes)>`
     let (id, secret) = key.strip_prefix(LEGACY_PK)?.split_once('_')?;
     if secret.len() != 32 || !digits(id) {
         return None;
@@ -152,7 +155,8 @@ pub fn parse(key: &str) -> Option<Parsed> {
     })
 }
 
-/// Anahtarın yazdığı proje; biçim yanlışsa `None`. Veritabanına gitmeden yanlış projeyi eler.
+/// The project written in the key; `None` if the format is wrong. Rejects the wrong project
+/// without touching the database.
 pub fn project_of(key: &str) -> Option<ProjectId> {
     parse(key).map(|p| p.project)
 }
@@ -163,7 +167,7 @@ fn digits(s: &str) -> bool {
 
 const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// Büyük sayı olarak base62, `width` karaktere soldan `0` ile doldurulur.
+/// base62 of a big number, left-padded with `0` to `width` characters.
 fn base62(bytes: &[u8], width: usize) -> String {
     let mut n = bytes.to_vec();
     let mut out = Vec::with_capacity(width);
@@ -180,10 +184,10 @@ fn base62(bytes: &[u8], width: usize) -> String {
         out.push(b'0');
     }
     out.reverse();
-    String::from_utf8(out).expect("alfabe ASCII")
+    String::from_utf8(out).expect("alphabet is ASCII")
 }
 
-/// CRC-32 (IEEE 802.3, zlib / PNG ile aynı).
+/// CRC-32 (IEEE 802.3, same as zlib / PNG).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
@@ -199,7 +203,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Metinde geçen v1 anahtarları (sağlama toplamı tutanlar): `(bayt konumu, tür, proje)`.
+/// v1 keys found in the text (those with a valid checksum): `(byte offset, type, project)`.
 pub fn find_keys(text: &str) -> Vec<(usize, Parsed)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -250,13 +254,13 @@ mod tests {
                 "{s}"
             );
             assert_eq!(parse(s), Some(Parsed { kind, project: p }));
-            // tek karakter değişince sağlama toplamı tutmaz
+            // changing a single character breaks the checksum
             let mut bad = s.to_owned().into_bytes();
             let i = bad.len() - 10;
             bad[i] = if bad[i] == b'a' { b'b' } else { b'a' };
             assert_eq!(parse(std::str::from_utf8(&bad).unwrap()), None);
         }
-        // eski pk biçimi
+        // legacy pk format
         assert_eq!(
             project_of("qala_pk_42_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             Some(p)
@@ -289,7 +293,8 @@ mod tests {
 
     #[test]
     fn random_corpus_has_no_false_positives() {
-        // 1 MB rastgele "anahtar biçimli" dize: CRC eler (beklenen yanlış pozitif ~2^-32 * deneme).
+        // 1 MB of random "key-shaped" strings: the CRC rejects them
+        // (expected false positives ~2^-32 * attempts).
         let rng = SystemRandom::new();
         let mut buf = [0u8; RANDOM_BYTES + 4];
         let mut hits = 0;

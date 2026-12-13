@@ -1,12 +1,13 @@
-//! Yüklenen dosyalarda virüs taraması: takılabilir `VirusScanner` arayüzü ve iki uygulama.
+//! Virus scanning of uploaded files: a pluggable `VirusScanner` trait and two implementations.
 //!
-//! - [`Clamd`]: ClamAV daemon'u, `INSTREAM` protokolü (TCP). Anahtar gerektirmez; `clamd`'in
-//!   çalışıyor olması yeter (`QALA_CLAMAV=host:port`).
-//! - [`Eicar`]: yalnızca EICAR test dizesini tanıyan yerel tarayıcı; geliştirme ve testler için
-//!   (`QALA_SCAN=eicar`). Gerçek koruma sağlamaz.
+//! - [`Clamd`]: the ClamAV daemon, `INSTREAM` protocol (TCP). Needs no key; `clamd` only has to
+//!   be running (`QALA_CLAMAV=host:port`).
+//! - [`Eicar`]: a local scanner that only recognizes the EICAR test string; for development and
+//!   tests (`QALA_SCAN=eicar`). Provides no real protection.
 //!
-//! Tarama, dosya geçici yere yazıldıktan sonra ve kayıt eklenmeden önce çalışır. Zararlı içerik
-//! `422`; tarayıcıya ulaşılamazsa yükleme `503` ile reddedilir (kapalı başarısızlık).
+//! The scan runs after the file is written to a temporary location and before the record is
+//! inserted. Malicious content gets `422`; if the scanner is unreachable the upload is rejected
+//! with `503` (fail closed).
 
 use std::fmt;
 use std::future::Future;
@@ -16,41 +17,41 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Tarama sonucu.
+/// Scan result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
-    /// İmza adı (ör. `Eicar-Signature`).
+    /// Signature name (e.g. `Eicar-Signature`).
     Infected(String),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
-    #[error("tarayıcıya ulaşılamadı: {0}")]
+    #[error("scanner unreachable: {0}")]
     Io(#[from] std::io::Error),
-    #[error("tarayıcı yanıt vermedi")]
+    #[error("scanner did not respond")]
     Timeout,
-    #[error("tarayıcı hatası: {0}")]
+    #[error("scanner error: {0}")]
     Scanner(String),
 }
 
 pub type ScanFuture<'a> = Pin<Box<dyn Future<Output = Result<Verdict, ScanError>> + Send + 'a>>;
 
-/// Dosya tarayıcısı. Uygulama dosyayı yalnızca okur.
+/// File scanner. Implementations only read the file.
 pub trait VirusScanner: Send + Sync + fmt::Debug {
-    /// Günlüklerde görünen ad.
+    /// Name shown in logs.
     fn name(&self) -> &'static str;
     fn scan<'a>(&'a self, path: &'a Path) -> ScanFuture<'a>;
 }
 
-/// ClamAV `clamd` istemcisi.
+/// ClamAV `clamd` client.
 #[derive(Debug, Clone)]
 pub struct Clamd {
     addr: String,
     timeout: Duration,
 }
 
-/// `clamd`'in varsayılan `StreamMaxLength`'i 25 MB'tır; parça boyutu bundan bağımsız.
+/// The default `StreamMaxLength` of `clamd` is 25 MB; the chunk size is independent of it.
 const CHUNK: usize = 64 * 1024;
 const MAX_REPLY: usize = 4096;
 
@@ -69,7 +70,7 @@ impl Clamd {
         let mut buf = vec![0; CHUNK];
         loop {
             let n = file.read(&mut buf).await?;
-            let len = u32::try_from(n).map_err(|_| ScanError::Scanner("parça çok büyük".into()))?;
+            let len = u32::try_from(n).map_err(|_| ScanError::Scanner("chunk too large".into()))?;
             sock.write_all(&len.to_be_bytes()).await?;
             if n == 0 {
                 break;
@@ -86,7 +87,7 @@ impl Clamd {
     }
 }
 
-/// `stream: OK`, `stream: <imza> FOUND`, `<metin> ERROR` (sonda NUL).
+/// `stream: OK`, `stream: <signature> FOUND`, `<text> ERROR` (NUL at the end).
 fn parse_reply(raw: &[u8]) -> Result<Verdict, ScanError> {
     let s = String::from_utf8_lossy(raw);
     let s = s.trim_end_matches(['\0', '\n', '\r']).trim();
@@ -100,7 +101,7 @@ fn parse_reply(raw: &[u8]) -> Result<Verdict, ScanError> {
     }
     let msg: String = body.chars().filter(|c| !c.is_control()).take(200).collect();
     Err(ScanError::Scanner(if msg.is_empty() {
-        "boş yanıt".into()
+        "empty reply".into()
     } else {
         msg
     }))
@@ -120,9 +121,9 @@ impl VirusScanner for Clamd {
     }
 }
 
-/// EICAR standart antivirüs test dizesi (zararsız; tüm tarayıcılar tanır). İki parçadan
-/// çalışma anında birleşir; kaynakta ve ikili dosyada bitişik durmaz, Qala'nın kendisi
-/// antivirüslere takılmaz.
+/// The EICAR standard antivirus test string (harmless; all scanners recognize it). It is joined
+/// from two parts at run time, so it never appears contiguously in the source or the binary and
+/// Qala itself is not flagged by antivirus software.
 pub fn eicar() -> Vec<u8> {
     [
         &br"X5O!P%@AP[4\PZX54(P^)7CC)7}$"[..],
@@ -131,7 +132,7 @@ pub fn eicar() -> Vec<u8> {
     .concat()
 }
 
-/// Yalnızca EICAR test dizesini tanır: dosya bu diziyle başlıyorsa zararlı sayılır.
+/// Only recognizes the EICAR test string: a file that starts with it counts as malicious.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Eicar;
 
@@ -180,7 +181,7 @@ mod tests {
         assert!(matches!(parse_reply(b""), Err(ScanError::Scanner(_))));
     }
 
-    /// Protokolü uygulayan sahte `clamd`: akışı toplar, EICAR içeriyorsa FOUND.
+    /// A fake `clamd` that speaks the protocol: collects the stream, FOUND if it contains EICAR.
     async fn fake_clamd(listener: tokio::net::TcpListener) {
         loop {
             let (mut s, _) = listener.accept().await.unwrap();
@@ -219,8 +220,8 @@ mod tests {
         tokio::spawn(fake_clamd(listener));
         let dir = std::env::temp_dir().join(format!("qala-scan-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let clean = dir.join("temiz");
-        // Birden çok parçaya bölünen büyük temiz dosya.
+        let clean = dir.join("clean");
+        // A large clean file split into several chunks.
         std::fs::write(&clean, vec![b'a'; CHUNK * 3 + 17]).unwrap();
         let bad = dir.join("eicar");
         std::fs::write(&bad, eicar()).unwrap();
@@ -233,7 +234,7 @@ mod tests {
             Eicar.scan(&bad).await.unwrap(),
             Verdict::Infected(_)
         ));
-        // Ulaşılamayan tarayıcı hata verir (yükleme kapalı başarısız olur).
+        // An unreachable scanner returns an error (the upload fails closed).
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead.local_addr().unwrap().to_string();
         drop(dead);

@@ -1,6 +1,7 @@
-//! Yüklemede virüs taraması: zararlı dosya `422` ile reddedilir ve kaydı / dosyası kalmaz, temiz dosya
-//! yüklenir; tarayıcıya ulaşılamazsa yükleme `503` (kapalı başarısızlık). ClamAV protokolü
-//! `qala-server::scan` birim testinde sahte `clamd` ile denenir.
+//! Virus scanning on upload: a malicious file is rejected with `422` and leaves no row or file
+//! behind, a clean file is uploaded; if the scanner is unreachable the upload gets `503` (fail
+//! closed). The ClamAV protocol is exercised in the `qala-server::scan` unit test with a fake
+//! `clamd`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,7 +45,7 @@ async fn uploads_are_scanned_and_fail_closed() {
     let p = st.projects[0];
     let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
     st.prov
-        .run_user_sql(p, "INSERT INTO storage.buckets (id) VALUES ('belge');")
+        .run_user_sql(p, "INSERT INTO storage.buckets (id) VALUES ('docs');")
         .await
         .unwrap();
     let dir = std::env::temp_dir().join(format!("qala-scan-it-{}", uuid::Uuid::now_v7()));
@@ -55,18 +56,18 @@ async fn uploads_are_scanned_and_fail_closed() {
             Some(Storage::new(&dir, STORAGE_MAX_BYTES).with_scanner(s)),
         )
     };
-    let base = format!("/p/{}/v1/storage/belge", p.get());
+    let base = format!("/p/{}/v1/storage/docs", p.get());
 
     let app = app_with(Arc::new(Eicar));
-    let (s, body) = put(&app, &format!("{base}/temiz.txt"), &sk, b"merhaba".to_vec()).await;
+    let (s, body) = put(&app, &format!("{base}/clean.txt"), &sk, b"hello".to_vec()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let mut bad = eicar();
     bad.extend_from_slice(b"\r\n");
-    let (s, body) = put(&app, &format!("{base}/kotu.com"), &sk, bad).await;
+    let (s, body) = put(&app, &format!("{base}/bad.com"), &sk, bad).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "unprocessable", "{body}");
 
-    // Reddedilen dosyanın kaydı yok, diskte yalnızca temiz dosya var (geçici dosya silindi).
+    // The rejected file has no row; only the clean file is on disk (the temp file was removed).
     let n = p.get();
     let mut db = st.db(p).await;
     let names: Vec<String> = sqlx::query_scalar("SELECT name FROM storage.objects ORDER BY name")
@@ -74,7 +75,7 @@ async fn uploads_are_scanned_and_fail_closed() {
         .await
         .unwrap();
     drop(db);
-    assert_eq!(names, ["temiz.txt"]);
+    assert_eq!(names, ["clean.txt"]);
     let files = std::fs::read_dir(dir.join(n.to_string()))
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
@@ -84,12 +85,12 @@ async fn uploads_are_scanned_and_fail_closed() {
         .count();
     assert_eq!((files, tmp), (1, 0));
 
-    // Tarayıcı kapalı: hiçbir dosya geçmez.
+    // Scanner down: no file gets through.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = dead.local_addr().unwrap().to_string();
     drop(dead);
     let app = app_with(Arc::new(Clamd::new(addr, Duration::from_secs(2))));
-    let (s, body) = put(&app, &format!("{base}/baska.txt"), &sk, b"x".to_vec()).await;
+    let (s, body) = put(&app, &format!("{base}/other.txt"), &sk, b"x".to_vec()).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 
     std::fs::remove_dir_all(&dir).unwrap();

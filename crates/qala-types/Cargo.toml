@@ -1,6 +1,6 @@
 [package]
 name = "qala-types"
-description = "Newtype'lar, Ident, RoleName, VerifiedClaims, Secret sarıcıları, ApiError; IO yok"
+description = "Newtypes, Ident, RoleName, VerifiedClaims, Secret wrappers, ApiError; no IO"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

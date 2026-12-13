@@ -1,10 +1,10 @@
-//! Giden webhook'lar ([Standard Webhooks](https://www.standardwebhooks.com/) biçimi).
+//! Outgoing webhooks (in the [Standard Webhooks](https://www.standardwebhooks.com/) format).
 //!
-//! - [`sign`]: `webhook-signature` başlığı, `v1,base64(HMAC-SHA256(sır, "{id}.{ts}.{gövde}"))`.
-//! - [`Client`]: yalnızca https; adı çözülen ya da doğrudan verilen adres genel internette
-//!   değilse (loopback, özel ağ, link-local, bulut meta veri adresi...) bağlanmaz (SSRF).
-//!   Yönlendirme izlenmez, istek 10 sn'de kesilir.
-//! - [`Dispatcher`]: `webhook_deliveries` kuyruğunu boşaltan işçi.
+//! - [`sign`]: `webhook-signature` header, `v1,base64(HMAC-SHA256(secret, "{id}.{ts}.{body}"))`.
+//! - [`Client`]: https only; refuses to connect if the resolved or literal address is not on the
+//!   public internet (loopback, private network, link-local, cloud metadata address...) (SSRF).
+//!   Redirects are not followed; requests are cut off after 10 s.
+//! - [`Dispatcher`]: the worker that drains the `webhook_deliveries` queue.
 
 mod client;
 mod dispatch;
@@ -16,7 +16,7 @@ pub use dispatch::Dispatcher;
 pub use net::{UrlError, is_global, validate_url};
 pub use secret::{InvalidSecret, WebhookSecret, sign};
 
-/// Desteklenen olay türleri (`*`: hepsi).
+/// Supported event types (`*`: all).
 pub const EVENTS: &[&str] = &[
     "user.created",
     "user.deleted",
@@ -26,8 +26,8 @@ pub const EVENTS: &[&str] = &[
     "form.submitted",
 ];
 
-/// Olay adı geçerli mi: `*`, hazır olaylardan biri ya da proje sahibinin `qala.emit` ile
-/// yazdığı `app.` önekli bir olay.
+/// Whether an event name is valid: `*`, one of the built-in events, or an `app.`-prefixed event
+/// that the project owner emits with `qala.emit`.
 pub fn known_event(e: &str) -> bool {
     e == "*"
         || EVENTS.contains(&e)

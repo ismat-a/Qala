@@ -1,9 +1,9 @@
-//! Giden webhook kayıtları ve teslim kuyruğu (`qala_meta`).
+//! Outgoing webhook records and the delivery queue (`qala_meta`).
 //!
-//! Olay, eşleşen her etkin uç nokta için bir teslim satırı olarak yazılır; işçi satırları
-//! `SKIP LOCKED` ile kiralar (birden çok süreç aynı teslimi aynı anda göndermez) ve sonucu
-//! [`MetaDb::finish_webhook_delivery`] ile yazar. Teslim en az bir kez yapılır: alıcı
-//! `webhook-id` ile tekilleştirir.
+//! An event is written as one delivery row per matching enabled endpoint; the worker leases rows
+//! with `SKIP LOCKED` (several processes never send the same delivery at once) and records the
+//! result with [`MetaDb::finish_webhook_delivery`]. Delivery is at least once: the receiver
+//! deduplicates by `webhook-id`.
 
 use std::time::Duration;
 
@@ -14,13 +14,14 @@ use crate::envelope::SealedSecret;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Bir teslimin en çok deneme sayısı; sonra `failed` olur (`qala webhooks replay` ile döner).
+/// Maximum attempts per delivery; then it becomes `failed` (`qala webhooks replay` brings it
+/// back).
 pub const MAX_ATTEMPTS: i32 = 8;
-/// Denemeler arası bekleme (saniye): n. başarısız denemeden sonra `BACKOFF[n-1]`.
+/// Wait between attempts (seconds): `BACKOFF[n-1]` after the n-th failed attempt.
 pub const BACKOFF: [i64; 7] = [5, 30, 120, 600, 1800, 3600, 10800];
-/// Ardışık bu kadar başarısız denemede uç nokta askıya alınır (devre kesici).
+/// After this many consecutive failed attempts the endpoint is suspended (circuit breaker).
 pub const DISABLE_AFTER_FAILURES: i32 = 20;
-/// Bu süreden eski teslim kayıtları silinir.
+/// Delivery records older than this are deleted.
 pub const RETENTION_DAYS: i32 = 14;
 
 #[derive(Debug, Clone)]
@@ -46,7 +47,7 @@ pub struct DeliveryInfo {
     pub next_attempt_at: i64,
 }
 
-/// Gönderilmek üzere kiralanmış teslim.
+/// A delivery leased for sending.
 #[derive(Clone)]
 pub struct ClaimedDelivery {
     pub id: String,
@@ -54,7 +55,7 @@ pub struct ClaimedDelivery {
     pub project: ProjectId,
     pub url: String,
     pub payload: String,
-    /// Bu deneme dahil.
+    /// Including this attempt.
     pub attempts: i32,
     pub secret: SealedSecret,
 }
@@ -70,22 +71,22 @@ impl std::fmt::Debug for ClaimedDelivery {
     }
 }
 
-/// Projenin veritabanındaki `qala.events` satırı.
+/// A `qala.events` row from the project's database.
 #[derive(Debug, Clone)]
 pub struct ProjectEvent {
     pub id: Uuid,
     pub event: String,
     pub data: serde_json::Value,
-    /// Unix saniye (kesirli).
+    /// Unix seconds (fractional).
     pub created_at: f64,
 }
 
-/// Bir denemenin sonucu.
+/// The result of one attempt.
 #[derive(Debug, Clone)]
 pub enum DeliveryResult {
-    /// 2xx yanıt.
+    /// A 2xx response.
     Delivered { status: u16 },
-    /// 2xx dışı yanıt (`status`) ya da bağlantı hatası (`status` yok).
+    /// A non-2xx response (`status`) or a connection error (no `status`).
     Failed { status: Option<u16>, error: String },
 }
 
@@ -113,14 +114,15 @@ type ClaimRow = (
     Vec<u8>,
 );
 
-/// `n`. başarısız denemeden sonra bekleme; son eleman tekrar eder.
+/// Wait after the `n`-th failed attempt; the last element repeats.
 pub fn backoff_secs(attempts: i32) -> i64 {
     let i = usize::try_from(attempts.max(1) - 1).unwrap_or(0);
     BACKOFF[i.min(BACKOFF.len() - 1)]
 }
 
 impl MetaDb {
-    /// Uç nokta kaydı; sır çağıranda [`crate::envelope::seal_project_secret`] ile mühürlenir.
+    /// An endpoint record; the caller seals the secret with
+    /// [`crate::envelope::seal_project_secret`].
     pub async fn create_webhook(
         &self,
         project: ProjectId,
@@ -169,7 +171,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Uç noktayı ve teslim geçmişini siler.
+    /// Deletes the endpoint and its delivery history.
     pub async fn delete_webhook(&self, project: ProjectId, id: Uuid) -> Result<bool, DbError> {
         let r = sqlx::query("DELETE FROM webhooks WHERE project_id = $1 AND id = $2")
             .bind(project.get())
@@ -179,7 +181,7 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Askıya alınmış uç noktayı yeniden açar; bekleyen teslimler kaldığı yerden sürer.
+    /// Re-enables a suspended endpoint; pending deliveries resume where they left off.
     pub async fn enable_webhook(&self, project: ProjectId, id: Uuid) -> Result<bool, DbError> {
         let r = sqlx::query(
             "UPDATE webhooks SET disabled_at = NULL, failures = 0
@@ -192,9 +194,9 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Olayı, ona abone etkin uç noktaların kuyruğuna yazar (`webhook` verilirse yalnızca
-    /// ona, abonelikten bağımsız); yazılan teslim sayısını döner. Gövde Standard Webhooks
-    /// biçimindedir: `{"type", "timestamp", "data"}`.
+    /// Queues the event for the enabled endpoints subscribed to it (with `webhook`, only that
+    /// one, regardless of subscriptions); returns the number of deliveries written. The body is
+    /// in Standard Webhooks format: `{"type", "timestamp", "data"}`.
     pub async fn enqueue_webhook_event(
         &self,
         project: ProjectId,
@@ -224,9 +226,9 @@ impl MetaDb {
         Ok(r.rows_affected())
     }
 
-    /// Projenin veritabanından taşınan olayları eşleşen her uç nokta için kuyruğa yazar.
-    /// Teslim kimliği olay ve uç noktadan türetilir: aynı olay yeniden taşınırsa (önceki taşıma
-    /// silmeden önce kesildi) yeni teslim açılmaz.
+    /// Queues events moved over from the project's database for each matching endpoint.
+    /// The delivery id is derived from the event and endpoint: if the same event is moved again
+    /// (the previous move was cut off before deleting), no new delivery is created.
     pub async fn enqueue_project_events(
         &self,
         project: ProjectId,
@@ -263,7 +265,7 @@ impl MetaDb {
         Ok(r.rows_affected())
     }
 
-    /// Etkin webhook'u olan projeler (olay taşıyıcısının düzenli taradığı).
+    /// Projects with an enabled webhook (scanned regularly by the event mover).
     pub async fn projects_with_webhooks(&self) -> Result<Vec<ProjectId>, DbError> {
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT w.project_id FROM webhooks w JOIN projects p ON p.id = w.project_id
@@ -274,8 +276,8 @@ impl MetaDb {
         Ok(ids.into_iter().filter_map(ProjectId::new).collect())
     }
 
-    /// Zamanı gelmiş en çok `limit` teslimi `lease` süresince kiralar; deneme sayısı artar.
-    /// Kira dolarsa (süreç çöktü) teslim yeniden alınır.
+    /// Leases at most `limit` due deliveries for `lease`; the attempt count goes up.
+    /// If the lease expires (the process crashed) the delivery is picked up again.
     pub async fn claim_webhook_deliveries(
         &self,
         lease: Duration,
@@ -311,7 +313,7 @@ impl MetaDb {
                         id,
                         webhook_id,
                         project: ProjectId::new(project)
-                            .ok_or(DbError::Inconsistent("proje kimliği pozitif değil"))?,
+                            .ok_or(DbError::Inconsistent("project id is not positive"))?,
                         url,
                         payload,
                         attempts,
@@ -326,8 +328,8 @@ impl MetaDb {
             .collect()
     }
 
-    /// Denemenin sonucunu yazar. Kira bu arada başka işçiye geçtiyse (deneme sayısı değişti)
-    /// hiçbir şey yazmaz ve `false` döner.
+    /// Records the result of the attempt. If the lease has meanwhile moved to another worker
+    /// (the attempt count changed) it writes nothing and returns `false`.
     pub async fn finish_webhook_delivery(
         &self,
         d: &ClaimedDelivery,
@@ -387,7 +389,7 @@ impl MetaDb {
         Ok(true)
     }
 
-    /// Projenin son teslimleri, en yeni önce.
+    /// The project's recent deliveries, newest first.
     pub async fn list_webhook_deliveries(
         &self,
         project: ProjectId,
@@ -435,7 +437,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Teslimi aynı kimlik ve gövdeyle hemen yeniden kuyruğa alır (deneme hakkı sıfırlanır).
+    /// Requeues the delivery right away with the same id and body (attempts are reset).
     pub async fn replay_webhook_delivery(
         &self,
         project: ProjectId,
@@ -454,7 +456,7 @@ impl MetaDb {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Saklama süresini aşan teslim kayıtlarını siler (en çok `limit`).
+    /// Deletes delivery records past the retention period (at most `limit`).
     pub async fn delete_old_webhook_deliveries(&self, limit: i64) -> Result<u64, DbError> {
         let r = sqlx::query(
             "DELETE FROM webhook_deliveries WHERE id IN (

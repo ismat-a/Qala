@@ -1,26 +1,26 @@
-# Vektör arama (pgvector)
+# Vector search (pgvector)
 
-Qala, [pgvector](https://github.com/pgvector/pgvector) eklentisiyle `vector` kolonlarında benzerlik araması yapar.
-Eklenti proje başına açılır; Data API'nin RLS kuralları aramada da geçerlidir.
+Qala runs similarity searches on `vector` columns with the [pgvector](https://github.com/pgvector/pgvector)
+extension. The extension is enabled per project; the Data API's RLS rules also apply to searches.
 
-## Açma
+## Enabling
 
-pgvector, PostgreSQL'in güvenilir (trusted) eklentilerinden değildir; kurmak için superuser gerekir.
+pgvector is not one of PostgreSQL's trusted extensions; installing it needs a superuser.
 
-1. Sunucuya paketi kurun (Debian / Ubuntu, PGDG deposu): `apt install postgresql-19-pgvector`.
-   Docker'da `pgvector/pgvector:pg19` imajı eklentiyle gelir.
-2. `qala project vector <id>` projeye eklentiyi kurar. Yönetim rolü (`qala_mgmt`) superuser değilse komut
-   durur ve superuser olarak çalıştırılacak satırı yazar:
+1. Install the package on the server (Debian / Ubuntu, PGDG repository): `apt install postgresql-19-pgvector`.
+   On Docker, the `pgvector/pgvector:pg19` image ships with the extension.
+2. `qala project vector <id>` installs the extension in the project. If the management role (`qala_mgmt`) is not
+   a superuser, the command stops and prints the line to run as superuser:
 
    ```sh
    psql -d p_<id> -c 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public'
    ```
 
-   Ardından `qala project vector <id>` tekrar çalıştırılabilir (bir şey yapmaz).
+   After that, `qala project vector <id>` can be run again (it does nothing).
 
-Eklenti `public` şemasına kurulur; tür `public.vector` olarak da yazılabilir.
+The extension is installed in the `public` schema; the type can also be written as `public.vector`.
 
-## Tablo
+## Table
 
 ```sql
 CREATE TABLE public.documents (
@@ -34,14 +34,14 @@ ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.documents FORCE ROW LEVEL SECURITY;
 CREATE POLICY own ON public.documents FOR ALL TO authenticated
   USING (owner = auth.uid()) WITH CHECK (owner = auth.uid());
--- Büyük tablolarda yaklaşık arama indeksi:
+-- Approximate search index for large tables:
 CREATE INDEX ON public.documents USING hnsw (embedding vector_cosine_ops);
 ```
 
-Satır eklemek için Data API yeterlidir: vektör JSON dizisi ya da `"[0.1,0.2,...]"` metni olarak gönderilir.
-Gömme (embedding) üretimi Qala'nın işi değildir; istemci ya da bir arka uç işi kendi modeliyle üretir.
+The Data API is enough to insert rows: the vector is sent as a JSON array or as the text `"[0.1,0.2,...]"`.
+Generating embeddings is not Qala's job; the client or a backend job generates them with its own model.
 
-## Arama
+## Search
 
 ```http
 POST /p/{id}/v1/rest/documents/search
@@ -49,28 +49,30 @@ apikey: <pk>
 Authorization: Bearer <access token>
 
 {"column": "embedding", "vector": [0.01, ...], "k": 5, "metric": "cosine",
- "filter": {"category": "eq.notlar"}, "max_distance": 0.4}
+ "filter": {"category": "eq.notes"}, "max_distance": 0.4}
 ```
 
-| Alan | Anlamı |
+| Field | Meaning |
 | --- | --- |
-| `column` | `vector(n)` türünde kolon. Başka türde ya da boyutu tutmayan vektörde `400` |
-| `vector` | Sorgu vektörü (en çok 16 000 boyut) |
-| `k` | Kaç satır (1–100, varsayılan 10) |
-| `metric` | `cosine` (`<=>`, varsayılan), `l2` (`<->`), `inner_product` (`<#>`, negatif iç çarpım) |
-| `filter` | Data API filtreleri (`eq.`, `gt.`, `is.null` …), aynı sözdizimiyle. `order` / `limit` / `offset` yok |
-| `max_distance` | Bu uzaklıktan uzak satırlar dönmez |
+| `column` | A column of type `vector(n)`. Another type or a vector with the wrong dimension gives `400` |
+| `vector` | The query vector (at most 16 000 dimensions) |
+| `k` | How many rows (1–100, default 10) |
+| `metric` | `cosine` (`<=>`, default), `l2` (`<->`), `inner_product` (`<#>`, negative inner product) |
+| `filter` | Data API filters (`eq.`, `gt.`, `is.null` …), with the same syntax. No `order` / `limit` / `offset` |
+| `max_distance` | Rows farther than this distance are not returned |
 
-Yanıt en yakından başlayarak satırların JSON dizisidir; aranan vektör kolonu yanıtta yoktur (büyük), yerine
-`_distance` vardır. Rol, `GET /rest` ile aynıdır: Bearer varsa `user`, yoksa anahtara göre `anon` ya da `service`.
-Yalnızca Data API'ye açık tablolar (RLS + FORCE RLS) aranabilir.
+The response is a JSON array of rows, nearest first; the searched vector column is left out of the response (it is
+large), and `_distance` is included instead. The role is the same as `GET /rest`: `user` with a Bearer token,
+otherwise `anon` or `service` depending on the key. Only tables exposed to the Data API (RLS + FORCE RLS) can be
+searched.
 
-JS SDK: `client.from("documents").eq("category", "notlar").search("embedding", v, { k: 5 })`.
+JS SDK: `client.from("documents").eq("category", "notes").search("embedding", v, { k: 5 })`.
 
-İndeksin hangi metrik için kurulduğu önemlidir: `vector_cosine_ops` yalnızca `cosine` aramasını hızlandırır.
+The metric an index is built for matters: `vector_cosine_ops` speeds up only `cosine` searches.
 
-## Kopya ve yedek
+## Branches and backups
 
-Proje kopyası (`qala project branch`) ve yedekten geri yükleme, kaynakta kurulu eklentileri hedefte de kurar
-(yedeğin `manifest.json`'unda `extensions`). Yönetim rolü superuser değilse işlem şemayı yeniden oynatmadan
-önce durur ve yukarıdaki psql satırını verir; hedef projeye eklentiyi kurup komutu tekrar çalıştırın.
+Project branches (`qala project branch`) and restores from backup also install the source's extensions on the
+target (`extensions` in the backup's `manifest.json`). If the management role is not a superuser, the operation
+stops before replaying the schema and prints the psql line above; install the extension in the target project
+and run the command again.

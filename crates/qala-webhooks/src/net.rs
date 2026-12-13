@@ -4,20 +4,20 @@ use http::Uri;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum UrlError {
-    #[error("geçersiz URL")]
+    #[error("invalid URL")]
     Invalid,
-    #[error("yalnızca https adreslerine gönderilir")]
+    #[error("only https URLs are allowed")]
     NotHttps,
-    #[error("URL kullanıcı adı / parola içeremez")]
+    #[error("URL cannot contain a username / password")]
     UserInfo,
-    #[error("URL en çok 2048 karakter olabilir")]
+    #[error("URL can be at most 2048 characters")]
     TooLong,
-    #[error("adres genel internette değil (yerel / özel ağ)")]
+    #[error("address is not on the public internet (local / private network)")]
     NotGlobal,
 }
 
-/// Uç nokta adresini denetler. `allow_private` yalnızca geliştirme ve testler içindir:
-/// http'ye ve yerel adreslere izin verir.
+/// Checks an endpoint URL. `allow_private` is for development and tests only: it allows http and
+/// local addresses.
 pub fn validate_url(url: &str, allow_private: bool) -> Result<Uri, UrlError> {
     if url.len() > 2048 {
         return Err(UrlError::TooLong);
@@ -53,7 +53,8 @@ pub fn validate_url(url: &str, allow_private: bool) -> Result<Uri, UrlError> {
     Ok(uri)
 }
 
-/// Adres genel internette mi? Özel, yerel, ayrılmış ve belgeleme blokları `false`.
+/// Is the address on the public internet? Private, local, reserved and documentation blocks are
+/// `false`.
 pub fn is_global(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => global_v4(v4),
@@ -63,20 +64,20 @@ pub fn is_global(ip: IpAddr) -> bool {
 
 fn global_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    !(a == 0                                  // "bu ağ"
-        || a == 10                            // özel
+    !(a == 0                                  // "this network"
+        || a == 10                            // private
         || a == 127                           // loopback
         || (a == 100 && (64..128).contains(&b)) // CGNAT
-        || (a == 169 && b == 254)             // link-local, bulut meta veri
-        || (a == 172 && (16..32).contains(&b))  // özel
+        || (a == 169 && b == 254)             // link-local, cloud metadata
+        || (a == 172 && (16..32).contains(&b))  // private
         || (a == 192 && b == 0 && c == 0)     // IETF
-        || (a == 192 && b == 0 && c == 2)     // belgeleme
+        || (a == 192 && b == 0 && c == 2)     // documentation
         || (a == 192 && b == 88 && c == 99)   // 6to4 relay
-        || (a == 192 && b == 168)             // özel
-        || (a == 198 && (b == 18 || b == 19)) // kıyaslama
-        || (a == 198 && b == 51 && c == 100)  // belgeleme
-        || (a == 203 && b == 0 && c == 113)   // belgeleme
-        || a >= 224) // çoklu yayın, ayrılmış, yayın
+        || (a == 192 && b == 168)             // private
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || (a == 198 && b == 51 && c == 100)  // documentation
+        || (a == 203 && b == 0 && c == 113)   // documentation
+        || a >= 224) // multicast, reserved, broadcast
 }
 
 fn global_v6(ip: Ipv6Addr) -> bool {
@@ -87,14 +88,14 @@ fn global_v6(ip: Ipv6Addr) -> bool {
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00                     // benzersiz yerel
+        || (s[0] & 0xfe00) == 0xfc00                     // unique local
         || (s[0] & 0xffc0) == 0xfe80                     // link-local
-        || (s[0] & 0xffc0) == 0xfec0                     // site-local (eski)
-        || (s[0] == 0x2001 && s[1] == 0x0db8)            // belgeleme
-        || (s[0] == 0x0064 && s[1] == 0xff9b)            // NAT64 (içteki v4 gizlenir)
-        || (s[0] == 0x2002)                              // 6to4 (içteki v4 gizlenir)
+        || (s[0] & 0xffc0) == 0xfec0                     // site-local (deprecated)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)            // documentation
+        || (s[0] == 0x0064 && s[1] == 0xff9b)            // NAT64 (hides the embedded v4)
+        || (s[0] == 0x2002)                              // 6to4 (hides the embedded v4)
         || (s[0] == 0x2001 && s[1] == 0)                 // Teredo
-        || (s[0..6] == [0, 0, 0, 0, 0, 0])) // IPv4-uyumlu (eski)
+        || (s[0..6] == [0, 0, 0, 0, 0, 0])) // IPv4-compatible (deprecated)
 }
 
 #[cfg(test)]

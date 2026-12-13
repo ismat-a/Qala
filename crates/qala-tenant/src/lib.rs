@@ -1,5 +1,5 @@
-//! Proje yaşam döngüsü: rol ve veritabanı provisioning ve silme.
-//! Sırada (docs/roadmap.md): kullanıcı migration'ları (sürümlü dosyalar, linter).
+//! Project lifecycle: role and database provisioning and deletion.
+//! Next up (docs/roadmap.md): user migrations (versioned files, linter).
 
 pub mod backup;
 pub mod branch;

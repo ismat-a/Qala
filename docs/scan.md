@@ -1,47 +1,47 @@
-# Yüklemede virüs taraması
+# Virus scanning on upload
 
-Storage'a yüklenen her dosya, kayıt eklenmeden önce taranabilir. Tarayıcı takılabilir bir arayüzdür
-(`qala_server::scan::VirusScanner`); Qala iki uygulamayla gelir.
+Every file uploaded to Storage can be scanned before its record is added. The scanner is a pluggable interface
+(`qala_server::scan::VirusScanner`); Qala ships with two implementations.
 
-| Ayar | Tarayıcı | Ne zaman |
+| Setting | Scanner | When |
 |---|---|---|
-| `QALA_CLAMAV=host:port` | ClamAV (`clamd`, `INSTREAM` protokolü, TCP) | Üretim |
-| `QALA_SCAN=eicar` | Yalnızca EICAR test dizesini tanır | Geliştirme ve testler; `QALA_ENV=production`'da sunucu başlamaz |
+| `QALA_CLAMAV=host:port` | ClamAV (`clamd`, `INSTREAM` protocol, TCP) | Production |
+| `QALA_SCAN=eicar` | Recognizes only the EICAR test string | Development and tests; the server will not start with `QALA_ENV=production` |
 
-İkisi de yoksa tarama yapılmaz. `QALA_CLAMAV_TIMEOUT_SECS` (varsayılan 30) taramanın üst süresidir.
+If neither is set, no scanning is done. `QALA_CLAMAV_TIMEOUT_SECS` (default 30) is the upper time limit for a scan.
 
-## Davranış
+## Behaviour
 
-- Dosya önce geçici yere yazılır (boyut sınırı ve özet burada), sonra taranır.
-- **Zararlı:** `422 unprocessable` ("dosya zararlı içerik taşıyor"); geçici dosya silinir, kayıt eklenmez.
-  `qala::audit` hedefiyle bir uyarı günlüğe düşer: proje, bucket, tarayıcı ve imza adı (nesne adı istemciden
-  geldiği için yazılmaz).
-- **Tarayıcıya ulaşılamadı / zaman aşımı / tarayıcı hatası:** `503` (`Retry-After: 30`). Kapalı başarısızlık:
-  taranmamış dosya kabul edilmez.
-- Var olan dosyalar yeniden taranmaz; imza veritabanı güncellendiğinde eski yüklemeler için ayrı tarama
-  yapılmalı (henüz yok).
+- The file is first written to a temporary location (size limit and digest happen here), then scanned.
+- **Malicious:** `422 unprocessable` ("file contains malicious content"); the temporary file is deleted and no
+  record is added. A warning is logged with the `qala::audit` target: project, bucket, scanner and signature
+  name (the object name is not logged because it comes from the client).
+- **Scanner unreachable / timeout / scanner error:** `503` (`Retry-After: 30`). Fail closed: an unscanned file is
+  not accepted.
+- Existing files are not rescanned; when the signature database is updated, old uploads need a separate scan
+  (not available yet).
 
-## ClamAV kurulumu
+## Setting up ClamAV
 
-ClamAV anahtar ya da hesap gerektirmez. Örnek (Debian / Ubuntu):
+ClamAV needs no key or account. Example (Debian / Ubuntu):
 
 ```sh
 apt install clamav-daemon clamav-freshclam
 # /etc/clamav/clamd.conf:
 #   TCPSocket 3310
 #   TCPAddr 127.0.0.1
-#   StreamMaxLength 50M        # QALA_STORAGE_MAX_BYTES'tan küçük olmamalı
+#   StreamMaxLength 50M        # must not be smaller than QALA_STORAGE_MAX_BYTES
 systemctl enable --now clamav-freshclam clamav-daemon
 QALA_CLAMAV=127.0.0.1:3310 qala serve
 ```
 
-`StreamMaxLength` yüklemeden küçükse `clamd` hata döner ve yükleme `503` alır. `clamd`'i yalnızca yerel ağda
-dinletin; protokolde kimlik doğrulama yoktur.
+If `StreamMaxLength` is smaller than the upload, `clamd` returns an error and the upload gets `503`. Have `clamd`
+listen only on the local network; the protocol has no authentication.
 
-Docker ile: `docker run -d -p 127.0.0.1:3310:3310 clamav/clamav`.
+With Docker: `docker run -d -p 127.0.0.1:3310:3310 clamav/clamav`.
 
-## Başka bir tarayıcı
+## Another scanner
 
-Ticari bir tarama API'si (anahtar gerektiren) eklemek için `VirusScanner`'ı uygulayıp
-`Storage::with_scanner` ile takın. `scan` dosya yolunu alır ve `Verdict::Clean` / `Verdict::Infected(imza)`
-ya da hata döner; hata yüklemeyi `503` ile reddeder.
+To add a commercial scanning API (one that needs a key), implement `VirusScanner` and plug it in with
+`Storage::with_scanner`. `scan` takes the file path and returns `Verdict::Clean` / `Verdict::Infected(signature)`
+or an error; an error rejects the upload with `503`.

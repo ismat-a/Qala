@@ -1,24 +1,24 @@
-// Qala istemcisi (Faz 4, ilk dilim). Bağımlılık yok: yalnızca `fetch`.
-// Node'da derleme adımı olmadan çalışır (tür silme, Node 22.18+); bu yüzden yalnızca silinebilir
-// TypeScript sözdizimi kullanılır (enum, namespace, parametre özelliği yok).
+// Qala client (Phase 4, first slice). No dependencies: only `fetch`.
+// Runs in Node without a build step (type stripping, Node 22.18+), so only erasable TypeScript
+// syntax is used (no enums, namespaces or parameter properties).
 //
-// Anahtar: tarayıcıda yalnızca yayımlanabilir (`qala_pk_...`) anahtar. Gizli (`qala_sk_...`)
-// anahtar RLS'yi atlar; yalnızca sunucuda, ortam değişkeninden okunur.
+// Keys: in the browser use only a publishable (`qala_pk_...`) key. A secret (`qala_sk_...`) key
+// bypasses RLS; use it only on the server, read from an environment variable.
 
 export type Fetch = typeof fetch;
 
 export interface ClientOptions {
-  /** Qala sunucusu, ör. `https://api.ornek.com`. */
+  /** The Qala server, e.g. `https://api.example.com`. */
   url: string;
-  /** Proje kimliği. */
+  /** Project ID. */
   project: number;
-  /** API anahtarı. */
+  /** API key. */
   key: string;
-  /** Test ve özel ortamlar için. */
+  /** For tests and custom environments. */
   fetch?: Fetch;
-  /** Oturum değişince çağrılır (kaydetmek için); çıkışta `null`. */
+  /** Called when the session changes (to persist it); `null` on sign-out. */
   onSession?: (session: Session | null) => void;
-  /** Önceden kaydedilmiş oturum. */
+  /** A previously saved session. */
   session?: Session | null;
 }
 
@@ -34,11 +34,11 @@ export interface Session {
   expires_in: number;
   session_id: string;
   user: User;
-  /** İstemcinin hesapladığı bitiş (unix ms). */
+  /** Expiry computed by the client (unix ms). */
   expires_at?: number;
 }
 
-/** Parola doğru, ikinci adım (TOTP ya da kurtarma kodu) bekleniyor: `auth.verifyMfa`. */
+/** Password correct, waiting for the second step (TOTP or recovery code): `auth.verifyMfa`. */
 export interface MfaChallenge {
   mfa_required: true;
   mfa_token: string;
@@ -54,13 +54,13 @@ export interface MfaStatus {
   recovery_codes_left: number;
 }
 
-/** Yarım TOTP kaydı: `uri` QR kod olarak gösterilir, `secret` elle girmek için. */
+/** Pending TOTP enrollment: show `uri` as a QR code, `secret` is for manual entry. */
 export interface TotpEnrollment {
   secret: string;
   uri: string;
 }
 
-/** Sunucunun hata gövdesi `{error: {code, message, request_id}}`. */
+/** The server's error body `{error: {code, message, request_id}}`. */
 export class QalaError extends Error {
   readonly status: number;
   readonly code: string;
@@ -77,7 +77,7 @@ export class QalaError extends Error {
   }
 }
 
-/** Erişim token'ı bitmeden bu kadar önce yenilenir. */
+/** The access token is refreshed this long before it expires. */
 const REFRESH_MARGIN_MS = 30_000;
 
 type Body = BodyInit | null | undefined;
@@ -88,9 +88,9 @@ interface RequestOptions {
   json?: unknown;
   body?: Body;
   headers?: Record<string, string>;
-  /** Oturum token'ı eklenmez (auth uçları). */
+  /** No session token is added (auth endpoints). */
   anonymous?: boolean;
-  /** Yanıt gövdesi ham döner. */
+  /** Return the raw response body. */
   raw?: boolean;
   signal?: AbortSignal;
 }
@@ -109,7 +109,7 @@ export class QalaClient {
 
   constructor(opts: ClientOptions) {
     if (!Number.isInteger(opts.project) || opts.project <= 0) {
-      throw new TypeError("project pozitif bir tam sayı olmalı");
+      throw new TypeError("project must be a positive integer");
     }
     this.#url = `${opts.url.replace(/\/+$/, "")}/p/${opts.project}`;
     this.#key = opts.key;
@@ -140,7 +140,7 @@ export class QalaClient {
     this.#onSession?.(s);
   }
 
-  /** @internal Süresi dolmak üzereyse yeniler; aynı anda tek yenileme. */
+  /** @internal Refreshes if about to expire; only one refresh at a time. */
   async accessToken(force = false): Promise<string | null> {
     const s = this.#session;
     if (!s) return null;
@@ -172,7 +172,7 @@ export class QalaClient {
     };
     let token = opts.anonymous ? null : await this.accessToken();
     let res = await send(token);
-    // Token sunucuda geçersiz sayıldıysa (ör. saat farkı) bir kez yenileyip tekrar dener.
+    // If the server rejected the token (e.g. clock skew), refresh once and retry.
     if (res.status === 401 && token) {
       token = await this.accessToken(true);
       res = await send(token);
@@ -195,7 +195,7 @@ async function toError(res: Response): Promise<QalaError> {
     message = b.error?.message ?? message;
     requestId = b.error?.request_id ?? requestId;
   } catch {
-    // Gövde JSON değil (ör. zaman aşımı); durum kodu yeter.
+    // Body is not JSON (e.g. a timeout); the status code is enough.
   }
   const ra = res.headers.get("retry-after");
   return new QalaError(res.status, code, message, requestId, ra ? Number(ra) : undefined);
@@ -222,7 +222,7 @@ export class AuthApi {
     return s;
   }
 
-  /** Kullanıcının TOTP'si açıksa oturum yerine `MfaChallenge` döner (`isMfaChallenge`). */
+  /** If the user has TOTP enabled, returns an `MfaChallenge` instead of a session (`isMfaChallenge`). */
   async signIn(email: string, password: string): Promise<Session | MfaChallenge> {
     const r = (await this.#c.request("/v1/auth/token", {
       method: "POST",
@@ -234,7 +234,7 @@ export class AuthApi {
     return r;
   }
 
-  /** İkinci adım: `signIn`'in döndüğü token + uygulamadaki kod ya da bir kurtarma kodu. */
+  /** Second step: the token returned by `signIn` + the code from the app or a recovery code. */
   async verifyMfa(mfaToken: string, code: string): Promise<Session> {
     const s = (await this.#c.request("/v1/auth/token", {
       method: "POST",
@@ -250,12 +250,12 @@ export class AuthApi {
     return (await this.#c.request("/v1/auth/mfa")) as MfaStatus;
   }
 
-  /** Yeni TOTP sırrı; `confirmTotp` ile onaylanana kadar girişi etkilemez. */
+  /** New TOTP secret; does not affect sign-in until confirmed with `confirmTotp`. */
   async enrollTotp(): Promise<TotpEnrollment> {
     return (await this.#c.request("/v1/auth/mfa/totp", { method: "POST" })) as TotpEnrollment;
   }
 
-  /** Kaydı onaylar; kurtarma kodları yalnızca bu yanıtta gelir. */
+  /** Confirms enrollment; recovery codes are returned only in this response. */
   async confirmTotp(code: string): Promise<string[]> {
     const r = (await this.#c.request("/v1/auth/mfa/totp/confirm", {
       method: "POST",
@@ -264,12 +264,12 @@ export class AuthApi {
     return r.recovery_codes;
   }
 
-  /** TOTP'yi kapatır; geçerli bir kod ya da kurtarma kodu ister. */
+  /** Disables TOTP; requires a valid code or a recovery code. */
   async disableTotp(code: string): Promise<void> {
     await this.#c.request("/v1/auth/mfa/totp", { method: "DELETE", json: { code } });
   }
 
-  /** Kullanıcının bu projedeki verisi (KVKK / GDPR); günde bir kez. */
+  /** The user's data in this project (KVKK / GDPR); once per day. */
   async exportMyData(): Promise<Record<string, unknown>> {
     return (await this.#c.request("/v1/auth/user/export", { method: "POST", json: {} })) as Record<
       string,
@@ -278,8 +278,8 @@ export class AuthApi {
   }
 
   /**
-   * Hesabı ve kullanıcıya bağlı tüm satırları kalıcı olarak siler; parola ve (açıksa) TOTP /
-   * kurtarma kodu ister. Başarılıysa oturum da silinir.
+   * Permanently deletes the account and all rows linked to the user; requires the password and
+   * (if enabled) a TOTP / recovery code. On success the session is cleared too.
    */
   async deleteAccount(password: string, code?: string): Promise<void> {
     await this.#c.request("/v1/auth/user/forget", {
@@ -289,10 +289,10 @@ export class AuthApi {
     this.#c.setSession(null);
   }
 
-  /** Yenileme token'ı tek kullanımlık; başarısızsa oturum silinir. */
+  /** The refresh token is single use; on failure the session is cleared. */
   async refresh(): Promise<Session> {
     const cur = this.#c.session;
-    if (!cur) throw new QalaError(401, "unauthorized", "oturum yok");
+    if (!cur) throw new QalaError(401, "unauthorized", "no session");
     try {
       const s = (await this.#c.request("/v1/auth/token", {
         method: "POST",
@@ -327,11 +327,11 @@ export class AuthApi {
 type Op = "eq" | "neq" | "gt" | "gte" | "lt" | "lte";
 
 export interface WriteOptions {
-  /** Ağ hatasında güvenle tekrar denemek için; aynı anahtarla gelen tekrar aynı yanıtı alır. */
+  /** For safe retries after a network error; a repeat with the same key gets the same response. */
   idempotencyKey?: string;
 }
 
-/** Bir tablo üzerindeki sorgu. Filtreler zincirlenir, `await` ile çalışır. */
+/** A query on a table. Filters are chained; it runs on `await`. */
 export class Table<T> implements PromiseLike<T[]> {
   readonly #c: QalaClient;
   readonly #table: string;
@@ -350,7 +350,7 @@ export class Table<T> implements PromiseLike<T[]> {
     return this;
   }
 
-  /** Tek satır ekler; eklenen satırı döndürür. */
+  /** Inserts a single row; returns the inserted row. */
   insert(row: Partial<T>, opts: WriteOptions = {}): Promise<T> {
     return this.#c.request(this.#path(), {
       method: "POST",
@@ -360,9 +360,9 @@ export class Table<T> implements PromiseLike<T[]> {
   }
 
   /**
-   * pgvector benzerlik araması: `from("items").eq("category", "a").search("embedding", v, { k: 5 })`.
-   * Önce eklenen filtreler uygulanır (sıra / sayfalama değil). Satırlarda aranan kolon yoktur,
-   * `_distance` vardır; en yakın önce.
+   * pgvector similarity search: `from("items").eq("category", "a").search("embedding", v, { k: 5 })`.
+   * Filters added before are applied (ordering / paging are not). Rows do not include the searched
+   * column but have `_distance`; nearest first.
    */
   search(
     column: keyof T & string,
@@ -372,7 +372,7 @@ export class Table<T> implements PromiseLike<T[]> {
     const filter: Record<string, string> = {};
     for (const [k, v] of this.#query) {
       if (k === "order" || k === "limit" || k === "offset" || k in filter) {
-        return Promise.reject(new TypeError(`search ile ${k} kullanılamaz (yalnızca tek kolon filtresi)`));
+        return Promise.reject(new TypeError(`${k} cannot be used with search (single-column filters only)`));
       }
       filter[k] = v;
     }
@@ -389,7 +389,7 @@ export class Table<T> implements PromiseLike<T[]> {
     }) as Promise<(Omit<T, typeof column> & { _distance: number })[]>;
   }
 
-  /** Filtreye uyan satırları değiştirir; filtreleri ardından ekleyin. */
+  /** Updates the rows that match the filter; add the filters afterwards. */
   update(patch: Partial<T>, opts: WriteOptions = {}): this {
     this.#method = "PATCH";
     this.#body = patch;
@@ -397,7 +397,7 @@ export class Table<T> implements PromiseLike<T[]> {
     return this;
   }
 
-  /** Filtreye uyan satırları siler; filtre zorunludur. */
+  /** Deletes the rows that match the filter; a filter is required. */
   delete(opts: WriteOptions = {}): this {
     this.#method = "DELETE";
     this.#headers = idem(opts);
@@ -422,7 +422,7 @@ export class Table<T> implements PromiseLike<T[]> {
   lte(col: keyof T & string, v: Scalar): this {
     return this.#filter(col, "lte", v);
   }
-  /** `null` ise `is.null`, değilse `not.is.null`. */
+  /** `is.null` if `null`, otherwise `not.is.null`. */
   isNull(col: keyof T & string, yes = true): this {
     this.#query.append(col, yes ? "is.null" : "not.is.null");
     return this;
@@ -449,7 +449,7 @@ export class Table<T> implements PromiseLike<T[]> {
 
   async #run(): Promise<T[]> {
     if (this.#method === "DELETE" && ![...this.#query.keys()].some(isFilterKey)) {
-      throw new TypeError("delete() filtre olmadan çalışmaz");
+      throw new TypeError("delete() does not run without a filter");
     }
     const out = await this.#c.request(this.#path(), {
       method: this.#method,
@@ -496,7 +496,7 @@ export class StorageApi {
     this.#c = c;
   }
 
-  /** Nesneyi yükler; aynı ad varsa `QalaError` (409). */
+  /** Uploads the object; `QalaError` (409) if the name already exists. */
   async upload(
     bucket: string,
     name: string,
@@ -512,7 +512,7 @@ export class StorageApi {
     })) as StoredObject;
   }
 
-  /** Nesnenin içeriği. */
+  /** The object's content. */
   async download(bucket: string, name: string): Promise<Blob> {
     const res = (await this.#c.request(objectPath(bucket, name), { raw: true })) as Response;
     return res.blob();
@@ -540,19 +540,19 @@ function objectPath(bucket: string, name: string): string {
 }
 
 export interface ChangeEvent<T = Record<string, unknown>> {
-  /** Günlük kimliği; yeniden bağlanırken kaldığı yer. */
+  /** Log ID; where to resume when reconnecting. */
   id: number;
   type: "insert" | "update" | "delete";
-  /** Birincil anahtarın metin hâli. */
+  /** The primary key as text. */
   pk: string;
-  /** Satırın şimdiki hâli (RLS'in gösterdiği); silmede `null`. */
+  /** The row's current state (as RLS shows it); `null` on delete. */
   record: T | null;
 }
 
 export interface SubscribeOptions {
-  /** Bu kimlikten sonraki değişikliklerden başlar; yoksa yalnızca yeniler. */
+  /** Start from the changes after this ID; otherwise only new ones. */
   after?: number;
-  /** Bağlantı koparsa yeniden denemeden önce bekleme (ms). */
+  /** Wait before retrying if the connection drops (ms). */
   retryMs?: number;
   onError?: (e: unknown) => void;
 }
@@ -561,8 +561,8 @@ export interface Subscription {
   close(): void;
 }
 
-/** Tablo değişikliklerini Server-Sent Events ile dinler (`fetch` akışı; başlıklar gönderilebilsin diye
- * `EventSource` kullanılmaz). Kopunca son olayın kimliğiyle kaldığı yerden devam eder. */
+/** Listens for table changes over Server-Sent Events (a `fetch` stream; `EventSource` is not used
+ * so that headers can be sent). On disconnect it resumes from the last event's ID. */
 export class RealtimeApi {
   readonly #c: QalaClient;
 
@@ -595,7 +595,7 @@ export class RealtimeApi {
         } catch (e) {
           if (abort.signal.aborted) return;
           opts.onError?.(e);
-          // Yetki ve tablo hataları kalıcıdır; yeniden denemek sonuç vermez.
+          // Permission and table errors are permanent; retrying does not help.
           if (e instanceof QalaError && e.status >= 400 && e.status < 500 && e.status !== 429) return;
         }
         if (!abort.signal.aborted) await sleep(opts.retryMs ?? 1000);
@@ -608,7 +608,7 @@ export class RealtimeApi {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** `text/event-stream` gövdesini olaylara böler; yorum ve id'siz bloklar atlanır. */
+/** Splits a `text/event-stream` body into events; comments and blocks without an id are skipped. */
 async function* parseSse(res: Response): AsyncGenerator<{ id: string; event: string; data: string }> {
   if (!res.body) return;
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -637,7 +637,7 @@ async function* parseSse(res: Response): AsyncGenerator<{ id: string; event: str
   }
 }
 
-/** Sunucunun verdiği tek kullanımlık form görevi. */
+/** A single-use form challenge issued by the server. */
 export interface FormChallenge {
   token: string;
   algorithm: "SHA-256";
@@ -647,7 +647,7 @@ export interface FormChallenge {
   min_wait_ms: number;
 }
 
-/** `sha256(salt || n) = challenge` olan `n`; bulunamazsa `null`. Tarayıcıda ve Node'da Web Crypto. */
+/** The `n` with `sha256(salt || n) = challenge`; `null` if none. Uses Web Crypto in browser and Node. */
 export async function solveChallenge(c: Pick<FormChallenge, "salt" | "challenge" | "maxnumber">): Promise<number | null> {
   const enc = new TextEncoder();
   for (let n = 0; n <= c.maxnumber; n++) {
@@ -660,8 +660,9 @@ export async function solveChallenge(c: Pick<FormChallenge, "salt" | "challenge"
 }
 
 /**
- * Herkese açık formlar. Görevi sayfa açılırken almak (`prepare`) gönderimi hızlandırır:
- * sunucu görevden 3 saniye önce gelen gönderimi spam sayar, `submit` gerekirse bekler.
+ * Public forms. Fetching the challenge when the page opens (`prepare`) speeds up submission:
+ * the server treats a submission less than 3 seconds after the challenge as spam, and `submit`
+ * waits if needed.
  */
 export class FormsApi {
   readonly #c: QalaClient;
@@ -671,7 +672,7 @@ export class FormsApi {
     this.#c = c;
   }
 
-  /** Görevi alır ve arka planda çözer. */
+  /** Fetches the challenge and solves it in the background. */
   prepare(form: string): void {
     if (this.#ready.has(form)) return;
     const p = (async () => {
@@ -685,13 +686,13 @@ export class FormsApi {
     this.#ready.set(form, p);
   }
 
-  /** Gönderir; kimliği döner. Hatalı alan `QalaError` (400) ile gelir. */
+  /** Submits; returns the ID. An invalid field comes back as `QalaError` (400). */
   async submit(form: string, data: Record<string, unknown>): Promise<{ id: string }> {
     this.prepare(form);
     const ready = this.#ready.get(form)!;
     this.#ready.delete(form);
     const { c, n, at } = await ready;
-    if (n === null) throw new QalaError(400, "invalid_input", "form görevi çözülemedi");
+    if (n === null) throw new QalaError(400, "invalid_input", "could not solve the form challenge");
     const wait = at + c.min_wait_ms - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     return (await this.#c.request(`/v1/forms/${encodeURIComponent(form)}`, {

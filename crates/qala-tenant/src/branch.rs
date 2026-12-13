@@ -1,13 +1,13 @@
-//! Proje kopyası (`qala project branch`): kaynak projenin şeması kullanıcı SQL geçmişinden
-//! (`qala.user_sql_log`) yeni projede yeniden kurulur, veri tablo tablo `COPY` ile aktarılır.
-//! `--anonymize` ile kişisel veri kolonları aktarılırken maskelenir; gerçek değer hiçbir zaman
-//! hedef veritabanına yazılmaz.
+//! Project copy (`qala project branch`): the source project's schema is rebuilt in the new
+//! project from the user SQL history (`qala.user_sql_log`), and data is transferred table by
+//! table with `COPY`. With `--anonymize`, personal data columns are masked during the transfer;
+//! the real value is never written to the target database.
 //!
-//! Maskeleme tohumlu ve deterministiktir: aynı tohum ve aynı değer her kopyada aynı sonucu verir
-//! (tablolar arası birleştirmeler bozulmaz), tohum bilinmeden geri çevrilemez.
+//! Masking is seeded and deterministic: the same seed and value give the same result in every
+//! copy (joins across tables keep working), and it cannot be reversed without the seed.
 //!
-//! Kapsam: `public` şemasındaki tablolar, `auth.users` ve `storage.buckets`. Storage nesneleri
-//! (dosyalar) ve oturumlar kopyalanmaz.
+//! Scope: tables in the `public` schema, `auth.users` and `storage.buckets`. Storage objects
+//! (files) and sessions are not copied.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,20 +19,20 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use crate::error::TenantError;
 use crate::provision::{Provisioner, db_name, quote_literal, random};
 
-/// Bir kolonun maskesi.
+/// The mask for a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mask {
     Email,
     Name,
     Phone,
-    /// Değer yerine 16 hanelik özet.
+    /// A 16-character digest in place of the value.
     Text,
     Null,
     Keep,
 }
 
 impl Mask {
-    /// Kolon yorumu: `qala:mask=email|name|phone|text|null|keep`.
+    /// Column comment: `qala:mask=email|name|phone|text|null|keep`.
     fn from_comment(c: &str) -> Option<Self> {
         let kind = c.trim().strip_prefix("qala:mask=")?;
         Some(match kind {
@@ -46,7 +46,7 @@ impl Mask {
         })
     }
 
-    /// Yorum yoksa kolon adından tahmin.
+    /// Without a comment, guessed from the column name (English and Turkish names).
     fn from_name(col: &str) -> Option<Self> {
         let c = col.to_ascii_lowercase();
         Some(match c.as_str() {
@@ -63,13 +63,14 @@ impl Mask {
         })
     }
 
-    /// `v`'nin maskeli hâli. `ty`: kolonun tipi (`format_type`), `textual`: metin tipi mi.
+    /// The masked form of `v`. `ty`: the column type (`format_type`), `textual`: whether it is
+    /// a text type.
     fn expr(self, v: &str, seed: &str, ty: &str, textual: bool, nullable: bool) -> String {
         let h = format!("md5({} || ':' || {v}::text)", quote_literal(seed));
         let masked = match self {
             Self::Keep => return v.to_owned(),
             Self::Null if nullable => return "NULL".to_owned(),
-            // NOT NULL kolon boş bırakılamaz; metinse özet yazılır, değilse olduğu gibi kalır.
+            // A NOT NULL column cannot be left empty; text gets a digest, others stay as they are.
             Self::Null if !textual => return v.to_owned(),
             _ if !textual => {
                 return if nullable {
@@ -79,7 +80,7 @@ impl Mask {
                 };
             }
             Self::Email => format!("'u' || left({h}, 12) || '@example.invalid'"),
-            Self::Name => format!("'Kişi ' || upper(left({h}, 6))"),
+            Self::Name => format!("'Person ' || upper(left({h}, 6))"),
             Self::Phone => format!(
                 "'+90' || lpad((abs(('x' || left({h}, 8))::bit(32)::int)::bigint % 10000000000)::text, 10, '0')"
             ),
@@ -89,28 +90,28 @@ impl Mask {
     }
 }
 
-/// Kopyalama ayarları.
+/// Copy settings.
 #[derive(Debug, Clone)]
 pub struct BranchOptions {
     pub anonymize: bool,
-    /// Maskeleme tohumu; aynı tohum aynı sonucu verir.
+    /// Masking seed; the same seed gives the same result.
     pub seed: String,
 }
 
 impl BranchOptions {
-    /// Rastgele tohum: kopya her seferinde farklı maskelenir ve tohum hiçbir yerde saklanmaz.
+    /// Random seed: each copy is masked differently and the seed is not stored anywhere.
     pub fn random_seed() -> Result<String, TenantError> {
         let b = random::<16>()?;
         Ok(b.iter().map(|x| format!("{x:02x}")).collect())
     }
 }
 
-/// Aktarılan tablo.
+/// A transferred table.
 #[derive(Debug, Clone)]
 pub struct CopiedTable {
     pub table: String,
     pub rows: u64,
-    /// Maskelenen kolonlar.
+    /// Masked columns.
     pub masked: Vec<String>,
 }
 
@@ -143,7 +144,7 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Projede `qala db push` ile çalışmış SQL'ler, sırayla.
+    /// The SQL statements run in the project with `qala db push`, in order.
     pub async fn user_sql_history(&self, id: ProjectId) -> Result<Vec<String>, TenantError> {
         self.require_active(id).await?;
         let mut c = self.project_conn(id).await?;
@@ -169,7 +170,7 @@ impl Provisioner {
         Ok(list)
     }
 
-    /// Kaynağın şemasını (kullanıcı SQL geçmişi) ve verisini boş hedef projeye kurar.
+    /// Sets up the source's schema (user SQL history) and data in the empty target project.
     pub async fn branch_into(
         &self,
         src: ProjectId,
@@ -189,8 +190,9 @@ impl Provisioner {
         self.copy_data(src, dst, opts).await
     }
 
-    /// Kaynağın verisini (tek anlık görüntü) hedefe aktarır. Hedefin şeması önceden kurulmuş
-    /// olmalı (geçmişin yeniden oynatılmasıyla). Hedefte bir hata olursa hiçbir satır kalmaz.
+    /// Transfers the source's data (a single snapshot) to the target. The target's schema must
+    /// already be set up (by replaying the history). If an error occurs on the target, no rows
+    /// are kept.
     pub async fn copy_data(
         &self,
         src: ProjectId,
@@ -204,7 +206,7 @@ impl Provisioner {
             ProjectRoles::for_project(dst),
         );
         let (sa, da) = (AdminRoles::for_project(src), AdminRoles::for_project(dst));
-        // `service` RLS'yi atlar ve `public` tablolarının hepsini okur / yazar.
+        // `service` bypasses RLS and reads / writes all `public` tables.
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
             "GRANT {}, {} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE",
@@ -243,7 +245,7 @@ impl Provisioner {
         let mut out = Vec::new();
         let triggers = begin_public_load(d, da).await?;
         let seed = quote_literal(&opts.seed);
-        // Sistem tabloları (sahibi system).
+        // System tables (owned by system).
         let set = |r: &str| format!("SET LOCAL ROLE {r}");
         sqlx::raw_sql(AssertSqlSafe(set(sa.system().as_str())))
             .execute(&mut *s)
@@ -254,7 +256,7 @@ impl Provisioner {
         let (email, hash) = if opts.anonymize {
             (
                 format!("'u' || left(md5({seed} || ':' || id::text), 12) || '@example.invalid'"),
-                // Geçersiz özet: kopyada kimse parolayla giremez.
+                // Invalid hash: nobody can sign in with a password in the copy.
                 "'!'".to_owned(),
             )
         } else {
@@ -289,7 +291,7 @@ impl Provisioner {
             masked: vec![],
         });
 
-        // Kullanıcı tabloları.
+        // User tables.
         sqlx::raw_sql(AssertSqlSafe(set(sp.service().as_str())))
             .execute(&mut *s)
             .await?;
@@ -346,10 +348,10 @@ impl Provisioner {
     }
 }
 
-/// Şema geçmişi yeniden oynatılırken `db push` içindeki `INSERT`'ler de çalışır. Kaynak verinin
-/// üstüne eklenmesinler diye yüklemeden önce hedefteki `public` satırları silinir (sayaçlar
-/// sıfırlanır) ve açık kullanıcı tetikleyicileri kapatılır: kopyalanan satırlar zaten
-/// tetikleyicilerin sonucunu içerir. Aynı transaction'da [`end_public_load`] geri açar.
+/// When the schema history is replayed, the `INSERT`s inside `db push` run too. So that they
+/// are not added on top of the source data, the target's `public` rows are deleted before the
+/// load (sequences are reset) and enabled user triggers are disabled: the copied rows already
+/// contain the triggers' results. [`end_public_load`] re-enables them in the same transaction.
 pub(crate) async fn begin_public_load(
     d: &mut PgConnection,
     da: &AdminRoles,
@@ -389,7 +391,7 @@ pub(crate) async fn begin_public_load(
     Ok(triggers)
 }
 
-/// [`begin_public_load`]'un kapattığı tetikleyicileri açar.
+/// Re-enables the triggers disabled by [`begin_public_load`].
 pub(crate) async fn end_public_load(
     d: &mut PgConnection,
     da: &AdminRoles,
@@ -410,7 +412,8 @@ pub(crate) async fn end_public_load(
     Ok(())
 }
 
-/// Sayaçlar (`serial`, `identity`) tablodaki en büyük değerden devam eder. `t`: alıntılı ad.
+/// Sequences (`serial`, `identity`) continue from the largest value in the table. `t`: quoted
+/// name.
 pub(crate) async fn advance_sequences(d: &mut PgConnection, t: &str) -> Result<(), TenantError> {
     let seqs: Vec<(String, String)> = sqlx::query_as(
         "SELECT a.attname::text, pg_get_serial_sequence($1, a.attname)
@@ -433,7 +436,8 @@ pub(crate) async fn advance_sequences(d: &mut PgConnection, t: &str) -> Result<(
     Ok(())
 }
 
-/// Yazım sırasında tetikleyicilerin yazdığı olay ve realtime kayıtları gerçek değil: silinir.
+/// Event and realtime records written by triggers during the load are not real: they are
+/// deleted.
 pub(crate) async fn clear_logs(d: &mut PgConnection, da: &AdminRoles) -> Result<(), TenantError> {
     sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {}", da.system())))
         .execute(&mut *d)
@@ -447,7 +451,7 @@ pub(crate) async fn clear_logs(d: &mut PgConnection, da: &AdminRoles) -> Result<
     Ok(())
 }
 
-/// `public`'teki tablolar; yabancı anahtarla gösterilen tablo önce (döngüde ad sırası).
+/// Tables in `public`; a table referenced by a foreign key comes first (name order in a cycle).
 pub(crate) async fn public_tables_in_order(
     c: &mut PgConnection,
 ) -> Result<Vec<String>, TenantError> {
@@ -516,7 +520,8 @@ pub(crate) async fn columns(c: &mut PgConnection, table: &str) -> Result<Vec<Col
         .collect())
 }
 
-/// `COPY (select) TO STDOUT` → `COPY target FROM STDIN`, ikili biçimde; aktarılan satır sayısı.
+/// `COPY (select) TO STDOUT` → `COPY target FROM STDIN`, in binary format; returns the number
+/// of rows transferred.
 pub(crate) async fn copy_table(
     s: &mut PgConnection,
     d: &mut PgConnection,
@@ -540,7 +545,7 @@ pub(crate) async fn copy_table(
             Ok(None) => break,
             Err(e) => {
                 drop(stream);
-                input.abort("kaynak okunamadı").await?;
+                input.abort("could not read the source").await?;
                 return Err(e.into());
             }
         }
@@ -549,11 +554,11 @@ pub(crate) async fn copy_table(
     Ok(input.finish().await?)
 }
 
-/// Kullanıcı SQL'indeki kaynak projenin rol adlarını (`p_<kaynak>_anon` vb.) hedef projeninkilerle
-/// değiştirir: roller küme geneldir, değiştirilmeden oynatılan `GRANT` kopyada kaynağın rolüne yetki
-/// verir, kopyanın kendi rolleri yetkisiz kalır. Yalnızca tam tanımlayıcı eşleşir (`p_3_anon`,
-/// `"p_3_anon"`; `xp_3_anon` ya da `p_3_anonx` değil).
-// shortcut: metin düzeyinde; aynı ad bir dize sabitinin içinde geçerse o da değişir.
+/// Replaces the source project's role names (`p_<source>_anon` etc.) in user SQL with the target
+/// project's: roles are cluster-wide, so a `GRANT` replayed unchanged would grant the source's
+/// role in the copy and leave the copy's own roles without privileges. Only whole identifiers
+/// match (`p_3_anon`, `"p_3_anon"`; not `xp_3_anon` or `p_3_anonx`).
+// shortcut: works on text; the same name inside a string literal is replaced too.
 pub fn retarget_roles(sql: &str, src: ProjectId, dst: ProjectId) -> String {
     const SUFFIXES: &[&str] = &[
         "anon", "user", "service", "owner", "system", "login", "sql", "migrator",

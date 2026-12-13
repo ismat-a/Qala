@@ -1,15 +1,16 @@
-//! Gizli değerler. Ham token yalnızca `SecretString` içinde taşınır (`Debug` → `[REDACTED]`,
-//! `Serialize` yok, düşerken sıfırlanır); veritabanına yalnızca [`TokenHash`] yazılır.
+//! Secret values. A raw token is only carried inside `SecretString` (`Debug` → `[REDACTED]`,
+//! no `Serialize`, zeroed on drop); only a [`TokenHash`] is written to the database.
 
 use std::fmt;
 
 pub use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
-/// Token'ın SHA-256 özeti. Ham token'ı saklayan kod bu tipe ihtiyaç duyduğu için derlenmez.
+/// SHA-256 digest of a token. Code that would store the raw token does not compile, because it
+/// needs this type.
 ///
-/// Token'lar yüksek entropili rastgele değerlerdir; tuzsuz SHA-256 yeterlidir
-/// (parolalar için Argon2id kullanılır, bu tip değil).
+/// Tokens are high-entropy random values, so unsalted SHA-256 is enough
+/// (passwords use Argon2id, not this type).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenHash([u8; 32]);
 
@@ -18,7 +19,7 @@ impl TokenHash {
         Self(Sha256::digest(token.expose_secret().as_bytes()).into())
     }
 
-    /// Veritabanından okunan özet için.
+    /// For a digest read from the database.
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -28,7 +29,7 @@ impl TokenHash {
     }
 }
 
-/// Özet gizli değildir ama logda kısaltılır.
+/// The digest is not secret, but it is shortened in logs.
 impl fmt::Debug for TokenHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TokenHash(")?;
@@ -53,7 +54,7 @@ mod tests {
 
     #[test]
     fn secret_debug_is_redacted() {
-        let s = SecretString::from("qala_sk_çok-gizli");
-        assert!(!format!("{s:?}").contains("gizli"));
+        let s = SecretString::from("qala_sk_very-private");
+        assert!(!format!("{s:?}").contains("private"));
     }
 }

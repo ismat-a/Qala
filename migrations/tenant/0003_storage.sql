@@ -1,10 +1,10 @@
--- Storage (Faz 5, ilk dilim): bucket ve nesne kayıtları. Dosyanın kendisi diskte
--- (`QALA_STORAGE_DIR/<proje>/<nesne id>`); burada yalnızca meta veri ve erişim kuralı.
+-- Storage (Phase 5, first slice): bucket and object records. The file itself lives on disk
+-- (`QALA_STORAGE_DIR/<project>/<object id>`); only metadata and access rules live here.
 --
--- `storage.objects` proje sahibine (`{owner}`) aittir: sahibi `qala db push` ile kendi RLS
--- politikalarını yazar (Data API tablolarıyla aynı model). FORCE RLS: sahip de kurallara tabi.
--- Politika yoksa `anon` / `user` hiçbir nesneye erişemez; `service` (gizli anahtar) RLS'yi atlar.
--- Hazır tek kural: herkese açık (`public`) bucket'taki nesneler herkesçe okunabilir.
+-- `storage.objects` belongs to the project owner (`{owner}`): the owner writes its own RLS
+-- policies with `qala db push` (same model as Data API tables). FORCE RLS: the owner is bound too.
+-- Without a policy `anon` / `user` cannot reach any object; `service` (secret key) bypasses RLS.
+-- The one built-in rule: objects in a public (`public`) bucket are readable by everyone.
 CREATE TABLE IF NOT EXISTS storage.buckets (
     id         text PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
     public     boolean NOT NULL DEFAULT false,

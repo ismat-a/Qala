@@ -1,4 +1,4 @@
-//! Veritabanı hataları ve API hatasına çeviri.
+//! Database errors and their mapping to API errors.
 
 use qala_types::{ApiError, ProjectId};
 
@@ -7,32 +7,33 @@ use crate::meta::ProjectStatus;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
-    /// Global bütçeden izin süresinde alınamadı.
-    #[error("bağlantı bütçesi dolu")]
+    /// No permit could be taken from the global budget in time.
+    #[error("connection budget exhausted")]
     Busy,
-    /// İstek bağlamı başka projeye ait (ör. A projesinin token'ı B'nin havuzunda).
-    #[error("proje uyuşmazlığı: bağlam {ctx}, havuz {pool}")]
+    /// The request context belongs to another project (e.g. project A's token in B's pool).
+    #[error("project mismatch: context {ctx}, pool {pool}")]
     ProjectMismatch { ctx: ProjectId, pool: ProjectId },
-    /// Proje yok, siliniyor veya silinmiş.
-    #[error("proje bulunamadı: {0}")]
+    /// The project does not exist, is being deleted or has been deleted.
+    #[error("project not found: {0}")]
     ProjectNotFound(ProjectId),
-    /// Proje geri dönüşüm kutusunda (`soft_deleted`).
-    #[error("proje silinmiş (geri alınabilir): {0}")]
+    /// The project is in the recycle bin (`soft_deleted`).
+    #[error("project deleted (restorable): {0}")]
     ProjectGone(ProjectId),
-    /// Proje henüz hazır değil (`provisioning`, `warming`).
-    #[error("proje hazır değil: {project} ({status})")]
+    /// The project is not ready yet (`provisioning`, `warming`).
+    #[error("project not ready: {project} ({status})")]
     ProjectNotReady {
         project: ProjectId,
         status: ProjectStatus,
     },
-    /// Veri API'sinde açık olmayan veya olmayan tablo (ikisi ayırt edilmez).
-    #[error("tablo bulunamadı")]
+    /// A table that is not exposed by the Data API or does not exist (the two look the same).
+    #[error("table not found")]
     TableNotFound,
-    /// İstemcinin sorgusu geçersiz (bilinmeyen kolon, desteklenmeyen filtre). Mesaj istemciye gider.
-    #[error("geçersiz sorgu: {0}")]
+    /// The client's query is invalid (unknown column, unsupported filter). The message goes to
+    /// the client.
+    #[error("invalid query: {0}")]
     InvalidQuery(std::borrow::Cow<'static, str>),
-    /// Meta verisi beklenen biçimde değil (ör. aktif projenin sırrı yok).
-    #[error("meta tutarsız: {0}")]
+    /// Meta data is not in the expected shape (e.g. an active project has no secret).
+    #[error("meta inconsistent: {0}")]
     Inconsistent(&'static str),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
@@ -48,7 +49,7 @@ impl From<DbError> for ApiError {
             DbError::Busy | DbError::ProjectNotReady { .. } => ApiError::Unavailable {
                 retry_after_secs: 1,
             },
-            // Ayrıntı yalnızca log'a: istemci hangi projeyle eşleştiğini öğrenmez.
+            // Details go to the log only: the client does not learn which project it matched.
             DbError::ProjectMismatch { .. } => ApiError::Unauthorized,
             DbError::ProjectNotFound(_) | DbError::TableNotFound => ApiError::NotFound,
             DbError::ProjectGone(_) => ApiError::Gone,
@@ -87,6 +88,6 @@ mod tests {
         let crypto = ApiError::from(DbError::Crypto(CryptoError::Open));
         assert_eq!(crypto.status(), 500);
         assert_eq!(ApiError::from(DbError::ProjectGone(p)).status(), 410);
-        assert!(!crypto.public_message().contains("çözülemedi"));
+        assert!(!crypto.public_message().contains("decrypted"));
     }
 }

@@ -1,5 +1,5 @@
-//! Veritabanı katmanı. Modüller veritabanına yalnızca [`ScopedTx`] üzerinden ulaşır;
-//! ham bağlantı bu crate'in dışına çıkmaz.
+//! Database layer. Modules reach the database only through [`ScopedTx`]; raw connections
+//! never leave this crate.
 
 pub mod admin;
 pub mod budget;

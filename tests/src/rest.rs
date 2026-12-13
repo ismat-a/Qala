@@ -1,5 +1,5 @@
-//! Veri API'si uçtan uca: kullanıcı SQL'i migrator yoluyla, RLS altında iki kullanıcı,
-//! açık olmayan tablolar ve migration'dan kaçış denemesi.
+//! Data API end to end: user SQL through the migrator, two users under RLS, unexposed tables
+//! and an attempt to escape the migration.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ async fn rest_select_insert_under_rls() {
                  CREATE POLICY own_update ON notes FOR UPDATE TO p_{n}_user USING (owner = (SELECT auth.uid())) WITH CHECK (owner = (SELECT auth.uid()));
                  CREATE POLICY own_delete ON notes FOR DELETE TO p_{n}_user USING (owner = (SELECT auth.uid()));
                  GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO p_{n}_user;
-                 -- RLS'siz tablo: grant olsa da API'ye açılmaz
+                 -- table without RLS: not exposed to the API even with a grant
                  CREATE TABLE open_table (id int);
                  GRANT SELECT ON open_table TO p_{n}_anon;"
             ),
@@ -41,7 +41,8 @@ async fn rest_select_insert_under_rls() {
         .await
         .unwrap();
 
-    // Migration'dan kaçış: RESET ROLE yalnızca yetkisiz migrator'a döner; rol sonra yine kapalı.
+    // Escaping the migration: RESET ROLE only returns to the unprivileged migrator; the role is
+    // disabled again afterwards.
     let escape = st
         .prov
         .run_user_sql(p, "RESET ROLE; CREATE ROLE qala_evil_escape;")
@@ -57,14 +58,14 @@ async fn rest_select_insert_under_rls() {
     .await
     .unwrap();
     assert!(!evil && !can_login);
-    // Migration oturumu süre ve kilit sınırıyla açılır.
+    // The migration session opens with a time and lock limit.
     st.prov
         .run_user_sql(
             p,
             "DO $$ BEGIN
                IF current_setting('transaction_timeout') <> '4min'
                   OR current_setting('lock_timeout') <> '30s' THEN
-                 RAISE EXCEPTION 'migration zaman sınırı yok';
+                 RAISE EXCEPTION 'migration has no time limit';
                END IF;
              END $$;",
         )
@@ -76,44 +77,45 @@ async fn rest_select_insert_under_rls() {
         let body = json!({"email": email, "password": PW});
         call(app, "POST", &signup_path, key, None, body)
     };
-    let (_, ali) = signup("ali@ornek.com").await;
-    let (_, veli) = signup("veli@ornek.com").await;
-    let t_ali = ali["access_token"].as_str().unwrap();
-    let t_veli = veli["access_token"].as_str().unwrap();
+    let (_, alice) = signup("alice@example.com").await;
+    let (_, bob) = signup("bob@example.com").await;
+    let t_alice = alice["access_token"].as_str().unwrap();
+    let t_bob = bob["access_token"].as_str().unwrap();
     let rest = |path: &str| format!("/p/{n}/v1/rest/{path}");
 
-    // Ekleme: sahip varsayılan olarak token'ın kullanıcısı; başkası adına yazma WITH CHECK'e takılır.
+    // Insert: the owner defaults to the token's user; writing on behalf of someone else fails
+    // WITH CHECK.
     let (s, note) = call(
         app,
         "POST",
         &rest("notes"),
         key,
-        Some(t_ali),
-        json!({"body": "ali notu"}),
+        Some(t_alice),
+        json!({"body": "alice note"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{note}");
-    assert_eq!(note["owner"], ali["user"]["id"]);
-    let forged = json!({"body": "sahte", "owner": veli["user"]["id"]});
+    assert_eq!(note["owner"], alice["user"]["id"]);
+    let forged = json!({"body": "forged", "owner": bob["user"]["id"]});
     assert_eq!(
-        call(app, "POST", &rest("notes"), key, Some(t_ali), forged)
+        call(app, "POST", &rest("notes"), key, Some(t_alice), forged)
             .await
             .0,
         StatusCode::FORBIDDEN
     );
 
-    // Okuma: herkes yalnızca kendi satırını görür
-    let (s, rows) = call(app, "GET", &rest("notes"), key, Some(t_ali), Value::Null).await;
+    // Read: everyone sees only their own rows
+    let (s, rows) = call(app, "GET", &rest("notes"), key, Some(t_alice), Value::Null).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(rows.as_array().unwrap().len(), 1);
-    let (_, rows) = call(app, "GET", &rest("notes"), key, Some(t_veli), Value::Null).await;
+    let (_, rows) = call(app, "GET", &rest("notes"), key, Some(t_bob), Value::Null).await;
     assert_eq!(rows, json!([]));
     let (_, rows) = call(
         app,
         "GET",
-        &rest("notes?body=eq.ali%20notu&limit=5"),
+        &rest("notes?body=eq.alice%20note&limit=5"),
         key,
-        Some(t_ali),
+        Some(t_alice),
         Value::Null,
     )
     .await;
@@ -121,22 +123,22 @@ async fn rest_select_insert_under_rls() {
     let (_, rows) = call(
         app,
         "GET",
-        &rest("notes?body=eq.yok"),
+        &rest("notes?body=eq.missing"),
         key,
-        Some(t_ali),
+        Some(t_alice),
         Value::Null,
     )
     .await;
     assert_eq!(rows, json!([]));
 
-    // Sıralama ve sayfalama; kolon adı katalogdan doğrulanır, yön yalnızca asc/desc.
+    // Ordering and paging; the column name is checked against the catalog, direction is asc/desc.
     for b in ["c", "a", "b"] {
         let (s, _) = call(
             app,
             "POST",
             &rest("notes"),
             key,
-            Some(t_ali),
+            Some(t_alice),
             json!({"body": b}),
         )
         .await;
@@ -151,24 +153,24 @@ async fn rest_select_insert_under_rls() {
     };
     let get = |q: &str| {
         let path = rest(&format!("notes?{q}"));
-        async move { call(app, "GET", &path, key, Some(t_ali), Value::Null).await }
+        async move { call(app, "GET", &path, key, Some(t_alice), Value::Null).await }
     };
     assert_eq!(bodies(&get("order=body.asc&body=eq.a").await.1), ["a"]);
     let asc = bodies(&get("order=body.asc").await.1);
-    assert_eq!(asc, ["a", "ali notu", "b", "c"].map(String::from));
+    assert_eq!(asc, ["a", "alice note", "b", "c"].map(String::from));
     assert_eq!(
         bodies(&get("order=body.desc&limit=1&offset=1").await.1),
         ["b"]
     );
     assert_eq!(get("order=body.desc&limit=2&offset=100").await.1, json!([]));
-    // Keyset: son görülen değerden devam
+    // Keyset: continue from the last seen value
     assert_eq!(
-        bodies(&get("order=body.asc&body=gt.ali%20notu&limit=1").await.1),
+        bodies(&get("order=body.asc&body=gt.alice%20note&limit=1").await.1),
         ["b"]
     );
     assert_eq!(
         bodies(&get("order=body.desc&body=lt.b").await.1),
-        ["ali notu", "a"].map(String::from)
+        ["alice note", "a"].map(String::from)
     );
     assert_eq!(
         bodies(&get("order=body&body=gte.b&body=lte.c").await.1),
@@ -176,11 +178,11 @@ async fn rest_select_insert_under_rls() {
     );
     assert_eq!(
         bodies(&get("order=body&body=neq.a&body=neq.c").await.1),
-        ["ali notu", "b"].map(String::from)
+        ["alice note", "b"].map(String::from)
     );
     assert_eq!(get("body=is.null").await.1, json!([]));
     assert_eq!(get("body=not.is.null").await.1.as_array().unwrap().len(), 4);
-    // tipe çevrilemeyen değer 400 (SQL metnine girmez)
+    // a value that cannot be cast is 400 (it never enters the SQL text)
     assert_eq!(get("id=gt.x").await.0, StatusCode::BAD_REQUEST);
     for q in [
         "order=nope",
@@ -191,13 +193,13 @@ async fn rest_select_insert_under_rls() {
     ] {
         assert_eq!(get(q).await.0, StatusCode::BAD_REQUEST, "{q}");
     }
-    // yazma uçları limit / order / offset kabul etmez (sessizce yok sayılmaz)
+    // write endpoints reject limit / order / offset (they are not silently ignored)
     let (s, _) = call(
         app,
         "DELETE",
         &rest("notes?body=eq.a&limit=1"),
         key,
-        Some(t_ali),
+        Some(t_alice),
         Value::Null,
     )
     .await;
@@ -208,14 +210,14 @@ async fn rest_select_insert_under_rls() {
             "DELETE",
             &rest(&format!("notes?body=eq.{b}")),
             key,
-            Some(t_ali),
+            Some(t_alice),
             Value::Null,
         )
         .await;
         assert_eq!((s, out.as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
     }
 
-    // Güncelleme / silme: yalnızca kendi satırı; başkasınınki RLS yüzünden "bulunamaz" (boş dizi).
+    // Update / delete: only one's own rows; another's is "not found" due to RLS (empty array).
     let id = note["id"].as_str().unwrap();
     let target = rest(&format!("notes?id=eq.{id}"));
     let (s, out) = call(
@@ -223,29 +225,29 @@ async fn rest_select_insert_under_rls() {
         "PATCH",
         &target,
         key,
-        Some(t_ali),
-        json!({"body": "yeni"}),
+        Some(t_alice),
+        json!({"body": "new"}),
     )
     .await;
     assert_eq!(
         (s, out[0]["body"].as_str()),
-        (StatusCode::OK, Some("yeni")),
+        (StatusCode::OK, Some("new")),
         "{out}"
     );
-    let steal = json!({"body": "ele geçirildi"});
-    let (_, out) = call(app, "PATCH", &target, key, Some(t_veli), steal).await;
+    let steal = json!({"body": "stolen"});
+    let (_, out) = call(app, "PATCH", &target, key, Some(t_bob), steal).await;
     assert_eq!(out, json!([]));
-    let (_, out) = call(app, "DELETE", &target, key, Some(t_veli), Value::Null).await;
+    let (_, out) = call(app, "DELETE", &target, key, Some(t_bob), Value::Null).await;
     assert_eq!(out, json!([]));
-    // sahibi başkasına çevirmek WITH CHECK'e takılır
-    let give = json!({"owner": veli["user"]["id"]});
-    let (s, _) = call(app, "PATCH", &target, key, Some(t_ali), give).await;
+    // changing the owner to someone else fails WITH CHECK
+    let give = json!({"owner": bob["user"]["id"]});
+    let (s, _) = call(app, "PATCH", &target, key, Some(t_alice), give).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    // filtresiz toplu işlem reddedilir
+    // a bulk operation without filters is rejected
     let all = rest("notes");
-    let (s, _) = call(app, "PATCH", &all, key, Some(t_ali), json!({"body": "x"})).await;
+    let (s, _) = call(app, "PATCH", &all, key, Some(t_alice), json!({"body": "x"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = call(app, "DELETE", &all, key, Some(t_ali), Value::Null).await;
+    let (s, _) = call(app, "DELETE", &all, key, Some(t_alice), Value::Null).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(
         call(app, "PATCH", &target, key, None, json!({"body": "x"}))
@@ -253,12 +255,12 @@ async fn rest_select_insert_under_rls() {
             .0,
         StatusCode::FORBIDDEN
     );
-    let (s, out) = call(app, "DELETE", &target, key, Some(t_ali), Value::Null).await;
+    let (s, out) = call(app, "DELETE", &target, key, Some(t_alice), Value::Null).await;
     assert_eq!((s, out.as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
-    let (_, rows) = call(app, "GET", &rest("notes"), key, Some(t_ali), Value::Null).await;
+    let (_, rows) = call(app, "GET", &rest("notes"), key, Some(t_alice), Value::Null).await;
     assert_eq!(rows, json!([]));
 
-    // İzin listesi: boşken RLS kuralı yeter; bir tablo yazılınca yalnızca listedekiler açık.
+    // Allow list: while empty the RLS rule suffices; once a table is listed, only listed ones open.
     st.prov
         .run_user_sql(
             p,
@@ -275,7 +277,7 @@ async fn rest_select_insert_under_rls() {
     let status = |t: &'static str| {
         let path = rest(t);
         async move {
-            call(app, "GET", &path, key, Some(t_ali), Value::Null)
+            call(app, "GET", &path, key, Some(t_alice), Value::Null)
                 .await
                 .0
         }
@@ -290,7 +292,7 @@ async fn rest_select_insert_under_rls() {
         .unwrap();
     assert_eq!(status("notes").await, StatusCode::OK);
     assert_eq!(status("tags").await, StatusCode::NOT_FOUND);
-    // liste kullanıcı rolünden değiştirilemez
+    // the list cannot be changed from the user role
     let mut tx = db.begin().await.unwrap();
     sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE p_{n}_user")))
         .execute(&mut *tx)
@@ -304,7 +306,7 @@ async fn rest_select_insert_under_rls() {
     );
     drop(tx);
 
-    // anon'un grant'i yok: 403. RLS'siz, sistem ve uydurma tablolar: 404.
+    // anon has no grant: 403. Tables without RLS, system and made-up tables: 404.
     assert_eq!(
         call(app, "GET", &rest("notes"), key, None, Value::Null)
             .await
@@ -315,7 +317,7 @@ async fn rest_select_insert_under_rls() {
         "open_table",
         "pg_class",
         "notes%22%3B%20DROP%20TABLE%20notes",
-        "yok",
+        "missing",
     ] {
         assert_eq!(
             call(app, "GET", &rest(t), key, None, Value::Null).await.0,
@@ -324,10 +326,10 @@ async fn rest_select_insert_under_rls() {
         );
     }
 
-    // Geçersiz sorgular: 400, tablo adı / kolon değeri SQL'e girmez
+    // Invalid queries: 400, table names / column values never enter the SQL
     for q in ["notes?nope=eq.1", "notes?body=like.a", "notes?limit=x"] {
         assert_eq!(
-            call(app, "GET", &rest(q), key, Some(t_ali), Value::Null)
+            call(app, "GET", &rest(q), key, Some(t_alice), Value::Null)
                 .await
                 .0,
             StatusCode::BAD_REQUEST,
@@ -338,18 +340,18 @@ async fn rest_select_insert_under_rls() {
         json!({"nope": 1}),
         json!({}),
         json!([1]),
-        json!({"body": "x", "id": "uuid değil"}),
+        json!({"body": "x", "id": "not a uuid"}),
     ];
     for b in bad {
         assert_eq!(
-            call(app, "POST", &rest("notes"), key, Some(t_ali), b.clone())
+            call(app, "POST", &rest("notes"), key, Some(t_alice), b.clone())
                 .await
                 .0,
             StatusCode::BAD_REQUEST,
             "{b}"
         );
     }
-    // geçersiz token anon'a düşmez
+    // an invalid token does not fall back to anon
     assert_eq!(
         call(app, "GET", &rest("notes"), key, Some("x.y.z"), Value::Null)
             .await

@@ -1,10 +1,10 @@
-//! Yönetim paneli (Faz 7): `GET /p/{id}/admin` tek sayfalık arayüz; gizli anahtar (`sk`) tarayıcıda,
-//! yalnızca sekme oturumu boyunca (`sessionStorage`) tutulur ve her isteğe `apikey` olarak eklenir.
-//! Sayfa sır içermez, aynı kökene bağlıdır (CSP), çerçeve içine alınamaz.
+//! Admin panel (Phase 7): `GET /p/{id}/admin` is a single-page UI. The secret key (`sk`) is kept in
+//! the browser only for the tab session (`sessionStorage`) and is added to every request as
+//! `apikey`. The page contains no secrets, is locked to its own origin (CSP) and cannot be framed.
 //!
-//! Panelin kendi uçları: `GET /p/{id}/v1/admin/overview` (proje, kullanıcı sayısı, tablolar, son
-//! 7 günün kullanımı, webhook'lar) ve `GET /p/{id}/v1/admin/users`. Tablo, kullanıcı ve form
-//! işlemleri var olan uçları kullanır.
+//! The panel's own endpoints: `GET /p/{id}/v1/admin/overview` (project, user count, tables, usage
+//! for the last 7 days, webhooks) and `GET /p/{id}/v1/admin/users`. Table, user and form
+//! operations use the existing endpoints.
 
 use std::sync::Arc;
 

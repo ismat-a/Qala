@@ -1,199 +1,218 @@
-# Qala — Proje Denetim Raporu
+# Qala: Project Audit Report
 
-Tarih: 8 Aralık 2026 · Kapsam: `qala/` reposunun tamamı (kod, testler, migration, CI, deploy, dokümanlar)
+> Historical document: the workspace has since moved from the `qala/` subfolder to the repository root (this
+> report was `DENETIM-RAPORU.md`, and `docs/plan-faz0.md` is now `docs/roadmap.md`), so the paths and layout below
+> reflect the repository as it was on the audit date.
 
-## Bu repo ne yapar
+Date: 8 December 2026 · Scope: the whole `qala/` repository (code, tests, migrations, CI, deploy, docs)
 
-Qala, PostgreSQL üzerinde çalışan, tek binary'lik açık kaynak bir backend platformudur (Supabase benzeri).
-Her proje kendi veritabanında (`p_<id>`) ve kendi rolleriyle (`p_<id>_anon`, `_user`, `_service` …) yaşar.
-Şu an Faz 0'dadır: tipler, meta veritabanı, şifreli proje sırları, proje başına bağlantı havuzu, bağlantı bütçesi
-ve proje kurma/silme yazıldı; HTTP API ve CLI komutları henüz yok.
+## What this repository does
 
-**Varsayılan yük:** bugün tek geliştirici ve testler. Tasarımın hedefi: tek PostgreSQL kümesinde birkaç yüz
-proje ve her birinde çok sayıda eşzamanlı kullanıcı. Bulgular bu hedefe göre değerlendirildi.
+Qala is a single-binary, open source backend platform running on PostgreSQL (similar to Supabase). Each project
+lives in its own database (`p_<id>`) with its own roles (`p_<id>_anon`, `_user`, `_service` …). It is currently
+in Phase 0: types, the meta database, encrypted project secrets, per-project connection pools, the connection
+budget and project provisioning/deletion are written; the HTTP API and CLI commands do not exist yet.
 
-Okunanlar: tüm Rust kaynağı (~3.300 satır), entegrasyon testleri, `migrations/meta`, `Cargo.toml`/`Cargo.lock`,
-`deny.toml`, CI, `deploy/`, `scripts/`, `README.md`, `docs/plan-faz0.md` ve `docs/design.md`'nin mimari,
-workspace, tip güvenliği, multi-tenancy, operasyon, Faz 0 ve yol haritası bölümleri.
+**Assumed load:** today, a single developer and the tests. The design's target: a few hundred projects on one
+PostgreSQL cluster, each with many concurrent users. Findings were assessed against this target.
 
-Durum sütunu: **Düzeltildi** = bu denetimde kodda/dokümanda düzeltildi. **Açık** = karar veya iş bekliyor.
+Read: all Rust source (~3,300 lines), integration tests, `migrations/meta`, `Cargo.toml`/`Cargo.lock`,
+`deny.toml`, CI, `deploy/`, `scripts/`, `README.md`, `docs/plan-faz0.md`, and the architecture, workspace, type
+safety, multi-tenancy, operations, Phase 0 and roadmap sections of `docs/design.md`.
+
+Status column: **Fixed** = fixed in code/docs during this audit. **Open** = waiting for a decision or work.
 
 ---
 
-## Hemen düzeltilmeli
+## Fix immediately
 
-### 1. `auth.uid()` anonim ve servis isteklerinde hata veriyor — Düzeltildi
-(`crates/qala-tenant/src/provision.rs`, `docs/design.md` Provisioning SQL'i)
+### 1. `auth.uid()` fails on anonymous and service requests (Fixed)
+(`crates/qala-tenant/src/provision.rs`, the Provisioning SQL in `docs/design.md`)
 
-- **Bu ne:** RLS politikalarının "isteği yapan kullanıcı kim?" diye sorduğu SQL fonksiyonu.
-- **Sorun:** Anonim ve servis isteklerinde claim değeri boş metin (`''`) yazılıyor. Fonksiyon önce
-  `''::jsonb` dönüşümü yapıyordu; PostgreSQL bunu hata (22P02) sayar. Anonim kullanıcıya uygulanan,
-  `auth.uid()` içeren her politika (ör. `USING (is_public OR auth.uid() = owner)`) boş sonuç yerine
-  400 "invalid value" döndürürdü. Koddaki yorum (`ctx.rs`) "NULL döner" diyordu, yani niyet buydu.
-  Testler yalnızca oturumlu kullanıcıyı deniyordu.
-- **Düzeltme:** `nullif` dönüşümden önceye alındı:
+- **What it is:** the SQL function RLS policies use to ask "who is the user making this request?".
+- **Problem:** on anonymous and service requests the claim value is written as empty text (`''`). The function
+  first cast `''::jsonb`; PostgreSQL treats that as an error (22P02). Every policy containing `auth.uid()` that
+  applies to anonymous users (e.g. `USING (is_public OR auth.uid() = owner)`) would have returned 400 "invalid
+  value" instead of an empty result. The comment in the code (`ctx.rs`) said "returns NULL", so that was the
+  intent. The tests only tried signed-in users.
+- **Fix:** `nullif` was moved before the cast:
   `(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid`.
-  Aynı hata tasarım dokümanında ve test politikasında da düzeltildi. Yeni test: anon ve servis
-  transaction'ında `auth.uid()` NULL döner (`tests/src/provision.rs`).
-- **Atlansaydı:** Herkese açık veri okuyan her anonim istek hata alırdı.
+  The same bug was fixed in the design document and the test policy too. New test: `auth.uid()` returns NULL in
+  anon and service transactions (`tests/src/provision.rs`).
+- **If skipped:** every anonymous request reading public data would have failed.
 
-### 2. Bağlantı bütçesi açık bağlantıları sınırlamıyordu — Düzeltildi
+### 2. The connection budget did not limit open connections (Fixed)
 (`crates/qala-db/src/registry.rs`, `pool.rs`)
 
-- **Bu ne:** Bütçe, tüm projelerin aynı anda kullanabileceği bağlantı sayısıdır (`max_connections`'tan türer).
-- **Sorun:** Bütçe yalnızca o an çalışan transaction'ları sayıyordu. Her proje havuzu boştaki bağlantıyı
-  60 sn açık tutar. 300 proje kısa sürede birer istek yaparsa ~300 boşta bağlantı oluşur; küme sınırı
-  (ör. 100) aşılır ve yeni bağlantılar "too many connections" (53300) alır. Tasarımın kendi hedefi
-  (birkaç yüz proje) bunu aşar. Kodda "bilinen açık" olarak not edilmişti.
-- **Düzeltme:** Kayıttaki açık havuz sayısına tavan eklendi (`RegistryConfig::max_pools`). Toplam açık bağlantı
-  en fazla `max_pools × max_connections_per_pool` olur. Tavan doluyken yeni proje en uzun süredir
-  kullanılmayan, kimsenin tutmadığı havuzu kapatır; böyle havuz yoksa `Busy` (503 + Retry-After).
-  Önerilen değer: `bütçe / max_connections_per_pool`. Yeni test: `pool_cap_evicts_oldest_idle_or_rejects`.
-  Kararı `docs/design.md` "Rust'ta havuz ve bütçe" tablosuna yazıldı.
-- **Sınır (bilinçli):** aynı anda gelen ilk istekler tavanı birkaç havuz aşabilir; kodda `shortcut:` notu var.
-- **Atlansaydı:** Proje sayısı arttıkça rastgele projeler bağlantı alamazdı.
+- **What it is:** the budget is the number of connections all projects may use at once (derived from
+  `max_connections`).
+- **Problem:** the budget counted only transactions running at that moment. Each project pool keeps idle
+  connections open for 60 s. If 300 projects each make a request within a short time, ~300 idle connections
+  appear; the cluster limit (e.g. 100) is exceeded and new connections get "too many connections" (53300). The
+  design's own target (a few hundred projects) exceeds this. The code had noted it as a "known gap".
+- **Fix:** a cap on the number of open pools in the registry was added (`RegistryConfig::max_pools`). Total open
+  connections are at most `max_pools × max_connections_per_pool`. When the cap is full, a new project closes the
+  pool that has been unused the longest and is held by nobody; if there is no such pool, `Busy` (503 +
+  Retry-After). Recommended value: `budget / max_connections_per_pool`. New test:
+  `pool_cap_evicts_oldest_idle_or_rejects`. The decision was written into the "pools and budget in Rust" table of
+  `docs/design.md`.
+- **Limit (deliberate):** the first requests arriving at the same moment may exceed the cap by a few pools; the
+  code has a `shortcut:` note.
+- **If skipped:** as the number of projects grew, random projects would fail to get connections.
 
 ---
 
-## Düzeltilmeli
+## Should be fixed
 
-### 3. Kurma/silme işlemleri son durum geçişinin sonucuna bakmıyordu — Düzeltildi
+### 3. Provisioning/deletion did not check the result of the final state transition (Fixed)
 (`crates/qala-tenant/src/provision.rs`, `finish`)
 
-- **Bu ne:** `provision` projeyi `provisioning → active`, `deprovision` ise `deleting → deleted` yapar.
-- **Sorun:** Geçiş "değişmedi" dönse bile fonksiyon başarı bildirip "proje hazır" logluyordu. Kurulum sürerken
-  proje silinmeye alınırsa, işlem roller ve veritabanını yaratıp "başarılı" der; yetim veritabanı kalabilir.
-- **Düzeltme:** Geçiş olmazsa güncel durumla `WrongState` hatası döner.
-- **Atlansaydı:** Outbox işçisi gelince yanlış "başarılı" kayıtlar ve yetim kaynaklar.
+- **What it is:** `provision` moves a project `provisioning → active`, and `deprovision` moves it
+  `deleting → deleted`.
+- **Problem:** even when the transition returned "unchanged", the function reported success and logged "project
+  ready". If a project was marked for deletion while provisioning was running, the operation would create the
+  roles and database and say "success"; an orphaned database could remain.
+- **Fix:** if no transition happens, a `WrongState` error with the current state is returned.
+- **If skipped:** once the outbox worker arrives, false "success" records and orphaned resources.
 
-### 4. Durum makinesini atlayan, yalnızca testlerin kullandığı meta API'leri — Düzeltildi
+### 4. Meta APIs used only by tests that bypassed the state machine (Fixed)
 (`crates/qala-db/src/meta.rs`)
 
-- **Sorun:** `set_project_status` (her durumu her duruma yazabilir, ör. `deleted → active`) ve
-  `put_login_secret` üretim kodunda hiç kullanılmıyordu; yalnızca testler çağırıyordu. Üretim API'sinde
-  durum makinesini delen bir kapı bırakıyordu.
-- **Düzeltme:** Silindi; testler aynı işi test desteğinde ham SQL ile yapıyor (`TestMeta::set_status`, `put_secret`).
-  Üretimde yalnızca koşullu `transition_status` kaldı.
+- **Problem:** `set_project_status` (could write any state over any state, e.g. `deleted → active`) and
+  `put_login_secret` were never used in production code; only tests called them. They left a door in the
+  production API that broke through the state machine.
+- **Fix:** removed; the tests do the same with raw SQL in test support (`TestMeta::set_status`, `put_secret`).
+  Only the conditional `transition_status` remains in production.
 
-### 5. Boş iskelet crate'ler ve modüller — Düzeltildi
+### 5. Empty skeleton crates and modules (Fixed)
 
-- **Sorun:** `qala-query`, `qala-settings`, `qala-jobs`, `qala-doctor` crate'leri ve `qala-db::schema_cache`,
-  `qala-tenant::{user_migration, system_migration, lifecycle}` modülleri boştu. Bunlar için kullanılmayan
-  bağımlılık uyarısı kapatılmıştı (`unused_dependencies = "allow"`); bu da gerçek gereksiz bağımlılıkları
-  gizliyordu: `qala-db → qala-query` ve `qala-server → qala-db/tenant/types/...` hiç kullanılmıyordu.
-- **Düzeltme:** Boş crate'ler ve modüller silindi, bağımlılık kenarları ve `Cargo.lock` temizlendi, uyarıyı
-  kapatan ayar kaldırıldı. Crate'ler ilk kodlarıyla birlikte eklenecek (README ve plan-faz0'a yazıldı).
-- **Atlansaydı:** Her derlemede boş crate'ler, yanıltıcı bağımlılık grafiği, gizlenen uyarılar.
+- **Problem:** the `qala-query`, `qala-settings`, `qala-jobs` and `qala-doctor` crates and the
+  `qala-db::schema_cache` and `qala-tenant::{user_migration, system_migration, lifecycle}` modules were empty.
+  The unused dependency warning had been silenced for them (`unused_dependencies = "allow"`); that also hid real
+  unnecessary dependencies: `qala-db → qala-query` and `qala-server → qala-db/tenant/types/...` were never used.
+- **Fix:** the empty crates and modules were removed, the dependency edges and `Cargo.lock` cleaned up, and the
+  setting that silenced the warning removed. Crates will be added together with their first code (noted in the
+  README and plan-faz0).
+- **If skipped:** empty crates on every build, a misleading dependency graph, hidden warnings.
 
-### 6. Tasarım dokümanı iki kopyaydı — Düzeltildi
+### 6. The design document existed in two copies (Fixed)
 
-- **Sorun:** Ana klasördeki `Qala Rust Varyantı — Proje Tasarımı.md` (162 KB) ile `qala/docs/design.md` bayt
-  bayt aynıydı; biri git'te, biri dışında. İlk düzeltmede ikisi ayrışacaktı.
-- **Düzeltme:** Ana klasördeki kopya silindi; tek kaynak `qala/docs/design.md` (git'te).
+- **Problem:** `Qala Rust Varyantı — Proje Tasarımı.md` (162 KB) in the parent folder and `qala/docs/design.md`
+  were byte-for-byte identical; one in git, one outside it. The first fix would have made them diverge.
+- **Fix:** the copy in the parent folder was deleted; the single source is `qala/docs/design.md` (in git).
 
-### 7. Eşzamanlı kurulumda rol/veritabanı yarışı yakalanmıyordu — Düzeltildi
+### 7. Role/database races during concurrent provisioning were not caught (Fixed)
 (`provision.rs`, `UNIQUE_VIOLATION`)
 
-- **Sorun:** İki kurulum aynı anda `CREATE ROLE`/`CREATE DATABASE` yaparsa ikincisi katalog indeksinde 23505 alır;
-  kod yalnızca 42710/42P04'ü "zaten var" sayıyordu. Yorum bu durumu kapsadığını söylüyordu.
-- **Düzeltme:** 23505 de "zaten var" sayılıyor; işlem kaldığı yerden devam eder.
+- **Problem:** if two provisioning runs do `CREATE ROLE`/`CREATE DATABASE` at the same time, the second gets
+  23505 on the catalog index; the code only treated 42710/42P04 as "already exists". The comment claimed to cover
+  this case.
+- **Fix:** 23505 is also treated as "already exists"; the operation continues where it left off.
 
-### 8. Docker geliştirme imajı sabit toolchain'i içermiyordu — Düzeltildi
+### 8. The Docker development image did not contain the pinned toolchain (Fixed)
 (`deploy/dev.Dockerfile`)
 
-- **Sorun:** İmaj `rust:1-bookworm` (o günün kararlı sürümü), proje ise `rust-toolchain.toml` ile 1.100.0'a sabit.
-  Sürümler ayrışınca her `scripts/cargo.ps1` çalıştırması (`--rm` konteyner) toolchain'i baştan indirir ve
-  musl hedefi/clippy yanlış toolchain'e kurulmuş olur.
-- **Düzeltme:** `FROM rust:1.100.0-bookworm`. Toolchain yükseltilirken iki yer birlikte değişmeli.
-- **Not:** Değişiklik için imaj yeniden oluşturulmalı: `docker build -t qala-dev -f deploy/dev.Dockerfile deploy`.
+- **Problem:** the image was `rust:1-bookworm` (the stable release of the day), while the project is pinned to
+  1.100.0 by `rust-toolchain.toml`. Once the versions diverge, every `scripts/cargo.ps1` run (a `--rm`
+  container) downloads the toolchain from scratch, and the musl target/clippy end up installed on the wrong
+  toolchain.
+- **Fix:** `FROM rust:1.100.0-bookworm`. When upgrading the toolchain, both places must change together.
+- **Note:** the image must be rebuilt for the change: `docker build -t qala-dev -f deploy/dev.Dockerfile deploy`.
 
 ---
 
-## İyi olur
+## Nice to have
 
-### 9. Kullanılmayan küçük kod — Kısmen düzeltildi
-- Silindi: `DEFAULT_IDLE_AFTER`, `PoolRegistry::meta()`, `TenantPool::connections()` (hiçbir yerde çağrılmıyordu).
-- Bırakıldı: `Ctx::with_request_id` (sunucu `RequestId` üretmeye başlayınca kullanılacak; tek satır).
+### 9. Small unused code (Partly fixed)
+- Removed: `DEFAULT_IDLE_AFTER`, `PoolRegistry::meta()`, `TenantPool::connections()` (never called anywhere).
+- Kept: `Ctx::with_request_id` (will be used once the server starts generating a `RequestId`; one line).
 
-### 10. Doküman kayması — Düzeltildi
-- README "gerçek kod henüz yazılmadı" diyordu → güncel durum ve klasör tablosu yazıldı.
-- `plan-faz0.md` eski kök yolu (`C:\ismat\0Prog\…`) → `C:\0ismat\Project\Advanced_Db\qala`.
-- `design.md` lisans listesi `deny.toml` ile uyuşmuyordu (MPL-2.0) → gerçek liste yazıldı; MPL-2.0 webauthn-rs ile gelecek.
-- `tests/src/lib.rs` compose komutunda `--wait` eksikti.
+### 10. Documentation drift (Fixed)
+- The README said "no real code has been written yet" → the current state and a folder table were written.
+- The old root path in `plan-faz0.md` (`C:\ismat\0Prog\…`) → `C:\0ismat\Project\Advanced_Db\qala`.
+- The license list in `design.md` did not match `deny.toml` (MPL-2.0) → the real list was written; MPL-2.0 will
+  come with webauthn-rs.
+- `--wait` was missing from the compose command in `tests/src/lib.rs`.
 
-Daha küçük 3 gözlem rapora alınmadı (ör. `AdminRoles` kurucusunun kısıtlı kurucu taramasında olmaması;
-yalnızca ad ürettiği için risk yok).
-
----
-
-## Sistem tasarımı: değerlendirme ve öneriler
-
-Güçlü yanlar (korunmalı):
-- Veritabanına tek kapı (`ScopedTx`), mühürlü rol durumları (`Anon/Authed/Service`), proje eşleşmesinin iki
-  yerde denetlenmesi, transaction'a yerel `set_config`, havuza dönen bağlantının hijyen kontrolü.
-- Zarf şifreleme: AAD proje kimliğine ve anahtar sürümüne bağlı; satır başka projeye kopyalanınca çözülmüyor.
-- Provisioning yeniden çalıştırılabilir ve superuser olmayan yönetim rolüyle test ediliyor; şifre sunucuya yalnızca
-  SCRAM doğrulayıcısı olarak gidiyor.
-- Hata tipi iç ayrıntıyı istemciye sızdırmıyor; testler gerçek PostgreSQL 19 üzerinde.
-
-Sıradaki tasarım işleri (Açık, öncelik sırasıyla):
-1. **`evict_idle` görevi** sunucu başlarken (`qala-server`). Tavan artık güvenlik sağlıyor ama boştaki havuzlar
-   kapanmazsa tavan gereksiz dolar.
-2. **Ana anahtar yükleme ve rotasyon.** Şu an `open_login_password` yalnızca yüklü tek anahtar sürümünü kabul ediyor;
-   rotasyonda eski satırlar `UnknownMasterKey` verir. Rotasyon için eski ve yeni anahtarı birlikte yükleyip DEK'i
-   yeniden saran bir komut gerekir.
-3. **Outbox işçisi (`qala-jobs`)** kurma/silmeyi tek yerden ve tek kopya çalıştırsın; bulgu 3'teki yarışı kökten kapatır.
-4. **Bilinmeyen proje kimlikleri** her istekte meta'ya gidiyor (önbellek yok) — rate limit aşamasında.
-5. **CI hiç çalışmadı** (uzak depo yok). İlk push'tan sonra `ci.yml`'in gerçekten geçtiği doğrulanmalı.
+3 smaller observations were left out of the report (e.g. the `AdminRoles` constructor not being in the
+restricted-constructor scan; no risk, since it only generates names).
 
 ---
 
-## Klasör yapısı (bu denetimden sonra)
+## System design: assessment and recommendations
+
+Strengths (keep these):
+- A single door to the database (`ScopedTx`), sealed role states (`Anon/Authed/Service`), project matching
+  checked in two places, transaction-local `set_config`, hygiene checks on connections returned to the pool.
+- Envelope encryption: the AAD is bound to the project id and key version; a row copied to another project does
+  not decrypt.
+- Provisioning is rerunnable and tested with a non-superuser management role; the password reaches the server
+  only as a SCRAM verifier.
+- The error type does not leak internal details to the client; tests run on a real PostgreSQL 19.
+
+Next design work (Open, in priority order):
+1. **An `evict_idle` task** at server startup (`qala-server`). The cap now provides safety, but if idle pools are
+   not closed the cap fills up needlessly.
+2. **Master key loading and rotation.** Right now `open_login_password` accepts only the single loaded key
+   version; during rotation, old rows give `UnknownMasterKey`. Rotation needs a command that loads the old and
+   new keys together and rewraps the DEKs.
+3. **An outbox worker (`qala-jobs`)** should run provisioning/deletion from one place with a single replica; that
+   closes the race in finding 3 at the root.
+4. **Unknown project ids** go to meta on every request (no cache); to be handled at the rate limiting stage.
+5. **CI has never run** (no remote repository). After the first push, verify that `ci.yml` really passes.
+
+---
+
+## Folder layout (after this audit)
 
 ```
 Advanced_Db/
-├── DENETIM-RAPORU.md          # bu rapor
-└── qala/                      # git deposu
+├── DENETIM-RAPORU.md          # this report
+└── qala/                      # git repository
     ├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  deny.toml
     ├── README.md  LICENSE  .gitignore  .gitattributes  .cargo/config.toml
     ├── .github/workflows/ci.yml
     ├── crates/
-    │   ├── qala-types/        # newtype'lar, Ident, roller, claim'ler, ApiError; IO yok
-    │   ├── qala-db/           # meta DB, zarf şifreleme, TenantPool, bütçe, ScopedTx, PoolRegistry
-    │   ├── qala-tenant/       # provisioning / silme, SCRAM doğrulayıcısı
+    │   ├── qala-types/        # newtypes, Ident, roles, claims, ApiError; no IO
+    │   ├── qala-db/           # meta DB, envelope encryption, TenantPool, budget, ScopedTx, PoolRegistry
+    │   ├── qala-tenant/       # provisioning / deletion, SCRAM verifier
     │   ├── qala-server/       # axum router (/health, /ready)
-    │   └── qala-cli/          # `qala` binary'si
+    │   └── qala-cli/          # the `qala` binary
     ├── migrations/{meta,tenant}/
-    ├── tests/                 # qala-it: PG 19 entegrasyon testleri
+    ├── tests/                 # qala-it: PG 19 integration tests
     ├── deploy/                # dev.Dockerfile, compose.yaml
     ├── scripts/cargo.ps1
-    └── docs/                  # design.md (tek kaynak), plan-faz0.md
+    └── docs/                  # design.md (single source), plan-faz0.md
 ```
 
-Kural: crate yalnızca kodu yazılırken eklenir; tasarımdaki hedef yapı `docs/design.md` "Cargo workspace yapısı"nda durur.
+Rule: a crate is added only when its code is written; the target layout from the design lives in the "Cargo
+workspace layout" section of `docs/design.md`.
 
 ---
 
-**Verdict:** Temel sağlam ve iyi test edilmiş; düzeltmelerden sonra tüm testler yerel PG 19'da geçiyor. İki ciddi sorun (`auth.uid()` hatası, sınırsız açık bağlantı) düzeltildi;
-sırada `evict_idle` görevi ve ana anahtar rotasyonu var.
+**Verdict:** The foundation is solid and well tested; after the fixes all tests pass on a local PG 19. Two
+serious problems (the `auth.uid()` bug, unbounded open connections) were fixed; next up are the `evict_idle`
+task and master key rotation.
 
-**Lean:** −4 boş crate, −17 boş modül, −1 kopya doküman (162 KB), −7 kullanılmayan iç bağımlılık kenarı, ~−60 satır ölü kod; 0 yeni dış bağımlılık.
+**Lean:** −4 empty crates, −17 empty modules, −1 duplicate document (162 KB), −7 unused internal dependency
+edges, ~−60 lines of dead code; 0 new external dependencies.
 
-**Doğrulama (8 Aralık 2026, Docker'sız, yerel kurulum):**
-- Rust 1.100.0 (`x86_64-pc-windows-msvc`, Visual Studio Build Tools 2026) + yerel PostgreSQL 19.0.
-- `cargo fmt --all --check` temiz; `cargo clippy --workspace --all-targets --locked -- -D warnings` temiz
-  (elle güncellenen `Cargo.lock` `--locked` ile kabul edildi).
-- `cargo test --workspace --locked` → **46 test geçti, 0 başarısız**; yeni testler dahil
-  (`auth.uid()` anon/servis NULL, `pool_cap_evicts_oldest_idle_or_rejects`).
-- Eski `auth.uid()` ifadesi psql'de doğrudan denendi: boş claim'de `invalid input syntax for type json` veriyor;
-  yeni ifade NULL döndürüyor.
-- Testler sonrası yerel kümede proje veritabanı/rolü kalmadı; yalnızca test yönetim rolü `qala_mgmt_test` (bilinçli) duruyor.
-- Yerel çalıştırma: `$env:DATABASE_URL = "postgres://postgres:<şifre>@localhost:5432/postgres"; cargo test --workspace`.
+**Verification (8 December 2026, without Docker, local install):**
+- Rust 1.100.0 (`x86_64-pc-windows-msvc`, Visual Studio Build Tools 2026) + local PostgreSQL 19.0.
+- `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean
+  (the hand-updated `Cargo.lock` was accepted with `--locked`).
+- `cargo test --workspace --locked` → **46 tests passed, 0 failed**, including the new tests
+  (`auth.uid()` anon/service NULL, `pool_cap_evicts_oldest_idle_or_rejects`).
+- The old `auth.uid()` expression was tried directly in psql: with an empty claim it gives
+  `invalid input syntax for type json`; the new expression returns NULL.
+- After the tests no project database/role remained in the local cluster; only the test management role
+  `qala_mgmt_test` (deliberately) remains.
+- Running locally: `$env:DATABASE_URL = "postgres://postgres:<password>@localhost:5432/postgres"; cargo test --workspace`.
 
-**Kontrol edilmeyenler:**
-- Docker tabanlı akış (`deploy/dev.Dockerfile`, `scripts/cargo.ps1`, `compose.yaml`) bu makinede Docker olmadığı
-  için çalıştırılmadı; `rust:1.100.0-bookworm` etiketinin çekilebildiği doğrulanmadı.
-- `cargo deny check` çalıştırılmadı (cargo-deny kurulu değil).
-- `docs/design.md`'nin Faz 1–7 modül ayrıntıları (auth, data API, realtime, storage, eklentiler) yalnızca
-  başlık düzeyinde okundu; henüz kodu olmadığı için denetlenmedi.
-- GitHub Actions hattı hiç çalışmadığı için doğrulanmadı.
+**Not checked:**
+- The Docker-based flow (`deploy/dev.Dockerfile`, `scripts/cargo.ps1`, `compose.yaml`) was not run, since this
+  machine has no Docker; it was not verified that the `rust:1.100.0-bookworm` tag can be pulled.
+- `cargo deny check` was not run (cargo-deny is not installed).
+- The Phase 1–7 module details of `docs/design.md` (auth, data API, realtime, storage, plugins) were read only at
+  heading level; they were not audited since they have no code yet.
+- The GitHub Actions pipeline was not verified, since it has never run.

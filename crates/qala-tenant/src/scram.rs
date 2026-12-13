@@ -1,10 +1,10 @@
-//! SCRAM-SHA-256 doğrulayıcısı (RFC 5802 / 7677, PostgreSQL `rolpassword` biçimi).
+//! SCRAM-SHA-256 verifier (RFC 5802 / 7677, PostgreSQL `rolpassword` format).
 //!
-//! `ALTER ROLE ... PASSWORD` bind parametresi almaz; düz şifre literal olarak gitseydi ifade
-//! hata verdiğinde sunucu loguna düşerdi (`log_min_error_statement`). Bu yüzden sunucuya
-//! yalnızca doğrulayıcı gönderilir.
+//! `ALTER ROLE ... PASSWORD` takes no bind parameters; if the plain password were sent as a
+//! literal, it would end up in the server log when the statement failed
+//! (`log_min_error_statement`). So only the verifier is sent to the server.
 //!
-//! Şifre SASLprep'ten geçirilmez: çağıran yalnızca ASCII şifre üretir.
+//! The password is not run through SASLprep: the caller only generates ASCII passwords.
 
 use std::num::NonZeroU32;
 
@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::{digest, hmac, pbkdf2};
 
-/// PostgreSQL'in `scram_iterations` varsayılanı.
+/// PostgreSQL's `scram_iterations` default.
 pub const ITERATIONS: NonZeroU32 = NonZeroU32::new(4096).unwrap();
 
 pub fn verifier(password: &str, salt: &[u8; 16], iterations: NonZeroU32) -> String {
@@ -41,8 +41,8 @@ pub fn verifier(password: &str, salt: &[u8; 16], iterations: NonZeroU32) -> Stri
 mod tests {
     use super::*;
 
-    /// RFC 7677 §3 örnek el sıkışması: doğrulayıcıdaki StoredKey ve ServerKey, RFC'deki
-    /// istemci kanıtını kabul etmeli ve aynı sunucu imzasını üretmeli.
+    /// RFC 7677 §3 sample exchange: the StoredKey and ServerKey in the verifier must accept
+    /// the client proof from the RFC and produce the same server signature.
     #[test]
     fn rfc7677_exchange() {
         let salt: [u8; 16] = STANDARD

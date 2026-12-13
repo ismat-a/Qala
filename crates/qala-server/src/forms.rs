@@ -1,19 +1,19 @@
-//! Herkese açık formlar.
+//! Public forms.
 //!
-//! Ziyaretçi (yayımlanabilir `pk` anahtarı yeterli; IP başına sınırlı):
-//! - `GET  /p/{id}/v1/forms/{form}/challenge`: tek kullanımlık iş ispatı görevi
-//! - `POST /p/{id}/v1/forms/{form}`: gönderim `{"token", "number", "data": {...}}`
+//! Visitor (the publishable `pk` key is enough; rate limited per IP):
+//! - `GET  /p/{id}/v1/forms/{form}/challenge`: single-use proof-of-work challenge
+//! - `POST /p/{id}/v1/forms/{form}`: submission `{"token", "number", "data": {...}}`
 //!
-//! Yönetim (gizli `sk` anahtarı, Bearer token yok):
-//! - `GET    /p/{id}/v1/forms`: tanımlar
-//! - `PUT    /p/{id}/v1/forms/{form}`: tanımı yazar (`qala_forms::FormSpec`)
-//! - `DELETE /p/{id}/v1/forms/{form}`: formu ve gönderimlerini siler
-//! - `GET    /p/{id}/v1/forms/{form}/submissions?spam=&limit=&before=`: gelen / spam kutusu
-//! - `PATCH  /p/{id}/v1/forms/{form}/submissions/{sid}` `{"spam": bool}`: kutular arası taşır
+//! Admin (secret `sk` key, no Bearer token):
+//! - `GET    /p/{id}/v1/forms`: definitions
+//! - `PUT    /p/{id}/v1/forms/{form}`: writes the definition (`qala_forms::FormSpec`)
+//! - `DELETE /p/{id}/v1/forms/{form}`: deletes the form and its submissions
+//! - `GET    /p/{id}/v1/forms/{form}/submissions?spam=&limit=&before=`: inbox / spam box
+//! - `PATCH  /p/{id}/v1/forms/{form}/submissions/{sid}` `{"spam": bool}`: moves between boxes
 //! - `DELETE /p/{id}/v1/forms/{form}/submissions/{sid}`
 //!
-//! Spam belirtisi olan gönderim reddedilmez, sessizce spam kutusuna yazılır: bot neyin
-//! yakalandığını öğrenmez. Hatalı veri (eksik alan, geçersiz e-posta) 400 alır.
+//! A submission with spam signals is not rejected; it is silently written to the spam box, so a
+//! bot does not learn what was caught. Bad data (missing field, invalid email) gets 400.
 
 use std::sync::Arc;
 
@@ -40,10 +40,10 @@ fn form_name(form: &str) -> ApiResult<()> {
     }
 }
 
-/// Ziyaretçinin gördüğü tanım; tablodaki biçim `FormSpec` ile aynıdır.
+/// The definition the visitor sees; the stored format is the same as `FormSpec`.
 fn stored_spec(v: Value) -> ApiResult<FormSpec> {
     serde_json::from_value(v)
-        .map_err(|e| ApiError::internal(format!("form tanımı okunamadı: {e}")).into())
+        .map_err(|e| ApiError::internal(format!("could not read form definition: {e}")).into())
 }
 
 pub(crate) async fn challenge(
@@ -94,7 +94,7 @@ pub(crate) async fn submit(
     let project = limited_project(&auth, id, &headers, peer).await?;
     form_name(&form)?;
     let b: SubmitBody = serde_json::from_slice(&body).map_err(|_| {
-        ApiError::InvalidInput("gövde {\"token\", \"number\", \"data\"} olmalı".into())
+        ApiError::InvalidInput("body must be {\"token\", \"number\", \"data\"}".into())
     })?;
     let pool = auth.registry().get(project).await?;
     let ctx = Ctx::anon(project).with_request_id(current_request_id());
@@ -121,11 +121,11 @@ pub(crate) async fn submit(
             Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
         }
         forms::Submitted::BadToken => Err(ApiError::InvalidInput(
-            "form görevi geçersiz ya da süresi dolmuş; yeni görev alın".into(),
+            "form challenge is invalid or expired; get a new challenge".into(),
         )
         .into()),
         forms::Submitted::BadPow => {
-            Err(ApiError::InvalidInput("iş ispatı çözümü yanlış; yeni görev alın".into()).into())
+            Err(ApiError::InvalidInput("invalid proof of work; get a new challenge".into()).into())
         }
     }
 }
@@ -149,12 +149,12 @@ pub(crate) async fn define(
     let ctx = service_ctx(&auth, id, &headers).await?;
     if !valid_form_name(&form) {
         return Err(ApiError::InvalidInput(
-            "form adı küçük harf / rakamla başlar; a-z 0-9 _ -, en çok 63".into(),
+            "form name starts with a lowercase letter / digit; a-z 0-9 _ -, at most 63".into(),
         )
         .into());
     }
     let spec: FormSpec = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::InvalidInput(format!("form tanımı: {e}").into()))?;
+        .map_err(|e| ApiError::InvalidInput(format!("form definition: {e}").into()))?;
     spec.check()
         .map_err(|e| ApiError::InvalidInput(e.to_string().into()))?;
     let fields =
@@ -224,7 +224,7 @@ pub(crate) async fn mark(
 ) -> ApiResult<StatusCode> {
     let ctx = service_ctx(&auth, id, &headers).await?;
     let b: MarkBody = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::InvalidInput("gövde {\"spam\": true|false} olmalı".into()))?;
+        .map_err(|_| ApiError::InvalidInput("body must be {\"spam\": true|false}".into()))?;
     let pool = auth.registry().get(ctx.project()).await?;
     if forms::mark(&pool, &ctx, &form, sid, b.spam).await? {
         Ok(StatusCode::NO_CONTENT)

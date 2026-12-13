@@ -1,10 +1,10 @@
-# Cargo'yu Docker'daki qala-dev imajında çalıştırır; Windows'a Rust kurmak gerekmez.
+# Runs cargo in the qala-dev Docker image; no need to install Rust on Windows.
 #   ./scripts/cargo.ps1 check --workspace
-#   ./scripts/cargo.ps1 test --workspace        (DATABASE_URL ortam değişkeni varsa iletilir)
-#   ./scripts/cargo.ps1 lint                     (`--` gerektiren komutlar için takma adlar: .cargo/config.toml;
-#                                                 PowerShell `--`'yi yutar, gerekirse '--' tırnakla yazılır)
-# İmaj:  docker build -t qala-dev -f deploy/dev.Dockerfile deploy
-# target ve kayıt önbelleği adlandırılmış volume'larda tutulur (bind mount yavaş).
+#   ./scripts/cargo.ps1 test --workspace        (DATABASE_URL is passed through if set)
+#   ./scripts/cargo.ps1 lint                     (aliases for commands that need `--`: .cargo/config.toml;
+#                                                 PowerShell swallows `--`, quote it as '--' if needed)
+# Image: docker build -t qala-dev -f deploy/dev.Dockerfile deploy
+# target and the registry cache live in named volumes (bind mounts are slow).
 $root = Split-Path -Parent $PSScriptRoot
 $envArgs = @()
 if ($env:DATABASE_URL) { $envArgs += @('-e', "DATABASE_URL=$($env:DATABASE_URL)") }

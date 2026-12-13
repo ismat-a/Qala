@@ -1,4 +1,4 @@
-//! Yönetim paneli için salt okunur proje görünümleri (tenant 0010). Yalnızca `service` rolü.
+//! Read-only project views for the admin panel (tenant 0010). `service` role only.
 
 use serde_json::{Value, json};
 
@@ -6,7 +6,7 @@ use crate::ctx::{Ctx, Service};
 use crate::error::DbError;
 use crate::pool::TenantPool;
 
-/// `public` tabloları ve kullanıcı sayısı.
+/// `public` tables and the user count.
 pub async fn overview(pool: &TenantPool, ctx: &Ctx<Service>) -> Result<Value, DbError> {
     let mut tx = pool.begin(ctx).await?;
     let users: i64 = sqlx::query_scalar("SELECT qala.admin_user_count()")
@@ -28,14 +28,14 @@ pub async fn overview(pool: &TenantPool, ctx: &Ctx<Service>) -> Result<Value, Db
                 "size_bytes": size,
                 "rls": rls,
                 "forced_rls": forced,
-                // Data API yalnızca RLS + FORCE RLS tabloları açar.
+                // The Data API only exposes tables with RLS + FORCE RLS.
                 "api_exposed": rls && forced,
             }))
             .collect::<Vec<_>>(),
     }))
 }
 
-/// Kullanıcılar, en yeni önce; `search` e-postada geçen metin.
+/// Users, newest first; `search` is text contained in the email.
 pub async fn users(
     pool: &TenantPool,
     ctx: &Ctx<Service>,

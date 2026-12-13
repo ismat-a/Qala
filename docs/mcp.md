@@ -1,54 +1,53 @@
-# MCP sunucusu
+# MCP server
 
-`POST /p/{id}/mcp`: durumsuz Streamable HTTP (MCP 2026-07-28, 2025-11-25, 2025-06-18). Kimlik Data
-API ile aynıdır: `apikey` başlığı ve isteğe bağlı `Authorization: Bearer <access token>`. Yetki,
-RLS ve hız sınırı da aynıdır. Tarayıcıdan gelen istek (`Origin` başlığı) reddedilir.
+`POST /p/{id}/mcp`: stateless Streamable HTTP (MCP 2026-07-28, 2025-11-25, 2025-06-18). Identity is the same as
+the Data API: the `apikey` header and an optional `Authorization: Bearer <access token>`. Permissions, RLS and
+rate limits are the same too. Requests from a browser (with an `Origin` header) are rejected.
 
-## Okuma araçları
+## Read tools
 
-| Araç | Ne yapar |
+| Tool | What it does |
 | --- | --- |
-| `list_tables` | bu kimliğin görebildiği tablolar, kolonlar, yetkiler |
-| `select_rows` | filtreli okuma, en çok 100 satır |
+| `list_tables` | tables, columns and privileges this identity can see |
+| `select_rows` | filtered read, at most 100 rows |
 
-Şema ayrıca `qala://schema/<tablo>` kaynağı olarak okunur.
+The schema can also be read as the `qala://schema/<table>` resource.
 
-## Yazma araçları
+## Write tools
 
-`insert_rows` (en çok 100 satır), `update_rows`, `delete_rows`. Varsayılan **kapalıdır**:
+`insert_rows` (at most 100 rows), `update_rows`, `delete_rows`. They are **off** by default:
 
 ```sh
-qala project mcp-writes <id> on     # kapatmak için: off
+qala project mcp-writes <id> on     # to turn off: off
 ```
 
-Kapalıyken araçlar listede görünmez. Açıkken bile:
+While off, the tools do not appear in the list. Even when on:
 
-- Anonim çağıran (yalnızca yayımlanabilir anahtar) yazamaz: oturumlu kullanıcı token'ı ya da
-  gizli (`sk`) anahtar gerekir. Kullanıcı yalnızca RLS'in izin verdiği satırları değiştirir.
-- Güncelleme ve silme en az bir filtre ister.
-- Her yazma iki adımlıdır:
-  1. Araç `confirm` olmadan çağrılır. Değişiklik gerçekten denenir (RLS, kısıtlar, tetikleyiciler)
-     ama transaction geri alınır. Yanıt: `would_affect`, ilk 20 satır ve `confirm` kimliği.
-  2. Kullanıcı satırları görüp onaylarsa, araç **aynı argümanlar** ve `confirm` ile tekrar çağrılır.
-     Değişiklik uygulanır ve `qala.mcp_audit`'e (araç, tablo, çağıran, satır sayısı) aynı
-     transaction'da yazılır.
-- Onay kimliği tek kullanımlıktır, 5 dakika geçerlidir ve araç + argümanlar + çağırana bağlıdır.
-  Farklı argümanla ya da başka kimlikle gelirse geçmez ve harcanır; yeni önizleme gerekir.
-- Araçlar `destructiveHint: true` ile işaretlidir; MCP istemcileri bu araçları çalıştırmadan önce
-  kullanıcıya sorar.
+- An anonymous caller (publishable key only) cannot write: a signed-in user's token or the secret (`sk`) key is
+  required. A user changes only the rows RLS allows.
+- Updates and deletes need at least one filter.
+- Every write takes two steps:
+  1. The tool is called without `confirm`. The change is really attempted (RLS, constraints, triggers) but the
+     transaction is rolled back. Response: `would_affect`, the first 20 rows and a `confirm` token.
+  2. If the user reviews the rows and approves, the tool is called again with **the same arguments** and
+     `confirm`. The change is applied and written to `qala.mcp_audit` (tool, table, caller, row count) in the
+     same transaction.
+- The confirmation token is single use, valid for 5 minutes and bound to tool + arguments + caller. If it comes
+  with different arguments or another identity it fails and is spent; a new preview is needed.
+- The tools are marked `destructiveHint: true`; MCP clients ask the user before running them.
 
-Denetim kaydını gizli anahtarla okuyun: `qala.mcp_audit` (`service` rolüne `SELECT` açık, 1 yıl
-saklanır).
+Read the audit log with the secret key: `qala.mcp_audit` (`SELECT` granted to the `service` role, kept for
+1 year).
 
-### Sınırlar
+### Limits
 
-- Sunucu durumsuz olduğu için MCP **elicitation** (sunucunun istemci üzerinden kullanıcıya doğrudan
-  soru sorması) kullanılmaz. Onay adımını kullanıcıya göstermek istemcinin işidir; Qala bunu
-  önizleme + tek kullanımlık kimlikle zorunlu kılar ama modelin kullanıcıya sormadan ikinci çağrıyı
-  yapmasını teknik olarak engelleyemez. Bu yüzden yazma araçlarını yalnızca güvendiğiniz
-  istemcilerde açın ve ajanlara geniş yetkili gizli anahtar yerine kullanıcı token'ı verin.
-- Önizleme sırasında `serial` / `identity` sayaçları ilerler (PostgreSQL sayaçları geri alınmaz):
-  kimliklerde boşluk oluşabilir.
-- Şema değiştiren (DDL) araç yoktur; şema `qala db push` ile değişir.
+- Since the server is stateless, MCP **elicitation** (the server asking the user a question directly through the
+  client) is not used. Showing the confirmation step to the user is the client's job; Qala enforces it with a
+  preview + single-use token, but it cannot technically stop a model from making the second call without asking
+  the user. So enable write tools only in clients you trust, and give agents a user token instead of a
+  broadly privileged secret key.
+- During a preview, `serial` / `identity` counters advance (PostgreSQL does not roll back sequences): ids may
+  have gaps.
+- There is no schema-changing (DDL) tool; the schema changes through `qala db push`.
 
-Yeni sürüme geçince var olan projeler için `qala project upgrade <id>` çalıştırın (tenant 0009).
+After upgrading, run `qala project upgrade <id>` for existing projects (tenant migration 0009).

@@ -1,5 +1,5 @@
-//! Çok düğümlü çalışma (`qala_meta`): düğüm kaydı, paylaşılan deneme sayaçları ve
-//! `qala_cluster` kanalı (önbellek geçersizleştirme; tetikleyiciler meta 0017'de).
+//! Multi-node operation (`qala_meta`): node registry, shared attempt counters and the
+//! `qala_cluster` channel (cache invalidation; the triggers are in meta 0017).
 
 use qala_types::ProjectId;
 use sqlx::postgres::PgListener;
@@ -8,12 +8,12 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Önbellek geçersizleştirme kanalı.
+/// Cache invalidation channel.
 pub const CHANNEL: &str = "qala_cluster";
-/// Bu süreden yeni kalp atışı olan düğüm canlı sayılır.
+/// A node with a heartbeat newer than this is considered alive.
 pub const ALIVE_SECS: i64 = 30;
 
-/// `qala nodes` satırı.
+/// A `qala nodes` row.
 #[derive(Debug, Clone)]
 pub struct NodeView {
     pub id: Uuid,
@@ -25,7 +25,7 @@ pub struct NodeView {
 }
 
 impl MetaDb {
-    /// Düğümün kalp atışı; bir saattir sessiz kayıtları siler. Canlı düğüm sayısı (en az 1).
+    /// Node heartbeat; deletes records silent for an hour. Returns the live node count (min. 1).
     pub async fn node_heartbeat(
         &self,
         id: Uuid,
@@ -53,7 +53,7 @@ impl MetaDb {
         Ok(n.max(1))
     }
 
-    /// Düzgün kapanışta kayıt silinir.
+    /// The record is deleted on a clean shutdown.
     pub async fn node_leave(&self, id: Uuid) -> Result<(), DbError> {
         sqlx::query("DELETE FROM nodes WHERE id = $1")
             .bind(id)
@@ -84,7 +84,7 @@ impl MetaDb {
             .collect())
     }
 
-    /// Paylaşılan sayaçta bir deneme. Pencerede `max`'ı aşınca kalan saniye (en az 1).
+    /// One attempt on a shared counter. Past `max` in the window, the seconds left (at least 1).
     pub async fn rate_hit(
         &self,
         key: &[u8; 32],
@@ -106,7 +106,8 @@ impl MetaDb {
         .fetch_one(self.pool())
         .await?;
         if i64::from(hits) > i64::from(max) {
-            // Aşan denemeler sayılmaz: kilit penceresi uzamaz, sayaç taşmaz.
+            // Attempts over the limit are not counted: the lockout window does not grow and the
+            // counter does not overflow.
             sqlx::query("UPDATE rate_counters SET hits = hits - 1 WHERE key = $1")
                 .bind(&key[..])
                 .execute(self.pool())
@@ -116,7 +117,7 @@ impl MetaDb {
         Ok(None)
     }
 
-    /// Deneme sayılmamalıysa (altyapı hatası) hakkı geri verir.
+    /// Gives the attempt back if it should not count (infrastructure error).
     pub async fn rate_refund(&self, key: &[u8; 32]) -> Result<(), DbError> {
         sqlx::query("UPDATE rate_counters SET hits = greatest(hits - 1, 0) WHERE key = $1")
             .bind(&key[..])
@@ -125,7 +126,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Başarılı denemeden sonra sayaç sıfırlanır.
+    /// The counter is reset after a successful attempt.
     pub async fn rate_reset(&self, key: &[u8; 32]) -> Result<(), DbError> {
         sqlx::query("DELETE FROM rate_counters WHERE key = $1")
             .bind(&key[..])
@@ -145,7 +146,7 @@ impl MetaDb {
         Ok(r.rows_affected())
     }
 
-    /// Kanala yayın (ör. bir kullanıcının çıkış sürümü değişti).
+    /// Broadcast on the channel (e.g. a user's sign-out version changed).
     pub async fn cluster_notify(
         &self,
         kind: &str,
@@ -161,9 +162,10 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Kanalı dinleyen bağlantı (havuzdan ayrı, kalıcı).
+    /// A connection listening on the channel (separate from the pool, long-lived).
     ///
-    /// Dinleyici kendi bağlantısını açar; meta havuzunun (birkaç bağlantı) birini sürekli tutmaz.
+    /// The listener opens its own connection; it does not permanently hold one of the meta
+    /// pool's few connections.
     pub async fn cluster_listener(&self) -> Result<PgListener, DbError> {
         let opts = (*self.pool().connect_options()).clone();
         let own = sqlx::postgres::PgPoolOptions::new()

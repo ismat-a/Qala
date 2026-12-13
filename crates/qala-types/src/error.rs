@@ -1,8 +1,9 @@
-//! Tek hata tipi ve SQLSTATE → HTTP eşlemesi.
+//! The single error type and the SQLSTATE → HTTP mapping.
 //!
-//! İstemci yalnızca `code`, genel bir `message` ve `request_id` görür. İç ayrıntı
-//! (SQL hatası, dosya yolu) [`ApiError::Internal`] içinde kalır ve yalnızca log'a gider.
-//! HTTP yanıtına çeviren `IntoResponse` sarıcısı `qala-server`'dadır; bu crate IO yapmaz.
+//! The client only sees `code`, a generic `message` and `request_id`. Internal detail
+//! (an SQL error, a file path) stays inside [`ApiError::Internal`] and only goes to the log.
+//! The `IntoResponse` wrapper that turns it into an HTTP response lives in `qala-server`;
+//! this crate does no IO.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -14,7 +15,7 @@ use crate::ids::RequestId;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ApiError {
-    /// 400. Mesaj istemciye gider; iç ayrıntı içermemelidir.
+    /// 400. The message goes to the client; it must not contain internal detail.
     #[error("invalid input: {0}")]
     InvalidInput(Cow<'static, str>),
     /// 401.
@@ -26,33 +27,33 @@ pub enum ApiError {
     /// 404.
     #[error("not found")]
     NotFound,
-    /// 409. Unique / FK ihlalleri RLS altında satır varlığını sızdırmamak için genel kalır.
+    /// 409. Unique / FK violations stay generic so they do not leak row existence under RLS.
     #[error("conflict")]
     Conflict,
-    /// 410: geri dönüşüm kutusundaki proje (Y2).
+    /// 410: a project in the recycle bin (Y2).
     #[error("gone")]
     Gone,
     /// 413.
     #[error("payload too large")]
     PayloadTooLarge,
-    /// 422. Mesaj istemciye gider.
+    /// 422. The message goes to the client.
     #[error("unprocessable: {0}")]
     Unprocessable(Cow<'static, str>),
     /// 429.
     #[error("rate limited, retry after {retry_after_secs}s")]
     RateLimited { retry_after_secs: u32 },
-    /// 503: bağlantı bütçesi dolu, kilit zaman aşımı, serileştirme çakışması.
+    /// 503: connection budget exhausted, lock timeout, serialization conflict.
     #[error("unavailable, retry after {retry_after_secs}s")]
     Unavailable { retry_after_secs: u32 },
     /// 504: `statement_timeout`.
     #[error("timeout")]
     Timeout,
-    /// 500. Ayrıntı yalnızca log'a gider.
+    /// 500. The detail only goes to the log.
     #[error("internal: {0}")]
     Internal(InternalDetail),
 }
 
-/// İç hata ayrıntısı. `Serialize` uygulamaz; yanıt gövdesine giremez.
+/// Internal error detail. It does not implement `Serialize`, so it cannot enter a response body.
 #[derive(Debug)]
 pub struct InternalDetail(String);
 
@@ -62,7 +63,7 @@ impl fmt::Display for InternalDetail {
     }
 }
 
-/// Her yerde aynı hata gövdesi: `{"error": {"code", "message", "request_id"}}`.
+/// The same error body everywhere: `{"error": {"code", "message", "request_id"}}`.
 #[derive(Debug, Serialize)]
 pub struct ErrorBody {
     pub error: ErrorObject,
@@ -97,7 +98,7 @@ impl ApiError {
         }
     }
 
-    /// Kararlı, makinece okunur kod.
+    /// Stable, machine-readable code.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput(_) => "invalid_input",
@@ -115,7 +116,7 @@ impl ApiError {
         }
     }
 
-    /// İstemciye gösterilen mesaj. `Internal` için ayrıntı değil sabit metin döner.
+    /// The message shown to the client. For `Internal` it returns fixed text, not the detail.
     pub fn public_message(&self) -> Cow<'static, str> {
         match self {
             Self::InvalidInput(m) | Self::Unprocessable(m) => m.clone(),
@@ -132,7 +133,7 @@ impl ApiError {
         }
     }
 
-    /// `Retry-After` başlığı için.
+    /// For the `Retry-After` header.
     pub fn retry_after_secs(&self) -> Option<u32> {
         match self {
             Self::RateLimited { retry_after_secs } | Self::Unavailable { retry_after_secs } => {
@@ -152,7 +153,7 @@ impl ApiError {
         }
     }
 
-    /// PostgreSQL hata kodunu (SQLSTATE) API hatasına çevirir. Tek `match`; yeni kodlar buraya.
+    /// Maps a PostgreSQL error code (SQLSTATE) to an API error. One `match`; new codes go here.
     pub fn from_sqlstate(sqlstate: &str) -> Self {
         match sqlstate {
             "23502" => Self::InvalidInput("missing required value".into()),
@@ -161,11 +162,11 @@ impl ApiError {
             "23505" | "23P01" | "23503" => Self::Conflict,
             "42501" => Self::Forbidden,
             "57014" => Self::Timeout,
-            // lock_timeout, serileştirme çakışması, kilitlenme, bağlantı sınırı: tekrar denenebilir
+            // lock_timeout, serialization conflict, deadlock, connection limit: retryable
             "55P03" | "40001" | "40P01" | "53300" => Self::Unavailable {
                 retry_after_secs: 1,
             },
-            // 22xxx: veri istisnaları (geçersiz metin gösterimi, aralık dışı sayı, tarih...)
+            // 22xxx: data exceptions (invalid text representation, number out of range, date...)
             s if s.starts_with("22") && s.len() == 5 => Self::InvalidInput("invalid value".into()),
             s => Self::internal(format_args!("unmapped sqlstate {s}")),
         }
@@ -204,7 +205,7 @@ mod tests {
         let json = serde_json::to_string(&e.body(RequestId::from_uuid(Uuid::nil()))).unwrap();
         assert!(!json.contains("secret_table"), "{json}");
         assert!(json.contains(r#""code":"internal""#));
-        // log tarafı ayrıntıyı görür
+        // the log side sees the detail
         assert!(e.to_string().contains("secret_table"));
     }
 
@@ -222,7 +223,7 @@ mod tests {
 
     #[test]
     fn unique_violation_is_generic() {
-        // RLS altında başka kullanıcının satırının varlığını sızdırmamalı
+        // must not leak the existence of another user's row under RLS
         assert_eq!(
             ApiError::from_sqlstate("23505").public_message(),
             "conflicts with existing data"

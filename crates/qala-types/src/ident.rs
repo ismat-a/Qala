@@ -1,30 +1,30 @@
-//! SQL tanımlayıcıları. Kullanıcı girdisi SQL metnine yalnızca bu tip üzerinden girer.
+//! SQL identifiers. User input reaches SQL text only through this type.
 
 use std::fmt;
 
-/// PostgreSQL'in `NAMEDATALEN - 1` sınırı.
+/// PostgreSQL's `NAMEDATALEN - 1` limit.
 pub const MAX_IDENT_BYTES: usize = 63;
 
-/// Şema önbelleğinden gelen, alıntılanarak SQL'e yazılan tanımlayıcı.
+/// An identifier from the schema cache, written into SQL quoted.
 ///
-/// Alanı gizlidir; `From<&str>` yoktur. [`fmt::Display`] her zaman çift tırnaklı ve
-/// kaçışlı biçimi yazar, bu yüzden `format!` ile SQL'e girdiğinde de güvenlidir.
+/// Its field is private and there is no `From<&str>`. [`fmt::Display`] always writes the
+/// double-quoted, escaped form, so it is safe even when put into SQL with `format!`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ident(Box<str>);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentError {
-    #[error("tanımlayıcı boş")]
+    #[error("identifier is empty")]
     Empty,
-    #[error("tanımlayıcı {MAX_IDENT_BYTES} baytı aşıyor")]
+    #[error("identifier exceeds {MAX_IDENT_BYTES} bytes")]
     TooLong,
-    #[error("tanımlayıcı NUL karakteri içeriyor")]
+    #[error("identifier contains a NUL character")]
     Nul,
 }
 
 impl Ident {
-    /// **Yalnızca `qala-db` şema önbelleği çağırır** (`qala-it` testi denetler).
-    /// `name`, `pg_catalog`'dan okunmuş gerçek nesne adıdır; kullanıcı girdisi değildir.
+    /// **Called only by the `qala-db` schema cache** (checked by a `qala-it` test).
+    /// `name` is a real object name read from `pg_catalog`, not user input.
     pub fn from_catalog(name: &str) -> Result<Self, IdentError> {
         if name.is_empty() {
             return Err(IdentError::Empty);
@@ -38,13 +38,13 @@ impl Ident {
         Ok(Self(name.into()))
     }
 
-    /// Alıntısız ad: yanıt gövdeleri ve hata mesajları için. SQL'e yazmak için kullanılmaz.
+    /// Unquoted name: for response bodies and error messages. Not for writing into SQL.
     pub fn name(&self) -> &str {
         &self.0
     }
 }
 
-/// `"ad"` biçiminde, içteki `"` karakterleri iki kez yazılarak.
+/// In the form `"name"`, with inner `"` characters doubled.
 pub(crate) fn write_quoted(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
     f.write_str("\"")?;
     for (i, part) in name.split('"').enumerate() {
@@ -93,7 +93,7 @@ mod tests {
             Err(IdentError::TooLong)
         );
         assert!(Ident::from_catalog(&"x".repeat(63)).is_ok());
-        // 63 bayt sınırı karakter değil bayt sayar: "ş" 2 bayttır.
+        // The 63-byte limit counts bytes, not characters: "ş" is 2 bytes.
         assert_eq!(
             Ident::from_catalog(&"ş".repeat(32)),
             Err(IdentError::TooLong)
@@ -102,6 +102,6 @@ mod tests {
 
     #[test]
     fn name_is_unquoted() {
-        assert_eq!(Ident::from_catalog("Tablo").unwrap().name(), "Tablo");
+        assert_eq!(Ident::from_catalog("Table").unwrap().name(), "Table");
     }
 }

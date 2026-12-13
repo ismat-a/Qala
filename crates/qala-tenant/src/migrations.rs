@@ -1,16 +1,16 @@
-//! Qala'nın proje veritabanlarındaki sistem nesneleri için sürümlü migration'lar
-//! (`migrations/tenant`). Kullanıcı migration'larından ayrıdır; yönetim bağlantısında
-//! `SET LOCAL ROLE p_<id>_system` ile, her sürüm kendi transaction'ında çalışır.
+//! Versioned migrations for Qala's system objects in project databases
+//! (`migrations/tenant`). Separate from user migrations; they run on the admin connection with
+//! `SET LOCAL ROLE p_<id>_system`, each version in its own transaction.
 //!
-//! Kurallar (tasarım, "Tenant migration runner"): yalnızca genişletme (expand) adımları; eski
-//! sürümdeki sunucu yeni şemayla çalışmaya devam edebilmeli (N-1). Daraltma (contract) ayrı ve
-//! sonraki bir sürümde yapılır. Dosyalar tekrar çalıştırılabilir yazılır (`IF NOT EXISTS`):
-//! sürüm kaydı yazılmadan önce kesilen migration yeniden uygulanır.
+//! Rules (design, "Tenant migration runner"): expand steps only; a server on the previous
+//! version must keep working with the new schema (N-1). Contract steps are done separately in a
+//! later version. Files are written to be re-runnable (`IF NOT EXISTS`): a migration that was
+//! interrupted before its version record was written is applied again.
 //!
-//! Yer tutucular: `{owner}`, `{system}`, `{anon}`, `{user}`, `{service}`, `{readers}`
+//! Placeholders: `{owner}`, `{system}`, `{anon}`, `{user}`, `{service}`, `{readers}`
 //! (owner + anon + user + service).
 
-/// Bir sürüm.
+/// One version.
 #[derive(Debug, Clone, Copy)]
 pub struct TenantMigration {
     pub version: i32,
@@ -18,7 +18,7 @@ pub struct TenantMigration {
     pub(crate) sql: &'static str,
 }
 
-/// Sırayla uygulanır; sürümler 1'den başlayıp birer artar.
+/// Applied in order; versions start at 1 and increase by one.
 pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
     TenantMigration {
         version: 1,
@@ -77,12 +77,12 @@ pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
     },
 ];
 
-/// Projelerin ulaşması gereken sürüm (meta `projects.schema_version`).
+/// The version projects must reach (meta `projects.schema_version`).
 pub fn latest_version() -> i32 {
     TENANT_MIGRATIONS.last().map_or(0, |m| m.version)
 }
 
-/// Rol adları kodda üretilir (`p_<id>_…`), kullanıcı girdisi değildir.
+/// Role names are generated in code (`p_<id>_…`), not taken from user input.
 pub(crate) struct Placeholders<'a> {
     pub owner: &'a str,
     pub system: &'a str,
@@ -136,7 +136,7 @@ mod tests {
                     m.name
                 );
             }
-            // Her sürüm runner'ın transaction'ında çalışır; dosya kendi transaction'ını açmaz.
+            // Each version runs in the runner's transaction; a file does not open its own.
             let upper = sql.to_uppercase();
             for word in ["BEGIN;", "COMMIT;", "ROLLBACK;", "CONCURRENTLY"] {
                 assert!(!upper.contains(word), "{}: {word}", m.name);

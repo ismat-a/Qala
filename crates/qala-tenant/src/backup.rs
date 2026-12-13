@@ -1,18 +1,19 @@
-//! Mantıksal proje yedeği (`qala backup`): şema (kullanıcı SQL geçmişi), kullanıcılar, Storage
-//! kayıtları ve dosyaları, formlar ve `public` tabloları tek bir anlık görüntüden bir dizine
-//! yazılır. Geri yükleme her zaman yeni bir projeye yapılır (`--as-project`): roller, anahtarlar
-//! ve imza anahtarları yeni projede yeniden üretilir, eski oturumlar ve API anahtarları geçmez.
+//! Logical project backup (`qala backup`): the schema (user SQL history), users, Storage records
+//! and files, forms and `public` tables are written to a directory from a single snapshot.
+//! Restore always goes into a new project (`--as-project`): roles, keys and signing keys are
+//! regenerated in the new project; old sessions and API keys do not carry over.
 //!
-//! Dizin düzeni:
+//! Directory layout:
 //!
 //! ```text
-//! manifest.json        biçim, sürüm, kaynak proje, anlık görüntü zamanı, şema, tablolar
-//! data/0001.bin ...    tablo başına `COPY ... (FORMAT binary)` akışı
-//! files/<nesne-id>     Storage dosyaları (depo dizini verildiyse)
+//! manifest.json        format, version, source project, snapshot time, schema, tables
+//! data/0001.bin ...    one `COPY ... (FORMAT binary)` stream per table
+//! files/<object-id>    Storage files (if a storage directory was given)
 //! ```
 //!
-//! Doğrulamalı yedekte (`verify`) her tablonun özeti (satırların metin hâlinin md5'i) manifest'e
-//! yazılır; geri yükleme aynı özeti yeni projede hesaplar, uyuşmazsa hiçbir satır kalmaz.
+//! In a verified backup (`verify`) each table's digest (md5 of the rows' text form) is written to
+//! the manifest; restore computes the same digest in the new project, and if it does not match
+//! no rows are kept.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -34,7 +35,7 @@ use crate::provision::Provisioner;
 pub const FORMAT: &str = "qala-backup";
 pub const VERSION: u32 = 1;
 
-/// Tabloyu okuyan / yazan rol.
+/// The role that reads / writes the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum As {
@@ -44,9 +45,9 @@ pub enum As {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableEntry {
-    /// Alıntılı tam ad (`public."notes"`).
+    /// Quoted full name (`public."notes"`).
     pub table: String,
-    /// Alıntılı kolon listesi.
+    /// Quoted column list.
     pub columns: Vec<String>,
     pub role: As,
     pub file: String,
@@ -60,31 +61,32 @@ pub struct Manifest {
     pub format: String,
     pub version: u32,
     pub project: i64,
-    /// Anlık görüntünün zamanı (sunucu saati, ISO 8601).
+    /// Snapshot time (server clock, ISO 8601).
     pub snapshot_at: String,
     pub schema: Vec<String>,
-    /// Şemadan önce kurulacak eklentiler (`vector`). Eski yedeklerde yok.
+    /// Extensions to install before the schema (`vector`). Absent in older backups.
     #[serde(default)]
     pub extensions: Vec<String>,
     pub tables: Vec<TableEntry>,
-    /// Kayıtlı Storage nesneleri ve dosyası yedeğe alınabilenler.
+    /// Recorded Storage objects, and those whose file could be backed up.
     pub objects: u64,
     pub files: u64,
 }
 
-/// Yedek / geri yükleme özeti.
+/// Backup / restore summary.
 #[derive(Debug, Clone)]
 pub struct Report {
     pub manifest: Manifest,
     pub bytes: u64,
     pub elapsed: std::time::Duration,
-    /// Kopyalanan Storage dosyaları.
+    /// Storage files copied.
     pub files: u64,
-    /// Yedekte: depoda dosyası bulunamayan nesneler.
+    /// On backup: objects whose file was not found in storage.
     pub missing_files: Vec<Uuid>,
 }
 
-/// Sistem tabloları: (ad, kolonlar, rol). Proje henüz migration almamışsa yoksa atlanır.
+/// System tables: (name, columns, role). Skipped if missing because the project has not been
+/// migrated yet.
 const SYSTEM_TABLES: &[(&str, &[&str], As)] = &[
     (
         "auth.users",
@@ -173,7 +175,7 @@ fn object_file(root: &Path, project: ProjectId, id: Uuid) -> PathBuf {
 }
 
 impl Provisioner {
-    /// `service` rolüne geçebilmek için yönetim rolüne üyelik (`SET` yetkisi, devralma yok).
+    /// Membership for the admin role so it can switch to `service` (`SET` privilege, no inherit).
     async fn grant_service(&self, ids: &[ProjectId]) -> Result<(), TenantError> {
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         let roles: Vec<String> = ids
@@ -190,8 +192,8 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Projeyi `dir`'e (boş ya da olmayan dizin) yedekler. `storage`: Storage kök dizini
-    /// (`QALA_STORAGE_DIR`); verilmezse yalnızca nesne kayıtları alınır.
+    /// Backs up the project to `dir` (an empty or missing directory). `storage`: the Storage
+    /// root directory (`QALA_STORAGE_DIR`); if not given, only object records are taken.
     pub async fn backup(
         &self,
         src: ProjectId,
@@ -202,7 +204,7 @@ impl Provisioner {
         let started = Instant::now();
         self.require_active(src).await?;
         if dir.exists() && std::fs::read_dir(dir).map_err(io)?.next().is_some() {
-            return Err(bad(format!("{} boş değil", dir.display())));
+            return Err(bad(format!("{} is not empty", dir.display())));
         }
         tokio::fs::create_dir_all(dir.join("data"))
             .await
@@ -288,7 +290,7 @@ impl Provisioner {
             });
         }
 
-        // Storage dosyaları: kayıtlar anlık görüntüden, dosyalar depodan.
+        // Storage files: records come from the snapshot, files from storage.
         let mut objects: Vec<Uuid> = Vec::new();
         if tables.iter().any(|t| t.table == "storage.objects") {
             set_role(&mut s, sp.service().as_str()).await?;
@@ -330,7 +332,7 @@ impl Provisioner {
             files,
         };
         let json = serde_json::to_vec_pretty(&manifest).map_err(|e| bad(e.to_string()))?;
-        // Manifest en son yazılır: manifest'i olan dizin tamamlanmış yedektir.
+        // The manifest is written last: a directory with a manifest is a complete backup.
         let tmp = dir.join("manifest.json.tmp");
         tokio::fs::write(&tmp, json).await.map_err(io)?;
         tokio::fs::rename(&tmp, dir.join("manifest.json"))
@@ -345,8 +347,9 @@ impl Provisioner {
         })
     }
 
-    /// Yedeği boş, yeni kurulmuş `dst` projesine yükler. Veri tek transaction'dadır: özet
-    /// uyuşmazlığında ya da hatada hiçbir satır kalmaz (şema kalır; proje silinip tekrar denenir).
+    /// Loads the backup into the empty, freshly created project `dst`. Data goes in a single
+    /// transaction: on a digest mismatch or an error no rows are kept (the schema stays; delete
+    /// the project and try again).
     pub async fn restore(
         &self,
         dir: &Path,
@@ -360,7 +363,7 @@ impl Provisioner {
             return Err(TenantError::BranchTargetNotEmpty(dst));
         }
         self.install_extensions(dst, &manifest.extensions).await?;
-        let src = ProjectId::new(manifest.project).ok_or_else(|| bad("manifest: proje kimliği"))?;
+        let src = ProjectId::new(manifest.project).ok_or_else(|| bad("manifest: project id"))?;
         for sql in &manifest.schema {
             self.run_user_sql(dst, &crate::branch::retarget_roles(sql, src, dst))
                 .await?;
@@ -416,22 +419,27 @@ impl Provisioner {
 pub async fn read_manifest(dir: &Path) -> Result<Manifest, TenantError> {
     let raw = tokio::fs::read(dir.join("manifest.json"))
         .await
-        .map_err(|e| bad(format!("{}: manifest.json okunamadı: {e}", dir.display())))?;
+        .map_err(|e| {
+            bad(format!(
+                "{}: could not read manifest.json: {e}",
+                dir.display()
+            ))
+        })?;
     let m: Manifest = serde_json::from_slice(&raw).map_err(|e| bad(format!("manifest: {e}")))?;
     if m.format != FORMAT || m.version != VERSION {
         return Err(bad(format!(
-            "desteklenmeyen yedek biçimi: {} v{}",
+            "unsupported backup format: {} v{}",
             m.format, m.version
         )));
     }
     for t in &m.tables {
-        // Dosya adları manifest'ten gelir: yalnızca `data/NNNN.bin`.
+        // File names come from the manifest: only `data/NNNN.bin`.
         let ok = t.file.len() == 13
             && t.file.starts_with("data/")
             && t.file.ends_with(".bin")
             && t.file[5..9].bytes().all(|b| b.is_ascii_digit());
         if !ok {
-            return Err(bad(format!("manifest'te geçersiz dosya adı: {}", t.file)));
+            return Err(bad(format!("invalid file name in manifest: {}", t.file)));
         }
     }
     Ok(m)
@@ -452,14 +460,14 @@ async fn load(
             As::Service => dp.service().to_string(),
         };
         set_role(d, &role).await?;
-        // Tablo ve kolon adları manifest'ten gelir; hedefte gerçekten var olan tabloya ve
-        // kolonlara çözülmeleri zorunlu (aksi hâlde SQL olarak çalışmaz).
+        // Table and column names come from the manifest; they must resolve to a table and
+        // columns that really exist on the target (so they never run as arbitrary SQL).
         let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(&t.table)
             .fetch_one(&mut *d)
             .await?;
         let Some(table) = exists else {
-            return Err(bad(format!("hedefte tablo yok: {}", t.table)));
+            return Err(bad(format!("table missing on target: {}", t.table)));
         };
         let known: Vec<String> = sqlx::query_scalar::<_, String>(
             "SELECT attname::text FROM pg_attribute
@@ -472,7 +480,7 @@ async fn load(
         .map(|a| ident(a))
         .collect();
         if let Some(c) = t.columns.iter().find(|c| !known.contains(c)) {
-            return Err(bad(format!("{}: hedefte kolon yok: {c}", t.table)));
+            return Err(bad(format!("{}: column missing on target: {c}", t.table)));
         }
         let mut input = d
             .copy_in_raw(&format!(
@@ -489,23 +497,23 @@ async fn load(
             }
             bytes += n as u64;
             if let Err(e) = input.send(buf[..n].to_vec()).await {
-                return Err(bad(format!("{}: veri okunamadı: {e}", t.table)));
+                return Err(bad(format!("{}: could not read data: {e}", t.table)));
             }
         }
         let rows = input
             .finish()
             .await
-            .map_err(|e| bad(format!("{}: veri okunamadı: {e}", t.table)))?;
+            .map_err(|e| bad(format!("{}: could not read data: {e}", t.table)))?;
         if rows != t.rows {
             return Err(bad(format!(
-                "{}: {} satır bekleniyordu, {rows} yüklendi",
+                "{}: expected {} rows, loaded {rows}",
                 t.table, t.rows
             )));
         }
         if let Some(want) = &t.md5 {
             let got = digest(d, &table, &t.columns).await?;
             if &got != want {
-                return Err(bad(format!("{}: özet uyuşmuyor", t.table)));
+                return Err(bad(format!("{}: digest mismatch", t.table)));
             }
         }
         if t.table.starts_with("public.") {

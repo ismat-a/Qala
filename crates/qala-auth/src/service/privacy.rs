@@ -1,29 +1,29 @@
-//! Kişisel veri hakları (KVKK md. 11, GDPR md. 15, 17, 20): kullanıcı kendi verisini dışa
-//! aktarır ya da kendini sildirir; gizli (`sk`) anahtarla sunucu aynısını bir kullanıcı için yapar.
+//! Personal data rights (KVKK art. 11, GDPR art. 15, 17, 20): users export their own data or have
+//! themselves deleted; with the secret (`sk`) key, the server does the same for a user.
 //!
-//! "Kullanıcının verisi" proje veritabanında `qala.user_data` ile bulunur: `auth.users (id)`'ye
-//! yabancı anahtarla bağlı tablolardaki satırlar ve sahibi kullanıcı olan Storage nesneleri.
-//! Silme tek transaction'dır (veri, kullanıcı kaydı ve `user.deleted` olayı birlikte); meta
-//! veritabanındaki oturumlar ve ikinci adım faktörü hemen ardından silinir. Diskteki dosyaları
-//! çağıran (sunucu) kaldırır: dönen [`Forgotten::objects`].
-// shortcut: kullanıcı kapsamlı şifreli kolon (kripto-imha) henüz yok; silme gerçek `DELETE`.
-// Yedeklerde eski satırlar yedek saklama süresi boyunca kalır (docs/privacy.md).
+//! "The user's data" is found in the project database through `qala.user_data`: rows in tables
+//! that reference `auth.users (id)` by foreign key, and Storage objects owned by the user.
+//! Deletion is a single transaction (data, user record and the `user.deleted` event together);
+//! sessions and the second factor in the meta database are deleted right after. The caller (the
+//! server) removes the files on disk: the returned [`Forgotten::objects`].
+// shortcut: no user-scoped encrypted columns (crypto-shredding) yet; deletion is a real `DELETE`.
+// Old rows remain in backups for the backup retention period (docs/privacy.md).
 
 use serde_json::Value;
 
 use super::*;
 
-/// Silinen kullanıcıdan kalanlar.
+/// What remains of a deleted user.
 #[derive(Debug, Serialize)]
 pub struct Forgotten {
-    /// `şema.tablo.kolon` → silinen satır sayısı.
+    /// `schema.table.column` → number of deleted rows.
     pub tables: Value,
-    /// Silinen Storage nesnelerinin kimlikleri (dosyaları diskten kaldırılır).
+    /// Ids of deleted Storage objects (their files are removed from disk).
     pub objects: Vec<Uuid>,
 }
 
 impl Auth {
-    /// Oturumdaki kullanıcının verisi, JSON olarak. Kullanıcı başına günde bir kez.
+    /// The signed-in user's data, as JSON. Once per day per user.
     pub async fn export_me(&self, ctx: &Ctx<Authed>) -> Result<Value, AuthError> {
         let project = ctx.project();
         let user = *ctx.user().as_uuid();
@@ -52,7 +52,7 @@ impl Auth {
         self.with_meta_data(project, user, data).await
     }
 
-    /// Sunucunun (gizli anahtar) bir kullanıcı için dışa aktarması; sınır yok.
+    /// Export by the server (secret key) for a user; no limit.
     pub async fn export_user(&self, ctx: &Ctx<Service>, user: Uuid) -> Result<Value, AuthError> {
         let pool = self.registry.get(ctx.project()).await?;
         let mut tx = pool.begin(ctx).await?;
@@ -65,7 +65,7 @@ impl Auth {
         self.with_meta_data(ctx.project(), user, data).await
     }
 
-    /// Meta veritabanında tutulanlar: oturumlar ve ikinci adım durumu.
+    /// What is kept in the meta database: sessions and second-factor status.
     async fn with_meta_data(
         &self,
         project: ProjectId,
@@ -76,7 +76,7 @@ impl Auth {
             .current_token_version(project, user)
             .await?
             .unwrap_or(0);
-        let tv = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?;
+        let tv = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version overflowed"))?;
         let sessions: Vec<SessionView> = self
             .meta
             .list_sessions(project, user, tv)
@@ -94,7 +94,7 @@ impl Auth {
             map.insert(
                 "sessions".into(),
                 serde_json::to_value(sessions)
-                    .map_err(|_| AuthError::Internal("oturumlar yazılamadı"))?,
+                    .map_err(|_| AuthError::Internal("failed to serialize sessions"))?,
             );
             map.insert(
                 "mfa".into(),
@@ -108,8 +108,8 @@ impl Auth {
         Ok(data)
     }
 
-    /// Kullanıcı kendini siler. Parola ve (açıksa) TOTP / kurtarma kodu istenir: çalınmış bir
-    /// access token hesabı silemez.
+    /// The user deletes themselves. Requires the password and (if enabled) a TOTP / recovery
+    /// code, so a stolen access token cannot delete the account.
     pub async fn forget_me(
         &self,
         ctx: &Ctx<Authed>,
@@ -139,7 +139,7 @@ impl Auth {
         self.after_forget(project, id, data).await
     }
 
-    /// Sunucunun (gizli anahtar) bir kullanıcıyı silmesi.
+    /// Deletion of a user by the server (secret key).
     pub async fn forget_user(
         &self,
         ctx: &Ctx<Service>,
@@ -163,8 +163,8 @@ impl Auth {
         user: Uuid,
         data: Value,
     ) -> Result<Forgotten, AuthError> {
-        // Kayıt silindi: önbellekteki sürüm de gider, eski access token'lar bir sonraki
-        // doğrulamada reddedilir.
+        // The record is gone: the cached version goes too, and old access tokens are rejected on
+        // the next verification.
         self.token_versions.remove(&(project, user));
         self.announce_token_version(project, user).await;
         self.meta.forget_user(project, user).await?;
@@ -183,7 +183,7 @@ impl Auth {
         })
     }
 
-    /// Hassas işlemden önce parola yeniden doğrulanır; girişle aynı sayaç.
+    /// The password is re-verified before a sensitive operation; same counter as sign-in.
     async fn reauthenticate(
         &self,
         project: ProjectId,

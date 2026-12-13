@@ -1,50 +1,51 @@
-# Kişisel veri hakları (KVKK / GDPR)
+# Personal data rights (KVKK / GDPR)
 
-Qala, son kullanıcının iki hakkını hazır uçlarla karşılar: verisinin bir kopyasını alma (KVKK md. 11,
-GDPR md. 15 ve 20) ve silinme (KVKK md. 7 ve 11, GDPR md. 17).
+Qala covers two rights of the end user with built-in endpoints: getting a copy of their data (KVKK Art. 11,
+GDPR Art. 15 and 20) and erasure (KVKK Art. 7 and 11, GDPR Art. 17).
 
-## Kullanıcının verisi nedir
+## What counts as the user's data
 
-Proje veritabanında şu kolonlardan birinde kullanıcının kimliği duran satırlar:
+Rows in the project database where the user's id is in one of these columns:
 
-- `auth.users (id)`'ye tek kolonlu yabancı anahtarı olan kolonlar:
+- Columns with a single-column foreign key to `auth.users (id)`:
   `owner uuid NOT NULL REFERENCES auth.users (id)`
-- Yabancı anahtar istemediğiniz uuid kolonlar için yorum: `COMMENT ON COLUMN notlar.sahip IS 'qala:user'`
+- For uuid columns where you do not want a foreign key, a comment: `COMMENT ON COLUMN notes.owner IS 'qala:user'`
 
-Bunlara ek olarak `storage.objects` içinde sahibi (`owner`) kullanıcı olan nesneler ve meta veritabanındaki
-oturumları ile ikinci adım (TOTP) kaydı.
+In addition, objects in `storage.objects` whose `owner` is the user, and the user's sessions and second-factor
+(TOTP) record in the meta database.
 
-Bu kolonlara bağlanmayan veri (ör. serbest metinde geçen e-posta adresi) bulunamaz; tasarımınızı buna göre
-yapın.
+Data not linked to these columns (e.g. an email address inside free text) cannot be found; design your schema
+with that in mind.
 
-## Uçlar
+## Endpoints
 
-| Uç | Kim | Ne yapar |
+| Endpoint | Who | What it does |
 |---|---|---|
-| `POST /p/{id}/v1/auth/user/export` | Kullanıcı (Bearer) | Verisini JSON olarak döner. Kullanıcı başına günde bir kez (`429`). |
-| `POST /p/{id}/v1/auth/user/forget` | Kullanıcı (Bearer) | Gövde `{"password", "code"?}`. TOTP açıksa kod (ya da kurtarma kodu) zorunlu. |
-| `GET /p/{id}/v1/auth/admin/users/{user}/export` | Gizli (`sk`) anahtar, Bearer'sız | Bir kullanıcının verisi; sınır yok. |
-| `DELETE /p/{id}/v1/auth/admin/users/{user}` | Gizli (`sk`) anahtar, Bearer'sız | Bir kullanıcıyı siler. Yoksa `404`. |
+| `POST /p/{id}/v1/auth/user/export` | User (Bearer) | Returns their data as JSON. Once a day per user (`429`). |
+| `POST /p/{id}/v1/auth/user/forget` | User (Bearer) | Body `{"password", "code"?}`. If TOTP is on, a code (or recovery code) is required. |
+| `GET /p/{id}/v1/auth/admin/users/{user}/export` | Secret (`sk`) key, no Bearer | One user's data; no limit. |
+| `DELETE /p/{id}/v1/auth/admin/users/{user}` | Secret (`sk`) key, no Bearer | Deletes a user. `404` if missing. |
 
-SDK: `client.auth.exportMyData()`, `client.auth.deleteAccount(parola, kod?)`.
+SDK: `client.auth.exportMyData()`, `client.auth.deleteAccount(password, code?)`.
 
-## Silme nasıl çalışır
+## How deletion works
 
-1. Proje veritabanında tek transaction: kullanıcıya bağlı her satır silinir (birbirine bağlı tablolarda çocuk
-   önce, birkaç turda), sonra Storage nesne kayıtları, sonra `auth.users` kaydı. `user.deleted` olayı aynı
-   transaction'da yazılır (webhook olarak gider).
-2. Bir satır silinemiyorsa (ör. başka bir kullanıcının satırı bu kullanıcının satırına `ON DELETE` kuralı
-   olmadan bağlı, ya da FORCE RLS politikası sahibin silmesine izin vermiyor) hiçbir şey silinmez ve uç
-   `409` döner. Böyle bağları `ON DELETE CASCADE` ya da `ON DELETE SET NULL` ile kurun.
-3. Ardından meta veritabanından oturumlar ve TOTP kaydı silinir; geriye yalnızca kullanıcı kimliği ve zamanıyla
-   bir `forget` kaydı kalır (isteğin yerine getirildiğinin kanıtı, içerik yok).
-4. Silinen nesnelerin dosyaları diskten kaldırılır.
+1. A single transaction in the project database: every row linked to the user is deleted (in linked tables,
+   children first, over several passes), then the Storage object records, then the `auth.users` record. The
+   `user.deleted` event is written in the same transaction (delivered as a webhook).
+2. If a row cannot be deleted (e.g. another user's row points to this user's row without an `ON DELETE` rule,
+   or a FORCE RLS policy does not let the owner delete it), nothing is deleted and the endpoint returns `409`.
+   Set up such links with `ON DELETE CASCADE` or `ON DELETE SET NULL`.
+3. Then the sessions and the TOTP record are deleted from the meta database; only a `forget` record with the user
+   id and time remains (proof that the request was carried out, with no content).
+4. The files of the deleted objects are removed from disk.
 
-Kullanıcının daha önce aldığı access token'lar bir sonraki doğrulamada reddedilir.
+Access tokens the user obtained earlier are rejected at the next verification.
 
-## Sınırlar
+## Limits
 
-- **Yedekler:** silinen satırlar, yedek saklama süresi dolana kadar yedeklerde kalır. Kripto-imha (kullanıcıya
-  özel anahtarla şifreli kolonlar; anahtar silinince yedekteki kopya da okunamaz) henüz yok.
-- **Büyük veri:** dışa aktarma tek yanıt olarak döner. Çok büyük kullanıcı verisi için asenkron iş ve imzalı
-  bağlantı sonraki sürümde.
+- **Backups:** deleted rows stay in backups until the backup retention period ends. Crypto-shredding (columns
+  encrypted with a per-user key, so that deleting the key also makes the backup copy unreadable) does not exist
+  yet.
+- **Large data:** the export is returned as a single response. An asynchronous job and a signed link for very
+  large user data come in a later version.

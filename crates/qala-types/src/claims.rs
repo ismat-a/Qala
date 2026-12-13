@@ -1,11 +1,11 @@
-//! Doğrulanmış JWT claim'leri. `role` claim'i hiçbir tipte yoktur: rol, anahtar
-//! türünden ve oturumdan türetilir.
+//! Verified JWT claims. No type has a `role` claim: the role is derived from the key
+//! type and the session.
 
 use std::fmt;
 
 use crate::ids::{ProjectId, UserId};
 
-/// Unix zamanı (saniye).
+/// Unix time (seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnixTime(i64);
 
@@ -19,7 +19,7 @@ impl UnixTime {
     }
 }
 
-/// JWT imza anahtarı kimliği (`kid`): 1–64 karakter, `[A-Za-z0-9_-]`.
+/// JWT signing key id (`kid`): 1 to 64 characters, `[A-Za-z0-9_-]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyId(Box<str>);
 
@@ -43,8 +43,8 @@ impl fmt::Display for KeyId {
     }
 }
 
-/// İmzası, `iss`/`aud`'u (isteğin projesi) ve süresi doğrulanmış token.
-/// `Ctx<Authed>` yalnızca bundan kurulur; proje eşleşmesi tek yerde denetlenir.
+/// A token whose signature, `iss`/`aud` (the request's project) and expiry have been verified.
+/// `Ctx<Authed>` is built only from this, so the project match is checked in one place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedClaims {
     project: ProjectId,
@@ -55,8 +55,8 @@ pub struct VerifiedClaims {
 }
 
 impl VerifiedClaims {
-    /// **Yalnızca `qala-auth` JWT doğrulayıcısı çağırır** (`qala-it` testi denetler),
-    /// imza, `iss`, `aud == project`, `kid` ve `exp` kontrollerinden sonra.
+    /// **Called only by the `qala-auth` JWT verifier** (checked by a `qala-it` test),
+    /// after the signature, `iss`, `aud == project`, `kid` and `exp` checks.
     pub fn from_verified_jwt(
         project: ProjectId,
         sub: UserId,
@@ -79,7 +79,7 @@ impl VerifiedClaims {
     pub fn sub(&self) -> UserId {
         self.sub
     }
-    /// Token sürümü: şifre değişimi, ban ve "tüm oturumlardan çık" artırır.
+    /// Token version: bumped by a password change, a ban and "sign out of all sessions".
     pub fn tv(&self) -> u32 {
         self.tv
     }

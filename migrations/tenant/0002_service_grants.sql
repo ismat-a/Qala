@@ -1,7 +1,7 @@
--- Gizli (`sk`) anahtarın rolü `service`: RLS'yi atlar (BYPASSRLS) ve `public`'teki tablolarda tam
--- DML yetkisi alır; proje sahibinin her tablo için ayrıca GRANT yazması gerekmez.
--- Veri API'si yine yalnızca açık tabloları (RLS etkin, izin listesindeyse listede) gösterir.
--- Varsayılan yetki tabloyu açan rol için yazılır: kullanıcı SQL'i `{owner}` olarak çalışır.
+-- The secret (`sk`) key's role is `service`: it bypasses RLS (BYPASSRLS) and gets full DML on the
+-- tables in `public`, so the project owner does not have to write a GRANT for each table.
+-- The Data API still shows only exposed tables (RLS enabled, and listed if the allow list is used).
+-- Default privileges are set for the role that creates tables: user SQL runs as `{owner}`.
 SET LOCAL ROLE {owner};
 GRANT USAGE ON SCHEMA public TO {service};
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {service};

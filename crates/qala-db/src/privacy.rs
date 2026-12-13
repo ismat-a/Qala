@@ -1,5 +1,5 @@
-//! Kişisel veri istekleri (`qala_meta`): dışa aktarma sınırı ve unutulan kullanıcının
-//! meta veritabanındaki izlerinin silinmesi.
+//! Personal data requests (`qala_meta`): the export rate limit and erasing a forgotten user's
+//! traces from the meta database.
 
 use qala_types::ProjectId;
 use uuid::Uuid;
@@ -7,11 +7,11 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::meta::MetaDb;
 
-/// Kullanıcı başına dışa aktarma aralığı (saniye).
+/// Export interval per user (seconds).
 pub const EXPORT_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
 impl MetaDb {
-    /// Dışa aktarma hakkını düşer: son 24 saatte yapılmışsa bir sonrakine kalan saniye.
+    /// Consumes the export slot; if one was used in the last 24 hours, the seconds until the next.
     pub async fn take_export_slot(
         &self,
         project: ProjectId,
@@ -43,7 +43,7 @@ impl MetaDb {
         Ok(Some(wait.ceil() as u64))
     }
 
-    /// Hakkı geri verir (dışa aktarma altyapı hatasıyla bittiyse).
+    /// Gives the slot back (if the export ended with an infrastructure error).
     pub async fn refund_export_slot(&self, project: ProjectId, user: Uuid) -> Result<(), DbError> {
         sqlx::query(
             "DELETE FROM privacy_requests
@@ -56,8 +56,8 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Unutulan kullanıcının oturumları, ikinci adım faktörü ve kodları silinir; geriye yalnızca
-    /// kimliği ve zamanıyla bir `forget` kaydı kalır.
+    /// Deletes the forgotten user's sessions, second factors and codes; only a `forget` record
+    /// with the user id and time remains.
     pub async fn forget_user(&self, project: ProjectId, user: Uuid) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         for sql in [
@@ -80,7 +80,7 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Unutulmuş mu (kayıt kanıtı).
+    /// Whether the user was forgotten (proof from the record).
     pub async fn was_forgotten(&self, project: ProjectId, user: Uuid) -> Result<bool, DbError> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM privacy_requests

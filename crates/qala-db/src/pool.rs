@@ -1,4 +1,5 @@
-//! Proje başına bağlantı havuzu. Ham bağlantı dışarı verilmez; tek kapı [`TenantPool::begin`].
+//! Per-project connection pool. Raw connections are never handed out; the only entry point is
+//! [`TenantPool::begin`].
 
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use crate::ctx::{Ctx, RoleState};
 use crate::error::DbError;
 use crate::scoped_tx::ScopedTx;
 
-/// Her transaction başında tek turda, hepsi transaction'a yerel (`is_local = true`):
-/// commit / rollback ile kendiliğinden geri alınır.
+/// Run in one round trip at the start of each transaction, all transaction-local
+/// (`is_local = true`): undone automatically on commit / rollback.
 const SETUP_SQL: &str = "SELECT \
     set_config('role', $1, true), \
     set_config('request.jwt.claims', $2, true), \
@@ -22,20 +23,21 @@ const SETUP_SQL: &str = "SELECT \
     set_config('lock_timeout', '2s', true), \
     set_config('application_name', $3, true)";
 
-/// Havuza dönen bağlantı temiz mi: rol oturumu açan role eşit, claim'ler boş.
-/// Kirliyse bağlantı kapatılır (bedeli: bırakma başına bir tur).
+/// Whether a connection returning to the pool is clean: the role equals the session role and the
+/// claims are empty. A dirty connection is closed (cost: one round trip per release).
 const HYGIENE_SQL: &str = "SELECT current_user = session_user \
     AND coalesce(current_setting('request.jwt.claims', true), '') = ''";
 
-/// Proje veritabanına bağlanma bilgileri. Şifre meta DB'de zarf şifreli durur.
+/// Connection details for the project database. The password is envelope-encrypted in the meta
+/// DB.
 #[derive(Debug, Clone)]
 pub struct TenantConnectOptions {
     pub host: String,
     pub port: u16,
     pub ssl_mode: PgSslMode,
-    /// `p_<id>_login` şifresi.
+    /// Password of `p_<id>_login`.
     pub password: SecretString,
-    /// `p_<id>_login` rolünün `CONNECTION LIMIT` değerini aşmamalı (varsayılan 10).
+    /// Must not exceed the `CONNECTION LIMIT` of the `p_<id>_login` role (default 10).
     pub max_connections: u32,
 }
 
@@ -48,10 +50,10 @@ pub struct TenantPool {
 }
 
 impl TenantPool {
-    /// Bağlantılar ilk kullanımda açılır.
+    /// Connections are opened on first use.
     pub fn connect_lazy(project: ProjectId, opts: &TenantConnectOptions, budget: Budget) -> Self {
         let roles = ProjectRoles::for_project(project);
-        // new_without_pgpass: PGHOST / PGUSER / .pgpass gibi ortam ayarları karışmaz
+        // new_without_pgpass: environment settings such as PGHOST / PGUSER / .pgpass are ignored
         let connect = PgConnectOptions::new_without_pgpass()
             .host(&opts.host)
             .port(opts.port)
@@ -73,7 +75,7 @@ impl TenantPool {
                         .fetch_one(&mut *conn)
                         .await?;
                     if !clean {
-                        tracing::warn!("kirli bağlantı havuza dönmeden kapatıldı");
+                        tracing::warn!("dirty connection closed before returning to the pool");
                     }
                     Ok(clean)
                 })
@@ -88,7 +90,8 @@ impl TenantPool {
         }
     }
 
-    /// Veritabanına tek kapı: transaction açar, bütçe izni alır, rolü ve claim'leri ayarlar.
+    /// The single entry point to the database: opens a transaction, takes a budget permit, sets
+    /// the role and claims.
     pub async fn begin<S: RoleState>(&self, ctx: &Ctx<S>) -> Result<ScopedTx, DbError> {
         if ctx.project() != self.project {
             return Err(DbError::ProjectMismatch {
@@ -96,7 +99,7 @@ impl TenantPool {
                 pool: self.project,
             });
         }
-        // Önce projenin kendi havuzu: dolu bir projenin bekleyenleri ortak bütçeyi tutmaz.
+        // The project's own pool first: waiters of a busy project do not hold the shared budget.
         let mut tx = self.pool.begin().await?;
         let permit = self.budget.acquire().await?;
         let app_name = match ctx.request_id() {
@@ -116,13 +119,13 @@ impl TenantPool {
         self.project
     }
 
-    /// Havuzu kapatır; açık transaction'lar bitince bağlantılar kapanır.
+    /// Closes the pool; connections close once open transactions finish.
     pub async fn close(&self) {
         self.pool.close().await;
     }
 
-    /// Bağlantı hijyeni testi için: havuzdan ham bir bağlantı alıp
-    /// `(current_user, request.jwt.claims)` döner. Yalnızca `test-probe` özelliğiyle derlenir.
+    /// For the connection hygiene test: takes a raw connection from the pool and returns
+    /// `(current_user, request.jwt.claims)`. Only compiled with the `test-probe` feature.
     #[cfg(feature = "test-probe")]
     pub async fn probe_idle(&self) -> Result<(String, String), DbError> {
         let mut conn = self.pool.acquire().await?;

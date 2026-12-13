@@ -1,10 +1,10 @@
-//! Kimlik doğrulama: e-posta + parola ile kayıt ve giriş, EdDSA access token, refresh oturumları,
-//! `pk` / `sk` API anahtarları, giriş / IP / proje hız sınırları, kullanım sayaçları.
+//! Authentication: sign-up and sign-in with email + password, EdDSA access tokens, refresh
+//! sessions, `pk` / `sk` API keys, sign-in / IP / project rate limits, usage counters.
 //!
-//! TOTP ikinci adımı ve kurtarma kodları.
+//! TOTP second factor and recovery codes.
 //!
-//! OAuth girişinin hesap tarafı `service::oauth`'ta (sağlayıcı istemcisi `qala-oauth`).
-//! Henüz yok: e-posta doğrulama.
+//! The account side of OAuth sign-in lives in `service::oauth` (the provider client is
+//! `qala-oauth`). Not yet implemented: email verification.
 
 pub mod apikey;
 pub mod blocklist;
