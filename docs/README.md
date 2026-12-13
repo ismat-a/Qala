@@ -8,7 +8,7 @@ Start here:
 - [development.md](development.md): repository layout, building, testing, CI
 
 Feature guides: [admin.md](admin.md) · [backup.md](backup.md) · [branch.md](branch.md) · [cluster.md](cluster.md) ·
-[forms.md](forms.md) · [mcp.md](mcp.md) · [oauth.md](oauth.md) · [passkey.md](passkey.md) · [plugins.md](plugins.md) ·
+[forms.md](forms.md) · [mcp.md](mcp.md) · [migrations.md](migrations.md) · [oauth.md](oauth.md) · [passkey.md](passkey.md) · [plugins.md](plugins.md) ·
 [privacy.md](privacy.md) · [scan.md](scan.md) · [vector.md](vector.md)
 
 Background: [design.md](design.md) (architecture, the single source of truth) · [roadmap.md](roadmap.md) (phase plan

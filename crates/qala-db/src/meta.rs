@@ -875,6 +875,16 @@ impl MetaDb {
         Ok(conn)
     }
 
+    /// Non-blocking [`MetaDb::migration_lock`]: `None` while a migration holds the lock.
+    pub async fn try_migration_lock(&self, id: ProjectId) -> Result<Option<PgConnection>, DbError> {
+        let mut conn = self.pool.acquire().await?.detach();
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(id.get())
+            .fetch_one(&mut conn)
+            .await?;
+        Ok(got.then_some(conn))
+    }
+
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
     }

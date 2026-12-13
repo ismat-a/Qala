@@ -75,6 +75,11 @@ pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
         name: "oauth",
         sql: include_str!("../../../migrations/tenant/0011_oauth.sql"),
     },
+    TenantMigration {
+        version: 12,
+        name: "user_migrations",
+        sql: include_str!("../../../migrations/tenant/0012_user_migrations.sql"),
+    },
 ];
 
 /// The version projects must reach (meta `projects.schema_version`).

@@ -39,7 +39,7 @@ pub const MIGRATION_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 pub struct Provisioner {
     /// Admin role; connects to the maintenance database (e.g. `postgres`).
     pub(crate) admin: PgConnectOptions,
-    meta: MetaDb,
+    pub(crate) meta: MetaDb,
     master: Arc<MasterKeys>,
     migration_timeout: Duration,
 }
@@ -257,12 +257,28 @@ impl Provisioner {
     }
 
     /// Runs the user's SQL (tables, policies, grants) as `p_<id>_owner` in a single transaction
-    /// ("User migrations"). It does not run on the admin connection: the `migrator` role gets
+    /// (`qala db push`). It does not run on the admin connection: the `migrator` role gets
     /// `LOGIN` briefly, and a separate connection runs the SQL with `SET ROLE owner`.
-    /// `RESET ROLE` only returns to the unprivileged migrator.
-    // shortcut: no linter or version record; SQL runs as is (until `qala db push` gets versioned
-    // files).
+    /// `RESET ROLE` only returns to the unprivileged migrator. Versioned files go through
+    /// [`Provisioner::migrate_user`].
     pub async fn run_user_sql(&self, id: ProjectId, sql: &str) -> Result<(), TenantError> {
+        let mut m = self.open_migrator(id).await?;
+        let result = async {
+            let mut c = self.connect_migrator(&m).await?;
+            self.timed(&mut m, apply_as_owner(&mut c, id, sql, None))
+                .await?;
+            c.close().await?;
+            Ok(())
+        }
+        .await;
+        m.close().await?;
+        result
+    }
+
+    /// Locks the project's migrations (meta advisory lock) and gives the `migrator` role `LOGIN`
+    /// with a one-time password. [`Migrator::close`] takes `LOGIN` away again; if the process
+    /// dies first, the reconciler does it ([`Provisioner::close_stale_migrators`]).
+    pub(crate) async fn open_migrator(&self, id: ProjectId) -> Result<Migrator, TenantError> {
         let status = self.status(id).await?;
         if status != ProjectStatus::Active {
             return Err(TenantError::WrongState {
@@ -271,7 +287,7 @@ impl Provisioner {
             });
         }
         let lock = self.meta.migration_lock(id).await?;
-        let migrator = AdminRoles::for_project(id).migrator().clone();
+        let role = AdminRoles::for_project(id).migrator().clone();
         let password = SecretString::from(URL_SAFE_NO_PAD.encode(random::<24>()?));
         let verifier = scram::verifier(
             password.expose_secret(),
@@ -281,106 +297,55 @@ impl Provisioner {
 
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
-            // Session default: PostgreSQL cancels the migration if it takes over 4 minutes or waits
+            // Session default: PostgreSQL cancels a statement that takes over 4 minutes or waits
             // 30 s for a lock. While the CLI runs, the real limit is `migration_timeout` (user SQL
-            // can change these settings).
-            // shortcut: if the CLI crashes and the SQL removed these settings, the session can keep
-            // running; VALID UNTIL does not close an open session. Fixed once there is a persistent
-            // job record (cleanup on the next run).
-            "ALTER ROLE {migrator} RESET ALL;
-             ALTER ROLE {migrator} SET transaction_timeout = '4min';
-             ALTER ROLE {migrator} SET lock_timeout = '30s';
-             ALTER ROLE {migrator} LOGIN PASSWORD {};
+            // can change these settings). If the CLI dies, the reconciler ends the session.
+            "ALTER ROLE {role} RESET ALL;
+             ALTER ROLE {role} SET transaction_timeout = '4min';
+             ALTER ROLE {role} SET lock_timeout = '30s';
+             ALTER ROLE {role} LOGIN PASSWORD {};
              DO $$ BEGIN
                EXECUTE format('ALTER ROLE %I VALID UNTIL %L', '{}', now() + interval '5 minutes');
              END $$;",
             quote_literal(&verifier),
-            migrator.as_str(),
+            role.as_str(),
         )))
         .execute(&mut admin)
         .await?;
-
-        let result = match tokio::time::timeout(
-            self.migration_timeout,
-            self.apply_as_owner(id, &migrator, &password, sql),
-        )
-        .await
-        {
-            Ok(r) => r,
-            // User SQL can remove the session limits (`SET transaction_timeout = 0`); the real
-            // limit is here. The abandoned connection's work on the server is terminated from
-            // the admin connection.
-            Err(_) => sqlx::query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
-            )
-            .bind(migrator.as_str())
-            .execute(&mut admin)
-            .await
-            .map_err(TenantError::from)
-            .and(Err(TenantError::MigrationTimeout)),
-        };
-
-        // The role is closed whatever the result.
-        let closed = sqlx::raw_sql(AssertSqlSafe(format!(
-            "ALTER ROLE {migrator} NOLOGIN PASSWORD NULL VALID UNTIL 'infinity'"
-        )))
-        .execute(&mut admin)
-        .await;
-        admin.close().await?;
-        lock.close().await?;
-        closed?;
-        result
+        Ok(Migrator {
+            id,
+            admin,
+            lock,
+            role,
+            password,
+        })
     }
 
-    async fn apply_as_owner(
-        &self,
-        id: ProjectId,
-        migrator: &RoleName,
-        password: &SecretString,
-        sql: &str,
-    ) -> Result<(), TenantError> {
+    pub(crate) async fn connect_migrator(&self, m: &Migrator) -> Result<PgConnection, TenantError> {
         let opts = self
             .admin
             .clone()
-            .username(migrator.as_str())
-            .password(password.expose_secret())
-            .database(&db_name(id));
-        let mut c = PgConnection::connect_with(&opts).await?;
-        let mut tx = c.begin().await?;
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            "SET LOCAL ROLE {}; SET LOCAL search_path = public;",
-            AdminRoles::for_project(id).owner()
-        )))
-        .execute(&mut *tx)
-        .await?;
-        // User SQL: this connection's privileges are limited to migrator / owner.
-        // shortcut: a COMMIT / ROLLBACK in the file ends the outer transaction, so after an error
-        // the earlier part may persist (privileges never exceed owner / migrator); to be split up
-        // with versioned migrations.
-        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-            .execute(&mut *tx)
-            .await?;
-        // History is in the same transaction: a copy (branch) rebuilds the schema from it. User
-        // SQL may have changed the role; the record is still written with the owner's rights.
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            "SET LOCAL ROLE {}",
-            AdminRoles::for_project(id).owner()
-        )))
-        .execute(&mut *tx)
-        .await?;
-        let logged: bool =
-            sqlx::query_scalar("SELECT to_regprocedure('qala.log_user_sql(text)') IS NOT NULL")
-                .fetch_one(&mut *tx)
-                .await?;
-        if logged {
-            sqlx::query("SELECT qala.log_user_sql($1)")
-                .bind(sql)
-                .execute(&mut *tx)
-                .await?;
+            .username(m.role.as_str())
+            .password(m.password.expose_secret())
+            .database(&db_name(m.id));
+        Ok(PgConnection::connect_with(&opts).await?)
+    }
+
+    /// Runs one unit of user SQL under `migration_timeout`. User SQL can remove the session
+    /// limits (`SET transaction_timeout = 0`); the real limit is here. On timeout the abandoned
+    /// connection's work is terminated from the admin connection (the transaction rolls back).
+    pub(crate) async fn timed<T>(
+        &self,
+        m: &mut Migrator,
+        work: impl Future<Output = Result<T, TenantError>>,
+    ) -> Result<T, TenantError> {
+        match tokio::time::timeout(self.migration_timeout, work).await {
+            Ok(r) => r,
+            Err(_) => {
+                terminate_sessions(&mut m.admin, &m.role).await?;
+                Err(TenantError::MigrationTimeout)
+            }
         }
-        tx.commit().await?;
-        c.close().await?;
-        Ok(())
     }
 
     /// Final status transition. If the status changed in the meantime (e.g. deletion started),
@@ -718,6 +683,103 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
     )))
     .execute(&mut *db)
     .await?;
+    Ok(())
+}
+
+/// The `migrator` role while it can log in (see [`Provisioner::open_migrator`]).
+pub(crate) struct Migrator {
+    id: ProjectId,
+    admin: PgConnection,
+    /// Meta advisory lock; released when the connection closes.
+    lock: PgConnection,
+    role: RoleName,
+    password: SecretString,
+}
+
+impl Migrator {
+    /// The role is closed whatever the result of the work.
+    pub(crate) async fn close(mut self) -> Result<(), TenantError> {
+        let closed = close_role(&mut self.admin, &self.role).await;
+        self.admin.close().await?;
+        self.lock.close().await?;
+        closed
+    }
+}
+
+pub(crate) async fn terminate_sessions(
+    admin: &mut PgConnection,
+    role: &RoleName,
+) -> Result<(), TenantError> {
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1")
+        .bind(role.as_str())
+        .execute(admin)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn close_role(
+    admin: &mut PgConnection,
+    role: &RoleName,
+) -> Result<(), TenantError> {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "ALTER ROLE {role} NOLOGIN PASSWORD NULL VALID UNTIL 'infinity'"
+    )))
+    .execute(admin)
+    .await?;
+    Ok(())
+}
+
+/// A versioned file being recorded in `qala.user_migrations` together with its SQL.
+pub(crate) struct Record<'a> {
+    pub version: &'a str,
+    pub name: &'a str,
+    pub checksum: &'a str,
+}
+
+/// Runs `sql` as the project owner in one transaction, with its history entry (and the version
+/// record for a versioned file) in the same transaction.
+pub(crate) async fn apply_as_owner(
+    c: &mut PgConnection,
+    id: ProjectId,
+    sql: &str,
+    record: Option<Record<'_>>,
+) -> Result<(), TenantError> {
+    let owner = AdminRoles::for_project(id).owner().clone();
+    let mut tx = c.begin().await?;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET LOCAL ROLE {owner}; SET LOCAL search_path = public;"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    // User SQL: this connection's privileges are limited to migrator / owner. A COMMIT in the
+    // file would end the transaction early; the linter (`qala db lint`) rejects it.
+    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+        .execute(&mut *tx)
+        .await?;
+    // History is in the same transaction: a copy (branch) rebuilds the schema from it. User SQL
+    // may have changed the role; the record is still written with the owner's rights.
+    sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {owner}")))
+        .execute(&mut *tx)
+        .await?;
+    let logged: bool =
+        sqlx::query_scalar("SELECT to_regprocedure('qala.log_user_sql(text)') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if logged {
+        sqlx::query("SELECT qala.log_user_sql($1)")
+            .bind(sql)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(r) = record {
+        sqlx::query("SELECT qala.record_user_migration($1, $2, $3)")
+            .bind(r.version)
+            .bind(r.name)
+            .bind(r.checksum)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -288,7 +288,14 @@ qala/
   project). Test: `tests/src/backup.rs`. Deviation from the design: a native logical backup instead of `pg_dump` (the
   PG 16 client cannot dump PG 19). Encryption, compression, a target, a scheduler and retention came later (see
   the backup archives entry). Remaining: incremental backups and PITR (cluster level), automatic quarterly drills
-- [~] User migrations: `qala db push` exists; remaining: versioned files, a linter, a reconciler that shuts down the migrator after a crash
+- [x] User migrations (2026-12-13): tenant 0012 `qala.user_migrations` (version, name, SHA-256) written with
+  `qala.record_user_migration` in the same transaction as each file; `Provisioner::migrate_user` (one transaction per
+  file, stops at the first failure, refuses an edited applied file or an out-of-order version), branches and backups
+  carry the records. Linter `qala_tenant::lint` (13 rules: transaction control, non-transactional statements, weakened
+  RLS, `GRANT … TO PUBLIC`, `SECURITY DEFINER` without `search_path`, data loss, locks, renames, tables without RLS).
+  The reconciler closes a migrator role left open by a dead CLI (`close_stale_migrators`, meta try-lock). CLI
+  `qala db lint|migrate|status`, `push` lints too. Docs: docs/migrations.md. Test: `tests/src/user_migrations.rs`.
+  Remaining: `qala db push --plan` (expand/contract), linting inside function bodies, console editors on this path
 - [x] qala-server: `ApiError` responses, CORS (`Idempotency-Key` allowed; `x-request-id`, `Idempotent-Replay`, `Retry-After` exposed), a `RequestId` layer, a 30 s request timeout
 - [~] Known gap: unknown project ids are not cached; a key with a broken format / CRC no longer reaches the database, but a well-formed fake key still costs one meta query
 - [x] New crates with their first code (2026-12-13; `qala-jobs` came earlier):

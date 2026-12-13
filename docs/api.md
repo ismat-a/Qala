@@ -14,7 +14,10 @@ qala migrate
 qala project create demo-app        # "project 1: provisioned"
 qala project list                   # status, time left for projects in the recycle bin
 qala jobs list                      # provisioning / deletion queue, dead-letter (`qala jobs retry <id>`)
-qala db push 1 schema.sql          # tables + RLS policies, as p_1_owner
+qala db push 1 schema.sql          # tables + RLS policies, as p_1_owner (linted first)
+qala db migrate 1 migrations/      # versioned files 0001_x.sql ... (docs/migrations.md)
+qala db lint migrations/           # checks SQL without running it
+qala db status 1 migrations/       # applied / changed / pending files
 qala keys create 1                 # qala_pk_v1_1_... (shown once)
 qala keys create 1 --secret --expires-days 90   # qala_sk_v1_1_...: server only
 qala keys list 1                   # kind, status, last use, expiry (values are not shown)
