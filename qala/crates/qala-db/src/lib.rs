@@ -14,7 +14,7 @@ pub mod scoped_tx;
 
 pub use budget::{Budget, BudgetPermit};
 pub use ctx::{Anon, Authed, Ctx, RoleState, Service};
-pub use envelope::{CryptoError, MasterKey, SealedSecret, SecretPurpose};
+pub use envelope::{CryptoError, KeyRingError, MasterKey, MasterKeys, SealedSecret, SecretPurpose};
 pub use error::DbError;
 pub use meta::{MetaDb, ProjectStatus, TenantCredentials};
 pub use pool::{TenantConnectOptions, TenantPool};

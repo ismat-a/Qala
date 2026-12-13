@@ -8,7 +8,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use qala_auth::Auth;
-use qala_db::{Budget, MasterKey, PgSslMode, PoolRegistry, ProjectStatus, RegistryConfig};
+use qala_db::{
+    Budget, MasterKey, MasterKeys, PgSslMode, PoolRegistry, ProjectStatus, RegistryConfig,
+};
 use qala_tenant::Provisioner;
 use qala_types::ProjectId;
 use qala_types::secret::{ExposeSecret, SecretString};
@@ -64,7 +66,7 @@ pub(crate) struct Stack {
 impl Stack {
     pub async fn new(admin: PgConnectOptions, n: usize) -> Self {
         let meta = TestMeta::create(&admin).await;
-        let master = Arc::new(MasterKey::from_bytes(1, &[9; 32]));
+        let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
         let prov = Provisioner::new(mgmt_options(&admin).await, meta.db.clone(), master.clone());
         let mut projects = Vec::new();
         for _ in 0..n {
@@ -477,7 +479,7 @@ async fn revoked_api_key_is_rejected() {
     let st = Stack::new(admin_or_skip!(), 1).await;
     let a = st.projects[0];
     let auth = |ttl: Duration| {
-        let master = Arc::new(MasterKey::from_bytes(1, &[9; 32]));
+        let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
         Auth::new(st.meta.db.clone(), master, st.registry.clone(), 1)
             .unwrap()
             .with_api_key_ttl(ttl)
