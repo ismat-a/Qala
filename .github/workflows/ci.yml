@@ -33,7 +33,7 @@ jobs:
       DATABASE_URL: postgres://postgres:qala@localhost:5432/postgres
       QALA_REQUIRE_VECTOR: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -67,7 +67,7 @@ jobs:
       DATABASE_URL: postgres://postgres:qala@localhost:5432/postgres
       QALA_REQUIRE_VECTOR: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: toolchain (rust-toolchain.toml) + llvm-tools
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -92,7 +92,7 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: build the production image
         run: docker build -f deploy/Dockerfile -t qala:ci .
       - name: the image runs
@@ -102,7 +102,7 @@ jobs:
     # Static release binary: one file, no glibc needed on the target machine.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain and musl target
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -132,7 +132,7 @@ jobs:
       run:
         working-directory: sdk/js
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
