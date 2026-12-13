@@ -66,7 +66,7 @@ qala/
 - [x] **Meta DB ve havuz kaydı** — `a8987a3`: `migrations/meta/0001_projects.sql`, zarf şifreleme (ring AES-256-GCM), `MetaDb`, `PoolRegistry` (tembel açılış, `evict`, `evict_idle`).
 - [x] **qala-tenant provisioning** — `8e4cda0`: `Provisioner::provision` / `deprovision`, SCRAM doğrulayıcısı, superuser olmayan yönetim rolüyle testler.
   - Sapmalar: `p_<id>_sql` şimdilik `NOLOGIN`; durum `provisioning` → `active` (warming yok).
-- [x] **Denetim düzeltmeleri** (2026-12-08, `../DENETIM-RAPORU.md`): `auth.uid()` boş claim'de NULL döner (anon/service);
+- [x] **Denetim düzeltmeleri** (2026-12-08, [audit-report.md](audit-report.md)): `auth.uid()` boş claim'de NULL döner (anon/service);
   provisioning son durum geçişini denetler; açık havuz tavanı (`RegistryConfig::max_pools`); yalnızca testin
   kullandığı meta API'leri test desteğine taşındı; boş iskelet crate'ler (`qala-query`, `-settings`, `-jobs`,
   `-doctor`) ve boş modüller kaldırıldı — kodu yazılırken yeniden eklenir; kökteki çift tasarım dokümanı silindi.

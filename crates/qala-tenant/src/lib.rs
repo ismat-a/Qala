@@ -1,5 +1,5 @@
 //! Proje yaşam döngüsü: rol ve veritabanı provisioning ve silme.
-//! Sırada (docs/plan-faz0.md): kullanıcı migration'ları (sürümlü dosyalar, linter).
+//! Sırada (docs/roadmap.md): kullanıcı migration'ları (sürümlü dosyalar, linter).
 
 pub mod backup;
 pub mod branch;

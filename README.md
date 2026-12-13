@@ -27,7 +27,7 @@ Status: first usable slice.
 - **Limits and settings:** 30 requests per minute per IP per project on the password / token endpoints; a per-project CORS list with `qala project cors <id> <origins>`.
 - **Not yet:** keyset pagination (`offset` for now), TLS (use a reverse proxy: [docs/deploy.md](docs/deploy.md)).
 
-Running without Docker: [docs/deploy.md](docs/deploy.md). Example site: [examples/notes](examples/notes/README.md). Plan: [docs/plan-faz0.md](docs/plan-faz0.md).
+Running without Docker: [docs/deploy.md](docs/deploy.md). Example site: [examples/notes](examples/notes/README.md). Roadmap: [docs/roadmap.md](docs/roadmap.md).
 
 ```powershell
 $env:QALA_META_URL   = "postgres://...@localhost:5432/qala_meta"   # meta database (created beforehand)
