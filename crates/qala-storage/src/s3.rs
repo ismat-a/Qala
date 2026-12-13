@@ -489,8 +489,8 @@ mod tests {
         );
     }
 
-    /// Against a real S3-compatible server (MinIO in CI): set `QALA_TEST_S3_ENDPOINT`
-    /// (`QALA_TEST_S3_ACCESS_KEY` / `QALA_TEST_S3_SECRET_KEY`, default `minioadmin`). With
+    /// Against a real S3-compatible server (RustFS in CI): set `QALA_TEST_S3_ENDPOINT`
+    /// (`QALA_TEST_S3_ACCESS_KEY` / `QALA_TEST_S3_SECRET_KEY`, default `minioadmin`, MinIO's default). With
     /// `QALA_REQUIRE_S3=1` a missing endpoint fails the test instead of skipping it.
     #[tokio::test]
     async fn against_a_real_server() {

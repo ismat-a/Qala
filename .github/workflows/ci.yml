@@ -1,6 +1,6 @@
 # Quality gates: formatting, clippy (-D warnings), tests against PostgreSQL 19 + pgvector, secret-key scan, cargo-deny
 # (licenses, bans and RustSec advisories), no aws-lc-rs in the dependency tree; TypeScript SDK tests and type check;
-# the S3 client works against MinIO; the production container image builds. Coverage is measured and reported, not enforced.
+# the S3 client works against an S3-compatible server; the production container image builds. Coverage is measured and reported, not enforced.
 name: ci
 
 on:
@@ -49,21 +49,23 @@ jobs:
           fi
       - uses: EmbarkStudios/cargo-deny-action@v2
 
-  # S3 client against a real S3-compatible server (MinIO); test-only credentials.
+  # S3 client against a real S3-compatible server (RustFS; MinIO no longer publishes images). Test-only
+  # credentials.
   s3:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: MinIO
+      - name: RustFS
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio:latest server /data
+          docker run -d --name s3 -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=qalatest -e RUSTFS_SECRET_KEY=qalatestsecret \
+            rustfs/rustfs:1.0.7
           for i in $(seq 1 60); do
-            curl -fs http://localhost:9000/minio/health/live && exit 0
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9000/ || true)
+            if [ "$code" != "000" ]; then echo "up ($code)"; exit 0; fi
             sleep 1
           done
-          docker logs minio; exit 1
+          docker logs s3; exit 1
       - name: toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -72,7 +74,11 @@ jobs:
       - run: cargo test --locked -p qala-storage
         env:
           QALA_TEST_S3_ENDPOINT: http://localhost:9000
+          QALA_TEST_S3_ACCESS_KEY: qalatest
+          QALA_TEST_S3_SECRET_KEY: qalatestsecret
           QALA_REQUIRE_S3: "1"
+      - if: failure()
+        run: docker logs s3 | tail -100
 
   coverage:
     runs-on: ubuntu-latest

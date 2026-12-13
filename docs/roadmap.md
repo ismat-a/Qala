@@ -163,7 +163,7 @@ qala/
   for callers who can read the object, `GET` with `t` / `kid` / `sig` serves the file without a key; HMAC key derived
   per project from the master key (`MasterKey::mac_key`). Branches copy `storage.objects` and the files
   (`Provisioner::branch_objects`, not for anonymized copies); backups and restores read and write through `Blobs`;
-  `project delete --now` and drills remove the project's files. CI job `s3` runs the client against MinIO. Tests:
+  `project delete --now` and drills remove the project's files. CI job `s3` runs the client against a real S3-compatible server (RustFS). Tests:
   `qala-storage` unit tests, `tests/src/storage.rs` (links), `tests/src/branch.rs` (files)
 - [x] Webhooks, first slice (2026-12-13, Phase 6 / Y29): meta 0011 `webhooks` (secret envelope encrypted, covered by
   master key rotation) and the `webhook_deliveries` queue (`SKIP LOCKED` + lease, 8 attempts with 5 s → 3 h backoff, a
