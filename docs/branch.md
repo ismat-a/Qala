@@ -19,7 +19,11 @@ data but holds no personal data.
    - `storage.buckets`
    - all tables in the `public` schema, in foreign key order; generated (`GENERATED`) columns are skipped, and
      counters (`serial`, `identity`) continue where they left off.
-3. **Not copied:** Storage files and `storage.objects`, sessions, TOTP, API keys, webhooks, realtime and event
+3. **Storage:** if storage is configured for the CLI (the same `QALA_STORAGE_DIR` or `QALA_S3_*` as the
+   server), `storage.objects` and the files are copied too: the files first (a server-side copy on S3), then the
+   records in one transaction from a single snapshot. An object whose file is missing is skipped with a warning.
+   With `--anonymize` no files are copied: a file cannot be masked.
+4. **Not copied:** sessions, TOTP, API keys, webhooks, realtime and event
    logs. Events written by triggers during the copy are deleted. Your own triggers (for example one that writes
    to an audit table) also run during the copy.
 

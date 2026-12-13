@@ -15,10 +15,11 @@
 //! the manifest; restore computes the same digest in the new project, and if it does not match
 //! no rows are kept.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use futures_util::TryStreamExt;
+use qala_storage::Blobs;
 use qala_types::{AdminRoles, ProjectId, ProjectRoles};
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -170,13 +171,9 @@ async fn digest(c: &mut PgConnection, table: &str, cols: &[String]) -> Result<St
     .await?)
 }
 
-fn object_file(root: &Path, project: ProjectId, id: Uuid) -> PathBuf {
-    root.join(project.get().to_string()).join(id.to_string())
-}
-
 impl Provisioner {
     /// Membership for the admin role so it can switch to `service` (`SET` privilege, no inherit).
-    async fn grant_service(&self, ids: &[ProjectId]) -> Result<(), TenantError> {
+    pub(crate) async fn grant_service(&self, ids: &[ProjectId]) -> Result<(), TenantError> {
         let mut admin = PgConnection::connect_with(&self.admin).await?;
         let roles: Vec<String> = ids
             .iter()
@@ -192,13 +189,13 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Backs up the project to `dir` (an empty or missing directory). `storage`: the Storage
-    /// root directory (`QALA_STORAGE_DIR`); if not given, only object records are taken.
+    /// Backs up the project to `dir` (an empty or missing directory). `storage`: where the
+    /// project's Storage files are (disk or S3); if not given, only object records are taken.
     pub async fn backup(
         &self,
         src: ProjectId,
         dir: &Path,
-        storage: Option<&Path>,
+        storage: Option<&Blobs>,
         verify: bool,
     ) -> Result<Report, TenantError> {
         let started = Instant::now();
@@ -303,19 +300,24 @@ impl Provisioner {
 
         let mut missing = Vec::new();
         let mut files = 0u64;
-        if let Some(root) = storage {
+        if let Some(blobs) = storage {
             tokio::fs::create_dir_all(dir.join("files"))
                 .await
                 .map_err(io)?;
             for id in &objects {
-                let from = object_file(root, src, *id);
-                match tokio::fs::copy(&from, dir.join("files").join(id.to_string())).await {
-                    Ok(n) => {
+                let dest = dir.join("files").join(id.to_string());
+                match blobs
+                    .download_to(&qala_storage::object_key(src.get(), id), &dest)
+                    .await?
+                {
+                    Some(n) => {
                         bytes += n;
                         files += 1;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(*id),
-                    Err(e) => return Err(io(e)),
+                    None => {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        missing.push(*id);
+                    }
                 }
             }
         }
@@ -354,7 +356,7 @@ impl Provisioner {
         &self,
         dir: &Path,
         dst: ProjectId,
-        storage: Option<&Path>,
+        storage: Option<&Blobs>,
     ) -> Result<Report, TenantError> {
         let started = Instant::now();
         let manifest = read_manifest(dir).await?;
@@ -387,21 +389,18 @@ impl Provisioner {
         let mut bytes = r?;
 
         let mut files = 0u64;
-        if let Some(root) = storage {
+        if let Some(blobs) = storage {
             let dir_files = dir.join("files");
             if dir_files.is_dir() {
-                tokio::fs::create_dir_all(root.join(dst.get().to_string()))
-                    .await
-                    .map_err(io)?;
                 let mut rd = tokio::fs::read_dir(&dir_files).await.map_err(io)?;
                 while let Some(e) = rd.next_entry().await.map_err(io)? {
                     let Some(id) = e.file_name().to_str().and_then(|n| n.parse::<Uuid>().ok())
                     else {
                         continue;
                     };
-                    bytes += tokio::fs::copy(e.path(), object_file(root, dst, id))
-                        .await
-                        .map_err(io)?;
+                    bytes += blobs
+                        .put_file_copy(&qala_storage::object_key(dst.get(), id), &e.path())
+                        .await?;
                     files += 1;
                 }
             }

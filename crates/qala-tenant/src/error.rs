@@ -26,4 +26,6 @@ pub enum TenantError {
     Crypto(#[from] CryptoError),
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+    #[error(transparent)]
+    Storage(#[from] qala_storage::Error),
 }

@@ -80,9 +80,7 @@ async fn uploads_are_scanned_and_fail_closed() {
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
         .count();
-    let tmp = std::fs::read_dir(dir.join(n.to_string()).join(".tmp"))
-        .unwrap()
-        .count();
+    let tmp = std::fs::read_dir(dir.join(".tmp")).unwrap().count();
     assert_eq!((files, tmp), (1, 0));
 
     // Scanner down: no file gets through.

@@ -93,12 +93,7 @@ pub(crate) async fn forget_user(
 }
 
 async fn remove_files(st: Option<&Storage>, project: ProjectId, objects: &[Uuid]) {
-    let Some(st) = st else { return };
-    for obj in objects {
-        if let Err(e) = tokio::fs::remove_file(st.object_path(project, *obj)).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(object = %obj, error = %e, "could not remove a deleted user's file");
-        }
+    if let Some(st) = st {
+        st.remove_files(project, objects).await;
     }
 }

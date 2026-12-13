@@ -73,7 +73,7 @@ enum Command {
     #[command(subcommand)]
     Project(ProjectCommand),
     /// Logical project backup: create, restore into a new project, restore drill.
-    /// Storage files are included if `QALA_STORAGE_DIR` is set.
+    /// Storage files are included if storage is set (`QALA_STORAGE_DIR` or `QALA_S3_*`).
     #[command(subcommand)]
     Backup(BackupCommand),
     /// Master key ring: status, new key, rotation.
@@ -1099,13 +1099,50 @@ fn secrets_scan(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// If `QALA_STORAGE_DIR` is set, the Storage endpoints are enabled; files live in this
-/// directory (single node).
+/// Where Storage files are kept: `QALA_STORAGE_DIR` (local disk, single node) or an
+/// S3-compatible bucket (`QALA_S3_*`, any number of nodes). Neither: `None`.
+fn blobs_config() -> anyhow::Result<Option<qala_storage::Blobs>> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let dir = env("QALA_STORAGE_DIR");
+    let Some(endpoint) = env("QALA_S3_ENDPOINT") else {
+        return Ok(dir.map(|d| qala_storage::Blobs::Disk(d.into())));
+    };
+    if dir.is_some() {
+        bail!("QALA_STORAGE_DIR and QALA_S3_ENDPOINT cannot both be set; pick one");
+    }
+    let need = |k: &str| env(k).with_context(|| format!("{k} must be set with QALA_S3_ENDPOINT"));
+    let path_style = match env("QALA_S3_PATH_STYLE").as_deref() {
+        None | Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(_) => bail!("QALA_S3_PATH_STYLE must be true or false"),
+    };
+    let cfg = qala_storage::S3Config {
+        endpoint,
+        region: env("QALA_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
+        bucket: need("QALA_S3_BUCKET")?,
+        prefix: env("QALA_S3_PREFIX").unwrap_or_default(),
+        credentials: qala_storage::Credentials {
+            access_key_id: need("QALA_S3_ACCESS_KEY_ID")?,
+            secret_access_key: need("QALA_S3_SECRET_ACCESS_KEY")?,
+        },
+        path_style,
+    };
+    let spool = env("QALA_STORAGE_TMP")
+        .map_or_else(|| std::env::temp_dir().join("qala-storage"), PathBuf::from);
+    Ok(Some(
+        qala_storage::Blobs::s3(cfg, spool).context("invalid S3 settings")?,
+    ))
+}
+
+/// If storage is configured (`blobs_config`), the Storage endpoints are enabled.
 fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
-    let Ok(dir) = std::env::var("QALA_STORAGE_DIR") else {
-        tracing::info!("QALA_STORAGE_DIR not set: Storage endpoints disabled");
+    let Some(blobs) = blobs_config()? else {
+        tracing::info!(
+            "neither QALA_STORAGE_DIR nor QALA_S3_ENDPOINT set: Storage endpoints disabled"
+        );
         return Ok(None);
     };
+    tracing::info!(storage = %blobs.describe(), "Storage enabled");
     let max = match std::env::var("QALA_STORAGE_MAX_BYTES") {
         Ok(v) => v
             .parse::<u64>()
@@ -1114,7 +1151,7 @@ fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
             .context("QALA_STORAGE_MAX_BYTES must be a positive number")?,
         Err(_) => qala_server::DEFAULT_STORAGE_MAX_BYTES,
     };
-    let storage = qala_server::Storage::new(dir, max);
+    let storage = qala_server::Storage::with_blobs(blobs, max);
     Ok(Some(match scanner()? {
         Some(s) => {
             tracing::info!(scanner = s.name(), "uploads are virus scanned");
@@ -1498,6 +1535,9 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
                 if !meta.delete_project_now(id).await? {
                     bail!("project {id} not found or already being deleted");
                 }
+                if let Some(blobs) = blobs_config()? {
+                    remove_project_files(&blobs, id).await;
+                }
                 id
             } else {
                 let retention = Duration::from_secs(u64::from(days) * 24 * 3600);
@@ -1621,6 +1661,30 @@ async fn branch(
              `qala project delete {dst} --now` and try again"
         )
     })?;
+    let mut copied = copied;
+    match blobs_config()? {
+        Some(blobs) if !anonymize => {
+            let o = prov
+                .branch_objects(src, dst, &blobs)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Storage files could not be copied; project {dst} has the data but no \
+                         files, delete it with `qala project delete {dst} --now` and try again"
+                    )
+                })?;
+            for m in &o.missing {
+                eprintln!("warning: object {m} has no file in storage; its record was not copied");
+            }
+            copied.push(qala_tenant::CopiedTable {
+                table: "storage.objects (+ files)".into(),
+                rows: o.rows,
+                masked: vec![],
+            });
+        }
+        Some(_) => eprintln!("note: Storage files are not copied into an anonymized copy"),
+        None => {}
+    }
     for t in &copied {
         let masked = if t.masked.is_empty() {
             String::new()
@@ -1634,6 +1698,20 @@ async fn branch(
         if anonymize { ", anonymized" } else { "" }
     );
     Ok(())
+}
+
+/// Deletes every stored file of a project (after the project is deleted or abandoned).
+async fn remove_project_files(blobs: &qala_storage::Blobs, project: ProjectId) {
+    match blobs.list(&project.get().to_string()).await {
+        Ok(files) => {
+            for f in files {
+                if let Err(e) = blobs.delete(&f.key).await {
+                    tracing::warn!(key = %f.key, error = %e, "could not delete a file");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(%project, error = %e, "could not list the project's files"),
+    }
 }
 
 /// Creates a project record and finishes its provisioning in this process.
@@ -1651,10 +1729,6 @@ async fn new_project(meta: &MetaDb, slug: &str) -> anyhow::Result<ProjectId> {
     Ok(id)
 }
 
-fn storage_dir() -> Option<PathBuf> {
-    std::env::var_os("QALA_STORAGE_DIR").map(PathBuf::from)
-}
-
 fn print_tables(m: &qala_tenant::backup::Manifest) {
     for t in &m.tables {
         println!("{:<40} {:>10} rows", t.table, t.rows);
@@ -1664,12 +1738,12 @@ fn print_tables(m: &qala_tenant::backup::Manifest) {
 async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
     let meta = meta()?;
     let prov = provisioner(&meta)?;
-    let storage = storage_dir();
+    let storage = blobs_config()?;
     match cmd {
         BackupCommand::Create { id, out, verify } => {
             let id = ProjectId::new(id).context("project id must be positive")?;
             let r = prov
-                .backup(id, &out, storage.as_deref(), verify)
+                .backup(id, &out, storage.as_ref(), verify)
                 .await
                 .with_context(|| format!("could not back up project {id}"))?;
             print_tables(&r.manifest);
@@ -1689,7 +1763,7 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
             qala_tenant::backup::read_manifest(&dir).await?;
             let dst = new_project(&meta, &as_project).await?;
             let r = prov
-                .restore(&dir, dst, storage.as_deref())
+                .restore(&dir, dst, storage.as_ref())
                 .await
                 .with_context(|| {
                     format!(
@@ -1714,7 +1788,7 @@ async fn backup(cmd: BackupCommand) -> anyhow::Result<()> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let dir = std::env::temp_dir().join(format!("qala-drill-{src}-{stamp}"));
-            let res = drill(&meta, &prov, src, &dir, stamp, keep, storage.as_deref()).await;
+            let res = drill(&meta, &prov, src, &dir, stamp, keep, storage.as_ref()).await;
             let _ = std::fs::remove_dir_all(&dir);
             let report = res?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1730,7 +1804,7 @@ async fn drill(
     dir: &std::path::Path,
     stamp: u64,
     keep: bool,
-    storage: Option<&std::path::Path>,
+    storage: Option<&qala_storage::Blobs>,
 ) -> anyhow::Result<serde_json::Value> {
     let b = prov
         .backup(src, dir, storage, true)
@@ -1740,6 +1814,9 @@ async fn drill(
     let dst = new_project(meta, &slug).await?;
     let r = prov.restore(dir, dst, storage).await;
     if !keep {
+        if let Some(blobs) = storage {
+            remove_project_files(blobs, dst).await;
+        }
         meta.delete_project_now(dst).await?;
         Worker::new(meta.clone(), provisioner(meta)?)
             .drain_project(dst)

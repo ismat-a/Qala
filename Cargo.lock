@@ -1533,6 +1533,7 @@ dependencies = [
  "qala-plugins",
  "qala-server",
  "qala-settings",
+ "qala-storage",
  "qala-tenant",
  "qala-types",
  "qala-webauthn",
@@ -1594,6 +1595,7 @@ dependencies = [
  "qala-oauth",
  "qala-plugins",
  "qala-server",
+ "qala-storage",
  "qala-tenant",
  "qala-types",
  "qala-webauthn",
@@ -1659,6 +1661,7 @@ name = "qala-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
  "form_urlencoded",
  "futures-util",
  "qala-auth",
@@ -1666,6 +1669,7 @@ dependencies = [
  "qala-forms",
  "qala-oauth",
  "qala-plugins",
+ "qala-storage",
  "qala-types",
  "qala-webhooks",
  "ring",
@@ -1688,12 +1692,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "qala-storage"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "ring",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
 name = "qala-tenant"
 version = "0.0.0"
 dependencies = [
  "base64",
  "futures-util",
  "qala-db",
+ "qala-storage",
  "qala-types",
  "ring",
  "serde",

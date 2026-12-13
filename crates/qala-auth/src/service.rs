@@ -205,6 +205,11 @@ impl Auth {
         &self.meta
     }
 
+    /// The master key ring (for keys derived from it, such as signed Storage URLs).
+    pub fn master_keys(&self) -> &MasterKeys {
+        &self.master
+    }
+
     /// Moves pending events in the project database (`qala.events`) to the webhook delivery
     /// queue; returns the number moved. Events are written in the work's own transaction
     /// (triggers) and only relayed here: if the process crashes in between, no event is lost and
