@@ -1,0 +1,13 @@
+{
+  "name": "@qala/client",
+  "version": "0.1.0",
+  "description": "Qala istemcisi: auth, Data API ve Storage. Bağımlılıksız; tarayıcı ve Node 22.18+.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "exports": "./src/index.ts",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\""
+  }
+}

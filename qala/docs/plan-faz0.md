@@ -134,6 +134,10 @@ qala/
   `list_tables` / `select_rows` (`readOnlyHint`, en çok 100 satır, satırlar "veri" uyarısıyla), `qala://schema/<tablo>`
   kaynakları; yalnızca bu kimliğin yetkisi olan tablolar görünür. `Origin` başlıklı istek 403 (DNS rebinding).
   Test: `tests/src/mcp.rs`. Kalan: yazma araçları (onay + elicitation), RFC 9728 metadata ve OAuth, prompt şablonları
+- [x] TypeScript SDK, ilk dilim (2026-12-13, Faz 4): `sdk/js` bağımlılıksız, Node 22.18+ tür silmeyle derlemesiz;
+  auth (giriş / kayıt / çıkış, bitişten 30 sn önce ve 401'de tek seferlik yenileme, eşzamanlı tek yenileme), Data API
+  sorgu kurucusu (filtreler, sıra, sayfalama, `Idempotency-Key`, filtresiz `delete` engeli), Storage, `QalaError`.
+  CI: `node --test` + `tsc`. Kalan: npm yayını, realtime, MCP yardımcıları, uçtan uca testler gerçek sunucuyla
 - [x] Storage, ilk dilim (2026-12-13, Faz 5): tenant 0003 `storage.buckets` / `storage.objects` (proje sahibinin,
   FORCE RLS; hazır kural yalnızca herkese açık bucket'ı okutur), `PUT / GET / DELETE /p/{id}/v1/storage/{bucket}/{ad}`
   ve listeleme. Dosya yerel diskte (`QALA_STORAGE_DIR`), ad diske yazılmaz (nesne id'si); yükleme geçici dosyaya akar
