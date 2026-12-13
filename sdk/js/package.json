@@ -1,13 +1,35 @@
 {
   "name": "@qala/client",
   "version": "0.1.0",
-  "description": "Qala client: auth, Data API and Storage. No dependencies; browser and Node 22.18+.",
+  "description": "Qala client: auth, Data API, Storage, Realtime and forms. No dependencies; browser and Node 22+.",
+  "keywords": ["qala", "postgres", "baas", "rest", "realtime", "auth", "storage"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ismat-a/Qala.git",
+    "directory": "sdk/js"
+  },
+  "homepage": "https://github.com/ismat-a/Qala/tree/main/sdk/js#readme",
+  "bugs": "https://github.com/ismat-a/Qala/issues",
   "type": "module",
-  "license": "MIT",
-  "private": true,
-  "exports": "./src/index.ts",
-  "engines": { "node": ">=22.18" },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "CHANGELOG.md"],
+  "engines": { "node": ">=22" },
   "scripts": {
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "npx --yes -p typescript@6.0.2 tsc -p .",
+    "build": "npx --yes -p typescript@6.0.2 tsc -p tsconfig.build.json",
+    "prepack": "npm run build && node -e \"require('fs').copyFileSync('../../LICENSE', 'LICENSE')\"",
+    "postpack": "node -e \"require('fs').rmSync('LICENSE', { force: true })\""
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

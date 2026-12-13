@@ -175,3 +175,14 @@ jobs:
       - run: npm test
       - name: type check
         run: npx --yes -p typescript@6.0.2 tsc -p .
+      - name: package (what npm would publish; nothing is published)
+        run: |
+          npm pack
+          tar -tzf qala-client-*.tgz | sort > files.txt
+          cat files.txt
+          grep -qx 'package/dist/index.js' files.txt
+          grep -qx 'package/dist/index.d.ts' files.txt
+          grep -qx 'package/LICENSE' files.txt
+          if grep -E '^package/(src|test)/' files.txt; then exit 1; fi
+          mkdir -p /tmp/consumer && tar -xzf qala-client-*.tgz -C /tmp/consumer
+          node --input-type=module -e "const m = await import('/tmp/consumer/package/dist/index.js'); if (typeof m.createClient !== 'function') process.exit(1)"

@@ -23,6 +23,9 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
 // sub.close();
 ```
 
+Install: `npm install @qala/client` once it is published (see [Publishing](#publishing)); until then import
+`sdk/js/src/index.ts` from a checkout.
+
 - The access token is refreshed automatically 30 s before it expires; on a 401 the client refreshes once and retries. If the refresh is rejected too, the session is cleared (`onSession(null)`).
 - If the user has TOTP enabled, `signIn` returns a second-factor challenge instead of a session:
 
@@ -36,6 +39,11 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
 - OAuth: send the browser to `auth.oauthUrl("github", "https://app.example.com/callback")`; on the callback page call `auth.exchangeOAuthCode(new URL(location.href).searchParams.get("qala_code")!)`. `auth.oauthProviders()` lists the enabled providers.
 - Passkeys: `auth.signInWithPasskey()` (no email), `auth.registerPasskey(name?)` for the signed-in user, `auth.passkeys()`, `auth.removePasskey(id)`. They use the browser's WebAuthn; elsewhere pass your own `WebAuthn` object.
 - Sessions: `auth.sessions()` lists the user's open sessions, `auth.revokeSession(id)` ends one.
+- Shaping rows: `from("posts").select("id,title,author:authors(email),comments(body)")` returns related rows
+  through foreign keys (an object for one row, an array for many); on tables that allow aggregates,
+  `select("status,count(),amount.sum()")` groups by the plain columns. Type the rows with `from<Row>()`.
+- Signed links: `storage.createSignedUrl("docs", name, { expiresIn: 600 })` returns an absolute `url` that reads the
+  object without a key until `expiresAt`.
 - Vector search: `from("docs").search("embedding", vector, { k: 5 })`. Plugin endpoints: `qala.fn("name", body)`.
 - Personal data: `exportMyData()` (once a day), `deleteAccount(password, code?)` (permanently deletes the account and its linked rows).
 - Forms: `forms.prepare("contact")` (fetches and solves the challenge when the page opens), `forms.submit("contact", { name, email, message })`.
@@ -45,6 +53,21 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
 
 Development: `npm test` (Node's built-in test runner), type check with `npx -p typescript@6.0.2 tsc -p .`.
 
-- Realtime subscriptions use a `fetch` stream (not `EventSource`, so headers can be sent); after a disconnect they resume from the last event id, and they stop on 4xx errors.
+- Realtime subscriptions use a `fetch` stream (not `EventSource`, so headers can be sent). The server ends each stream
+  after a few minutes and the client reconnects at once; after an error it waits with exponential backoff (at least
+  `Retry-After`). Either way it resumes from the last event ID, so no change is missed; 4xx errors stop it. Options:
+  `events: ["insert"]`, `onStatus` (`connecting`, `open`, `reconnecting`, `closed`), `retryMs`, `maxRetryMs`. The
+  subscription has `lastEventId`, `status` and a `closed` promise. As an async iterator:
 
-Not yet: publishing to npm, MCP helpers.
+  ```ts
+  for await (const e of qala.realtime.changes("notes", { signal })) console.log(e.type, e.pk);
+  ```
+
+## Publishing
+
+`npm pack` builds `dist/` (JavaScript + type declarations) and shows the package; CI checks it on every push.
+Publishing is a manual step: the **sdk-js publish** workflow (Actions tab) defaults to a dry run and needs the
+`NPM_TOKEN` secret, approval in the `npm` environment and a version that is not on npm yet. Nothing is published
+automatically.
+
+Not yet: MCP helpers.
