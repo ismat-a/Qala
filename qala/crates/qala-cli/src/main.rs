@@ -48,6 +48,12 @@ enum Command {
     /// Gizli bilgi denetimi.
     #[command(subcommand)]
     Secrets(SecretsCommand),
+    /// Projenin günlük kullanımı (UTC): Data API, auth ve hız sınırına takılan istekler.
+    Usage {
+        project: i64,
+        #[arg(long, default_value_t = 30)]
+        days: u16,
+    },
     /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
     #[command(subcommand)]
     Db(DbCommand),
@@ -211,6 +217,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Keys(cmd) => keys(cmd).await,
         Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
+        Command::Usage { project, days } => usage(project, days).await,
         Command::MasterKey(cmd) => master_key_command(cmd).await,
         Command::Jobs(cmd) => jobs(cmd).await,
         Command::Doctor => doctor().await,
@@ -549,6 +556,34 @@ async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn usage(project: i64, days: u16) -> anyhow::Result<()> {
+    let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+    let rows = meta()?.usage(id, i32::from(days)).await?;
+    if rows.is_empty() {
+        println!("son {days} günde kayıt yok");
+        return Ok(());
+    }
+    println!(
+        "{:<10}  {:>12}  {:>12}  {:>12}",
+        "gün", "rest", "auth", "429"
+    );
+    let mut i = 0;
+    while i < rows.len() {
+        let day = &rows[i].0;
+        let (mut rest, mut auth, mut limited) = (0, 0, 0);
+        while i < rows.len() && &rows[i].0 == day {
+            match rows[i].1.as_str() {
+                "rest" => rest = rows[i].2,
+                "auth" => auth = rows[i].2,
+                _ => limited = rows[i].2,
+            }
+            i += 1;
+        }
+        println!("{day:<10}  {rest:>12}  {auth:>12}  {limited:>12}");
+    }
+    Ok(())
+}
+
 /// Unix saniyesi → `YYYY-MM-DD HH:MM` (UTC).
 fn utc(secs: Option<i64>) -> String {
     let Some(secs) = secs else {
@@ -659,14 +694,19 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         },
     ));
     let hashes = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let auth = Arc::new(Auth::new(
-        meta.clone(),
-        master.clone(),
-        registry.clone(),
-        hashes,
-    )?);
+    let rps = match std::env::var("QALA_PROJECT_RPS") {
+        Ok(v) => v
+            .parse::<u32>()
+            .context("QALA_PROJECT_RPS bir sayı olmalı (0: sınır yok)")?,
+        Err(_) => qala_auth::DEFAULT_PROJECT_RPS,
+    };
+    let auth = Arc::new(
+        Auth::new(meta.clone(), master.clone(), registry.clone(), hashes)?
+            .with_project_rate(rps, rps.saturating_mul(2)),
+    );
 
-    // API anahtarı kullanım zamanları bellekte toplanır, birkaç saniyede bir topluca yazılır.
+    // API anahtarı kullanım zamanları ve proje kullanım sayaçları bellekte toplanır,
+    // birkaç saniyede bir topluca yazılır.
     {
         let auth = auth.clone();
         tokio::spawn(async move {
@@ -675,6 +715,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
                 tick.tick().await;
                 if let Err(e) = auth.flush_key_usage().await {
                     tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
+                }
+                if let Err(e) = auth.flush_usage().await {
+                    tracing::warn!(error = %e, "kullanım sayaçları yazılamadı");
                 }
             }
         });
@@ -715,6 +758,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             if let Err(e) = meta.delete_expired_refresh_tokens(10_000).await {
                 tracing::warn!(error = %e, "süresi dolan refresh token'lar silinemedi");
             }
+            if let Err(e) = meta.delete_expired_idempotency(10_000).await {
+                tracing::warn!(error = %e, "eski idempotency kayıtları silinemedi");
+            }
         }
     });
 
@@ -723,10 +769,17 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("{listen} dinlenemedi"))?;
     tracing::info!(%listen, "qala dinliyor");
-    qala_server::serve(listener, auth, origins, async {
+    qala_server::serve(listener, auth.clone(), origins, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    // Kapanırken bellekte kalan sayaçlar kaybolmasın.
+    if let Err(e) = auth.flush_usage().await {
+        tracing::warn!(error = %e, "kullanım sayaçları yazılamadı");
+    }
+    if let Err(e) = auth.flush_key_usage().await {
+        tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
+    }
     let _ = stop_jobs.send(true);
     if let Some(jobs) = jobs {
         let _ = jobs.await;

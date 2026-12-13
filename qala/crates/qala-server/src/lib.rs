@@ -8,14 +8,14 @@ use axum::body::Bytes;
 use axum::extract::Request;
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 pub use axum::http::HeaderValue;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use qala_auth::{Auth, Jwks, Session, SessionView, UserInfo, VerifiedKey};
-use qala_db::Ctx;
+use qala_auth::{Auth, Jwks, Metric, Session, SessionView, UserInfo, VerifiedKey};
 use qala_db::rest::{self, Select};
+use qala_db::{Anon, Authed, Ctx, Idempotency, Service};
 use qala_types::{ApiError, ProjectId, RequestId};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -136,6 +136,12 @@ fn cors(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -> CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             HeaderName::from_static("apikey"),
+            HeaderName::from_static(IDEMPOTENCY_KEY),
+        ])
+        .expose_headers([
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static(IDEMPOTENT_REPLAY),
+            header::RETRY_AFTER,
         ])
 }
 
@@ -227,13 +233,14 @@ impl IntoResponse for HttpError {
 
 type ApiResult<T> = Result<T, HttpError>;
 
-/// Yoldaki proje ve `apikey` başlığı. Her proje ucunun ilk adımı.
+/// Yoldaki proje ve `apikey` başlığı. Auth uçlarının ilk adımı (kullanım sayacına `auth` yazar).
 async fn project(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<ProjectId> {
-    Ok(project_key(auth, id, headers).await?.project)
+    let project = verified_key(auth, id, headers).await?.project;
+    auth.record_usage(project, Metric::Auth);
+    Ok(project)
 }
 
-/// `project` ile aynı, doğrulanan anahtarı da döner (Data API rol seçimi için).
-async fn project_key(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<VerifiedKey> {
+async fn verified_key(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<VerifiedKey> {
     let project = ProjectId::new(id).ok_or(ApiError::NotFound)?;
     let key = headers
         .get("apikey")
@@ -242,31 +249,138 @@ async fn project_key(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<Ver
     Ok(auth.check_api_key(project, key).await?)
 }
 
-/// Data API bağlamı: Bearer token varsa oturumlu kullanıcı (`user` rolü, gizli anahtarla
+/// Data API'nin ilk adımı: anahtar, proje hız sınırı (429), kullanım sayacı.
+async fn rest_key(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<VerifiedKey> {
+    let key = verified_key(auth, id, headers).await?;
+    auth.admit_rest(key.project)?;
+    Ok(key)
+}
+
+/// Data API'yi çağıran. Bearer token varsa oturumlu kullanıcı (`user` rolü, gizli anahtarla
 /// gelse de: istemci adına çalışan sunucu kullanıcının yetkisini aşmamalı); token yoksa
 /// gizli (`sk`) anahtar `service` rolü (RLS atlanır), yayımlanabilir anahtar `anon`.
 /// Geçersiz token anon'a düşmez, 401 alır.
-macro_rules! with_ctx {
-    ($auth:expr, $key:expr, $headers:expr, |$ctx:ident| $body:expr) => {{
-        let project = $key.project;
-        match (bearer($headers)?, $key.service()) {
-            (Some(t), _) => {
-                let $ctx = $auth
-                    .authenticate(project, t)
+enum Caller {
+    User(Ctx<Authed>),
+    Service(Ctx<Service>),
+    Anon(Ctx<Anon>),
+}
+
+impl Caller {
+    async fn resolve(auth: &Auth, key: &VerifiedKey, headers: &HeaderMap) -> ApiResult<Self> {
+        let rid = current_request_id();
+        Ok(match (bearer(headers)?, key.service()) {
+            (Some(t), _) => Self::User(
+                auth.authenticate(key.project, t)
                     .await?
-                    .with_request_id(current_request_id());
-                $body
-            }
+                    .with_request_id(rid),
+            ),
             (None, Some(svc)) => {
-                let $ctx = Ctx::service(project, svc)?.with_request_id(current_request_id());
-                $body
+                Self::Service(Ctx::service(key.project, svc)?.with_request_id(rid))
             }
-            (None, None) => {
-                let $ctx = Ctx::anon(project).with_request_id(current_request_id());
-                $body
-            }
+            (None, None) => Self::Anon(Ctx::anon(key.project).with_request_id(rid)),
+        })
+    }
+
+    /// Idempotency kayıtlarının sahibi: kullanıcı, yoksa anahtar.
+    fn principal(&self, key: &VerifiedKey) -> String {
+        match self {
+            Self::User(ctx) => format!("u:{}", ctx.user()),
+            _ => format!("k:{}", key.id),
         }
-    }};
+    }
+}
+
+/// `Caller`'ın bağlamıyla gövdeyi çalıştırır (bağlam türleri farklı olduğu için makro).
+macro_rules! with_caller {
+    ($caller:expr, |$ctx:ident| $body:expr) => {
+        match $caller {
+            Caller::User($ctx) => $body,
+            Caller::Service($ctx) => $body,
+            Caller::Anon($ctx) => $body,
+        }
+    };
+}
+
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+const IDEMPOTENT_REPLAY: &str = "idempotent-replay";
+
+/// Yazma isteğini `Idempotency-Key` başlığına göre bir kez çalıştırır (Y16). Başlık yoksa doğrudan
+/// çalışır. Aynı anahtar + aynı istek: önceki başarılı yanıt `Idempotent-Replay: true` ile döner;
+/// farklı istek: 422; ilk istek sürüyorsa: 409. Hata yanıtları saklanmaz, aynı anahtarla yeniden
+/// denenebilir. Kayıtlar 24 saat tutulur.
+async fn idempotent(
+    auth: &Auth,
+    project: ProjectId,
+    principal: &str,
+    req: (&Method, &Uri, &HeaderMap, &[u8]),
+    run: impl Future<Output = ApiResult<(StatusCode, String)>>,
+) -> ApiResult<Response> {
+    let (method, uri, headers, body) = req;
+    let Some(raw) = headers.get(IDEMPOTENCY_KEY) else {
+        let (status, out) = run.await?;
+        return Ok(json_text(status, out));
+    };
+    let key = raw
+        .to_str()
+        .ok()
+        .filter(|k| (1..=255).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or(ApiError::InvalidInput(
+            "Idempotency-Key 1-255 görünür ASCII karakter olmalı".into(),
+        ))?;
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in [
+        method.as_str().as_bytes(),
+        uri.path().as_bytes(),
+        uri.query().unwrap_or("").as_bytes(),
+    ] {
+        h.update(&(part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    h.update(body);
+    let fingerprint = h.finish();
+    let meta = auth.meta();
+    match meta
+        .idempotency_begin(project, principal, key, fingerprint.as_ref())
+        .await?
+    {
+        Idempotency::Begun => {}
+        Idempotency::Done { status, body } => {
+            let status = u16::try_from(status)
+                .ok()
+                .and_then(|s| StatusCode::from_u16(s).ok())
+                .ok_or(ApiError::internal("idempotency durum kodu bozuk"))?;
+            let mut res = json_text(status, body);
+            res.headers_mut()
+                .insert(IDEMPOTENT_REPLAY, HeaderValue::from_static("true"));
+            return Ok(res);
+        }
+        Idempotency::Mismatch => {
+            return Err(ApiError::Unprocessable(
+                "Idempotency-Key başka bir istekle kullanılmış".into(),
+            )
+            .into());
+        }
+        Idempotency::InFlight => return Err(ApiError::Conflict.into()),
+    }
+    match run.await {
+        Ok((status, out)) => {
+            if let Err(e) = meta
+                .idempotency_finish(project, principal, key, status.as_u16() as i16, &out)
+                .await
+            {
+                // İstek işlendi; kayıt yazılamadı. Yanıt yine döner, tekrar 60 sn sonra yeniden işlenebilir.
+                tracing::warn!(error = %e, "idempotency yanıtı yazılamadı");
+            }
+            Ok(json_text(status, out))
+        }
+        Err(e) => {
+            if let Err(err) = meta.idempotency_abort(project, principal, key).await {
+                tracing::warn!(error = %err, "idempotency kaydı silinemedi");
+            }
+            Err(e)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -477,73 +591,91 @@ fn json_text(status: StatusCode, body: String) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-/// Bağlamı `with_ctx!` seçer.
 async fn rest_select(
     State(auth): State<Arc<Auth>>,
     Path((id, table)): Path<(i64, String)>,
     Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let key = project_key(&auth, id, &headers).await?;
+    let key = rest_key(&auth, id, &headers).await?;
     let q = Select::from_query(params)?;
     let pool = auth.registry().get(key.project).await?;
-    let rows = with_ctx!(auth, key, &headers, |ctx| rest::select(
-        &pool, &ctx, &table, &q
-    )
-    .await?);
+    let caller = Caller::resolve(&auth, &key, &headers).await?;
+    let rows = with_caller!(caller, |ctx| rest::select(&pool, &ctx, &table, &q).await?);
     Ok(json_text(StatusCode::OK, rows))
+}
+
+fn json_object(body: &Bytes) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::InvalidInput("gövde JSON nesnesi olmalı".into()).into())
 }
 
 async fn rest_insert(
     State(auth): State<Arc<Auth>>,
     Path((id, table)): Path<(i64, String)>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let key = project_key(&auth, id, &headers).await?;
-    let row: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::InvalidInput("gövde JSON nesnesi olmalı".into()))?;
+    let key = rest_key(&auth, id, &headers).await?;
+    let row = json_object(&body)?;
     let pool = auth.registry().get(key.project).await?;
-    let out = with_ctx!(auth, key, &headers, |ctx| rest::insert(
-        &pool, &ctx, &table, &row
-    )
-    .await?);
-    Ok(json_text(StatusCode::CREATED, out))
+    let caller = Caller::resolve(&auth, &key, &headers).await?;
+    let principal = caller.principal(&key);
+    let req = (&method, &uri, &headers, &body[..]);
+    idempotent(&auth, key.project, &principal, req, async {
+        let out = with_caller!(caller, |ctx| rest::insert(&pool, &ctx, &table, &row)
+            .await?);
+        Ok((StatusCode::CREATED, out))
+    })
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rest_update(
     State(auth): State<Arc<Auth>>,
     Path((id, table)): Path<(i64, String)>,
     Query(params): Query<Vec<(String, String)>>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let key = project_key(&auth, id, &headers).await?;
+    let key = rest_key(&auth, id, &headers).await?;
     let q = Select::from_query(params)?;
-    let row: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::InvalidInput("gövde JSON nesnesi olmalı".into()))?;
+    let row = json_object(&body)?;
     let pool = auth.registry().get(key.project).await?;
-    let out = with_ctx!(auth, key, &headers, |ctx| rest::update(
-        &pool, &ctx, &table, &q, &row
-    )
-    .await?);
-    Ok(json_text(StatusCode::OK, out))
+    let caller = Caller::resolve(&auth, &key, &headers).await?;
+    let principal = caller.principal(&key);
+    let req = (&method, &uri, &headers, &body[..]);
+    idempotent(&auth, key.project, &principal, req, async {
+        let out = with_caller!(caller, |ctx| rest::update(&pool, &ctx, &table, &q, &row)
+            .await?);
+        Ok((StatusCode::OK, out))
+    })
+    .await
 }
 
 async fn rest_delete(
     State(auth): State<Arc<Auth>>,
     Path((id, table)): Path<(i64, String)>,
     Query(params): Query<Vec<(String, String)>>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let key = project_key(&auth, id, &headers).await?;
+    let key = rest_key(&auth, id, &headers).await?;
     let q = Select::from_query(params)?;
     let pool = auth.registry().get(key.project).await?;
-    let out = with_ctx!(auth, key, &headers, |ctx| rest::delete(
-        &pool, &ctx, &table, &q
-    )
-    .await?);
-    Ok(json_text(StatusCode::OK, out))
+    let caller = Caller::resolve(&auth, &key, &headers).await?;
+    let principal = caller.principal(&key);
+    let req = (&method, &uri, &headers, &[][..]);
+    idempotent(&auth, key.project, &principal, req, async {
+        let out = with_caller!(caller, |ctx| rest::delete(&pool, &ctx, &table, &q).await?);
+        Ok((StatusCode::OK, out))
+    })
+    .await
 }
 
 #[cfg(test)]

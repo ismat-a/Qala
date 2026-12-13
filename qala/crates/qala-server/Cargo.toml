@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

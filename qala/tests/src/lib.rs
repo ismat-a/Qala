@@ -27,3 +27,5 @@ mod restricted;
 mod support;
 #[cfg(test)]
 mod tenant_pool;
+#[cfg(test)]
+mod usage;

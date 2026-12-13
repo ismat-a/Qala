@@ -123,7 +123,13 @@ qala/
   `keys list`, `keys revoke --id`, `last_used_at` bellekte toplanıp 5 sn'de bir topluca yazılır, `qala secrets scan`
   (CI adımı). Tenant migration 2: `service` rolüne `public`'te varsayılan DML yetkisi. Test: `tests/src/keys.rs`.
   Kalan: anahtar başına kapsam (yalnızca belirli tablolar), konsoldan yönetim
+- [x] Kullanım ve tekrar güvenliği (2026-12-13, Y15 / Y16): meta 0010 `usage_daily` (gün / metrik sayaçları bellekte
+  toplanır, 5 sn'de bir eklenir, kapanışta da yazılır; `qala usage`), proje başına token bucket (`QALA_PROJECT_RPS`,
+  `429` + `Retry-After`, ayrıca `rate_limited` sayacı), `Idempotency-Key` (meta `idempotency_keys`: proje + kullanıcı
+  veya anahtar + anahtar; parmak izi yöntem + yol + sorgu + gövde SHA-256; tekrar `Idempotent-Replay`, farklı istek 422,
+  süren 409, 60 sn kira, 24 saat sonra süpürülür, hatalar saklanmaz). Data API çağıranı tek yerde (`Caller`).
+  Test: `tests/src/usage.rs`. Kalan: çok kopyada paylaşılan hız sınırı (şimdilik süreç başına), plan / kota
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
-- [~] qala-server: `ApiError` yanıtı ve CORS var; kalan `RequestId` katmanı (istek başında), trace (istek zaman aşımı 30 sn yapıldı)
-- [ ] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor (rate limit aşaması)
+- [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
+- [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu
 - [ ] Yeni crate'ler (`qala-query`, `qala-settings`, `qala-doctor` …) ilk kodlarıyla birlikte eklenir (`qala-jobs` eklendi)

@@ -8,6 +8,8 @@ Durum: ilk kullanılabilir dilim.
 - **Proje yaşam döngüsü:** kurulum ve silme outbox'tan (`pending_ops`) çalışır: `qala serve` işçiyi çalıştırır (`QALA_ADMIN_URL` verilmişse), başarısız iş geri çekilmeyle yeniden denenir, hakkı biten dead-letter'a düşer. `qala project delete <id>` geri dönüşüm kutusuna taşır (7 gün, API 410), `qala project restore <id>` geri alır, `--now` hemen siler.
 - **Sürüm yükseltme:** sürümlü tenant migration'ları (`migrations/tenant`) sunucunun işçisi tarafından geride kalan projelere arka planda uygulanır (proje bu sırada kısa süre `warming`, 503); `qala project upgrade <id>` elle çalıştırır.
 - **API anahtarları:** `pk` (yayımlanabilir, istemcide durur; `anon` / `user` rolü) ve `sk` (gizli, yalnızca sunucuda; `service` rolü, RLS'yi atlar). Biçim `qala_<pk|sk>_v1_<proje>_<rastgele>_<crc32>`: sızıntı tarayıcıları tanır, bozuk anahtar veritabanına gitmeden reddedilir. İsteğe bağlı süre sonu, örtüşmeli rotasyon, `last_used_at` (birkaç saniyede bir toplu yazılır), `qala secrets scan` (CI'da da çalışır).
+- **Yazmalarda tekrar güvenliği:** `POST` / `PATCH` / `DELETE` isteğine `Idempotency-Key` başlığı verilirse aynı istek 24 saat içinde bir kez işlenir; tekrarı önceki yanıtı `Idempotent-Replay: true` ile döner, aynı anahtarla farklı istek `422`, ilki sürerken `409`. Hata yanıtları saklanmaz.
+- **Kullanım ve hız sınırı:** proje başına günlük sayaçlar (`qala usage <id>`), Data API'de proje başına saniyede istek sınırı (`QALA_PROJECT_RPS`, varsayılan 200; aşan `429` + `Retry-After`).
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 
@@ -29,6 +31,7 @@ qala keys list 1                   # tür, durum, son kullanım, bitiş (değerl
 qala keys rotate qala_sk_v1_1_... --overlap-hours 2   # yeni anahtar; eskisi 2 saat daha geçerli
 qala keys revoke qala_pk_v1_1_...  # veya --id <kimlik>; çalışan sunucu en geç 60 sn içinde reddeder
 qala secrets scan .                # dosyalarda anahtar arar; sk bulursa çıkış kodu 1
+qala usage 1                       # son 30 günün istek sayıları
 qala serve                         # 127.0.0.1:8080
 qala master-key status             # hangi ana anahtar sürümü kaç sırrı sarıyor (rotasyon: docs/deploy.md)
 ```
@@ -44,7 +47,7 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 | `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
 | `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`; Bearer varsa `user` rolü, yoksa `sk` anahtarı `service` (RLS atlanır), `pk` anahtarı `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
-| `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır |
+| `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır. İsteğe bağlı `Idempotency-Key` |
 
 API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
 

@@ -1222,6 +1222,7 @@ dependencies = [
  "qala-auth",
  "qala-db",
  "qala-types",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
