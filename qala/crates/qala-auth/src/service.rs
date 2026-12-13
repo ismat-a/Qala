@@ -26,10 +26,13 @@ use crate::password::{Hasher, Password};
 use crate::refresh::{self, REFRESH_TTL_SECS};
 use crate::usage::{Metric, Usage};
 
+mod cluster;
 mod mfa;
 mod passkey;
 mod privacy;
 
+pub use cluster::ClusterEvent;
+use cluster::{Limit, Settle};
 pub use mfa::{
     LoginResult, MFA_CHALLENGE_ATTEMPTS, MFA_CHALLENGE_TTL_SECS, MfaRequired, MfaStatus,
     TotpEnrollment,
@@ -142,6 +145,8 @@ pub struct Auth {
     refresh_grace: Duration,
     project_rate: ProjectRate,
     usage: Usage,
+    /// Deneme sayaçları meta'da, tüm düğümlerde ortak (`with_shared_limits`).
+    shared_limits: bool,
 }
 
 /// Data API'de proje başına saniyede istek (süreç başına); patlama payı iki katı.
@@ -173,6 +178,7 @@ impl Auth {
             refresh_grace: REFRESH_GRACE,
             project_rate: ProjectRate::new(DEFAULT_PROJECT_RPS, 2 * DEFAULT_PROJECT_RPS),
             usage: Usage::default(),
+            shared_limits: false,
         })
     }
 
@@ -409,17 +415,18 @@ impl Auth {
             .hash(Password::parse_with(new, &[user.email.as_str()])?)
             .await?;
         // Girişle aynı sayaç: çalınmış access token parola denemesine sınırsız kapı açmaz.
-        if let Err(retry_after_secs) = self.limiter.attempt(project, &user.email) {
-            return Err(AuthError::TooManyAttempts { retry_after_secs });
-        }
+        self.limit_attempt(Limit::Login, project, &user.email)
+            .await?;
         let r = self
             .write_password(project, user.id, &user.email, current, new_hash)
             .await;
-        match &r {
-            Ok(_) => self.limiter.succeed(project, &user.email),
-            Err(AuthError::InvalidCredentials) => {}
-            Err(_) => self.limiter.refund(project, &user.email),
-        }
+        let settle = match &r {
+            Ok(_) => Settle::Success,
+            Err(AuthError::InvalidCredentials) => Settle::Counted,
+            Err(_) => Settle::Refund,
+        };
+        self.limit_settle(Limit::Login, project, &user.email, settle)
+            .await;
         let tv = r?;
         let id = *user.id.as_uuid();
         let below = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?;
@@ -464,6 +471,8 @@ impl Auth {
             // Commit olmuş, yanıtı kaybolmuş olabilir: sonraki doğrulama sürümü DB'den okur.
             self.token_versions.remove(&(project, id));
         }
+        // Diğer düğümler önbellekteki eski sürümü bıraksın.
+        self.announce_token_version(project, id).await;
         // NULL: arada parola başka istekle değişti.
         let tv = written?.ok_or(AuthError::InvalidCredentials)?;
         let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
@@ -512,16 +521,16 @@ impl Auth {
         let email = parse_email(email).map_err(|_| AuthError::InvalidCredentials)?;
         let password = Password::for_login(password).map_err(|_| AuthError::InvalidCredentials)?;
         // Hak doğrulamadan önce düşülür: paralel denemeler sınırı aşamaz.
-        if let Err(retry_after_secs) = self.limiter.attempt(project, email) {
-            return Err(AuthError::TooManyAttempts { retry_after_secs });
-        }
+        self.limit_attempt(Limit::Login, project, email).await?;
         let r = self.try_login(project, email, password).await;
-        match &r {
-            Ok(_) => self.limiter.succeed(project, email),
-            Err(AuthError::InvalidCredentials) => {}
+        let settle = match &r {
+            Ok(_) => Settle::Success,
+            Err(AuthError::InvalidCredentials) => Settle::Counted,
             // Altyapı hatası (veritabanı, kuyruk) deneme sayılmaz.
-            Err(_) => self.limiter.refund(project, email),
-        }
+            Err(_) => Settle::Refund,
+        };
+        self.limit_settle(Limit::Login, project, email, settle)
+            .await;
         r
     }
 
@@ -729,6 +738,7 @@ impl Auth {
             // Commit olmuş, yanıtı kaybolmuş olabilir: sonraki doğrulama sürümü DB'den okur.
             self.token_versions.remove(&(project, user));
         }
+        self.announce_token_version(project, user).await;
         r
     }
 

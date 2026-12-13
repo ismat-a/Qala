@@ -17,8 +17,8 @@ const MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug)]
 pub struct LoginLimiter {
-    max: u32,
-    window: Duration,
+    pub(crate) max: u32,
+    pub(crate) window: Duration,
     cap: usize,
     seen: DashMap<(ProjectId, String), (u32, Instant)>,
 }
@@ -148,11 +148,13 @@ mod tests {
 }
 
 /// Proje başına istek kovası (token bucket): saniyede `rate` jeton dolar, en çok `burst` birikir.
-// shortcut: süreç içi; çok kopyalı çalışınca sınır kopya başına işler (toplam = kopya × rate).
+/// Süreç içidir; çok düğümde her düğüm sınırı canlı düğüm sayısına böler (`set_nodes`), böylece
+/// toplam yaklaşık `rate` kalır (yük dengeleyici istekleri eşit dağıttıkça).
 #[derive(Debug)]
 pub struct ProjectRate {
     rate: f64,
     burst: f64,
+    nodes: std::sync::atomic::AtomicU32,
     buckets: DashMap<ProjectId, (f64, Instant)>,
 }
 
@@ -162,8 +164,15 @@ impl ProjectRate {
         Self {
             rate: f64::from(rate),
             burst: f64::from(burst.max(rate).max(1)),
+            nodes: std::sync::atomic::AtomicU32::new(1),
             buckets: DashMap::new(),
         }
+    }
+
+    /// Canlı düğüm sayısı (en az 1).
+    pub fn set_nodes(&self, n: u32) {
+        self.nodes
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Bir jeton harcar; kova boşsa bir jetonun dolmasına kalan saniye (en az 1).
@@ -171,13 +180,15 @@ impl ProjectRate {
         if self.rate <= 0.0 {
             return Ok(());
         }
+        let n = f64::from(self.nodes.load(std::sync::atomic::Ordering::Relaxed).max(1));
+        let (rate, burst) = (self.rate / n, (self.burst / n).max(1.0));
         let now = Instant::now();
-        let mut e = self.buckets.entry(project).or_insert((self.burst, now));
+        let mut e = self.buckets.entry(project).or_insert((burst, now));
         let (tokens, last) = *e;
-        let tokens = (tokens + now.duration_since(last).as_secs_f64() * self.rate).min(self.burst);
+        let tokens = (tokens + now.duration_since(last).as_secs_f64() * rate).min(burst);
         if tokens < 1.0 {
             *e = (tokens, now);
-            let wait = ((1.0 - tokens) / self.rate).ceil().max(1.0);
+            let wait = ((1.0 - tokens) / rate).ceil().max(1.0);
             return Err(wait as u32);
         }
         *e = (tokens - 1.0, now);
@@ -198,6 +209,11 @@ mod rate_tests {
         }
         assert_eq!(r.take(a), Err(1));
         assert!(r.take(b).is_ok());
+        // İki düğümde her biri yarısını verir (4/2 = 2 hak).
+        let r = ProjectRate::new(4, 4);
+        r.set_nodes(2);
+        assert!(r.take(a).is_ok() && r.take(a).is_ok());
+        assert!(r.take(a).is_err());
         assert!(ProjectRate::new(0, 0).take(a).is_ok());
     }
 }
