@@ -51,7 +51,14 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_DB_BUDGET` | Connections all projects may use at once (default 40, 2 to 10000). Leave room in PostgreSQL's `max_connections` for the meta pool, LISTEN and admin sessions. A value out of range stops the server instead of being clamped |
 | `QALA_POOL_CONNECTIONS` | Connections one project pool may open (default 5, 1 to 100, not more than `QALA_DB_BUDGET`). Open pools are capped at budget ÷ this |
 | `QALA_PROJECT_RPS` | Data API requests per second per project, per process (default 200, burst allowance twice that; `0`: no limit). Requests over the limit get `429` + `Retry-After` |
-| `QALA_STORAGE_DIR` | Directory for Storage files (`<dir>/<project>/<object id>`). If unset, the Storage endpoints are off (`404`). Meant for a single node: multiple replicas must see the same directory (shared disk). Back it up together with the database |
+| `QALA_STORAGE_DIR` | Directory for Storage files (`<dir>/<project>/<object id>`). If neither this nor `QALA_S3_ENDPOINT` is set, the Storage endpoints are off (`404`). Meant for a single node: multiple replicas must see the same directory (shared disk). Back it up together with the database |
+| `QALA_S3_ENDPOINT` | Keeps Storage files in an S3-compatible bucket instead (AWS S3, MinIO, Cloudflare R2, Backblaze B2...): `https://s3.eu-central-1.amazonaws.com`, `http://minio:9000`. Every replica can serve every file. Cannot be combined with `QALA_STORAGE_DIR`. Requests are signed with SigV4 over TLS (rustls) |
+| `QALA_S3_BUCKET` | The bucket (must exist). Required with `QALA_S3_ENDPOINT` |
+| `QALA_S3_ACCESS_KEY_ID`, `QALA_S3_SECRET_ACCESS_KEY` | Credentials; required. Give them only the bucket's object permissions (`GetObject`, `PutObject`, `DeleteObject`, `ListBucket`) |
+| `QALA_S3_REGION` | Default `us-east-1` (MinIO and most compatible servers accept it) |
+| `QALA_S3_PREFIX` | Optional key prefix, so one bucket can hold several installations (`qala/` → `qala/<project>/<object id>`) |
+| `QALA_S3_PATH_STYLE` | `true` (default): `endpoint/bucket/key`, which compatible servers expect; `false`: `bucket.endpoint/key` (AWS virtual-hosted style) |
+| `QALA_STORAGE_TMP` | With S3: where uploads are staged before they are sent (size limit, hash, virus scan); default the system temporary directory. Needs room for the uploads in flight |
 | `QALA_PUBLIC_URL` | The server's externally visible root (`https://api.example.com`, no path). The OAuth callback URL is built from it; if unset, the OAuth endpoints are off (`404`). Details: [oauth.md](oauth.md) |
 | `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhooks may also go to http and to local / private network addresses. **Development only**: in production (`QALA_ENV=production`) the server will not start. The webhook worker runs in every `qala serve` process; outbound https traffic must be allowed |
 | `QALA_STORAGE_MAX_BYTES` | Upper limit for a single file (default 50 MiB); if the bucket's `max_bytes` is smaller, that applies. The request timeout is 30 s, so large files may be cut off on slow connections |
@@ -166,7 +173,7 @@ qala master-key status                                 # "version 1: 0 secrets (
 - The IP limit (password / token endpoints, 30 per minute per project and IP) is in-process. The client IP is
   read from `X-Forwarded-For` only when the proxy is on the same machine (loopback) or listed in `QALA_TRUSTED_PROXIES`. Caddy adds it itself;
   nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, otherwise everyone counts as one IP.
-- Backups: `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same `QALA_STORAGE_DIR` as the server.
+- Backups: `qala backup create` per project (see [backup.md](backup.md)); for the meta database, `pg_dump` (its version must match the server) and the master key file (including old versions from rotation, if the backup predates it). For Storage files to be included in the backup, give the CLI the same storage settings as the server (`QALA_STORAGE_DIR` or `QALA_S3_*`).
 - Sign-out is announced to the other nodes over the cluster channel and takes effect at once; the 15 s refresh of the in-process `tv` cache is only a fallback for when that channel is down.
 - After installing a new binary, run `qala migrate` first (without the new meta columns, browser calls are rejected).
 - A new Qala version may add tenant objects (e.g. `auth.*` functions). After installing the new binary, run

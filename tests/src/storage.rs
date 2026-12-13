@@ -240,7 +240,64 @@ async fn storage_follows_rls_and_limits() {
             .count()
     };
     assert_eq!(files(dir.clone()), 2);
-    assert_eq!(files(dir.join(".tmp")), 0);
+    assert_eq!(files(st.storage_dir.join(".tmp")), 0);
+
+    // Signed link: only someone who can read the object can make one; it works without a key,
+    // only for that object, and not after the object is deleted.
+    let url_of = format!("/p/{n}/v1/storage-url/docs/{alice_id}/note.txt");
+    let r = req(app, "POST", &url_of, &pk, Some(&bob), None, vec![]).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    for bad in [
+        json!({"expires_in": 0}),
+        json!({"expires_in": 999_999_999}),
+        json!({"x": 1}),
+    ] {
+        let r = req(
+            app,
+            "POST",
+            &url_of,
+            &pk,
+            Some(&alice),
+            None,
+            bad.to_string().into_bytes(),
+        )
+        .await;
+        assert!(r.status().is_client_error(), "{bad}");
+    }
+    let r = req(
+        app,
+        "POST",
+        &url_of,
+        &pk,
+        Some(&alice),
+        Some("application/json"),
+        json!({"expires_in": 60}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let link = json(r).await["url"].as_str().unwrap().to_owned();
+    assert!(link.starts_with(&url_of), "{link}");
+    let get = |uri: String| async move {
+        app.clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    let r = get(link.clone()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(bytes(r).await, b"hello");
+    let other = link.replace("note.txt", "other.txt");
+    assert_eq!(get(other).await.status(), StatusCode::FORBIDDEN);
+    let tampered = format!("{}A", link.trim_end_matches('A'));
+    let tampered = if tampered == link {
+        format!("{link}B")
+    } else {
+        tampered
+    };
+    assert_eq!(get(tampered).await.status(), StatusCode::FORBIDDEN);
+    let other_project = link.replacen(&format!("/p/{n}/"), &format!("/p/{}/", n + 1000), 1);
+    assert_eq!(get(other_project).await.status(), StatusCode::FORBIDDEN);
 
     // Delete: others cannot (404), the owner can, and the file leaves the disk.
     let r = req(app, "DELETE", &own, &pk, Some(&bob), None, vec![]).await;
@@ -250,5 +307,6 @@ async fn storage_follows_rls_and_limits() {
     let r = req(app, "GET", &own, &pk, Some(&alice), None, vec![]).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(files(dir), 1);
+    assert_eq!(get(link).await.status(), StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(&st.storage_dir);
 }

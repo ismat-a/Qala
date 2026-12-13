@@ -105,7 +105,12 @@ async fn backup_restores_into_new_project() {
 
     let b = st
         .prov
-        .backup(src, &out, Some(&storage), true)
+        .backup(
+            src,
+            &out,
+            Some(&qala_storage::Blobs::Disk(storage.clone())),
+            true,
+        )
         .await
         .unwrap();
     assert!(b.missing_files.is_empty());
@@ -129,7 +134,11 @@ async fn backup_restores_into_new_project() {
     // No second backup into a non-empty directory.
     assert!(st.prov.backup(src, &out, None, false).await.is_err());
 
-    let r = st.prov.restore(&out, dst, Some(&storage)).await.unwrap();
+    let r = st
+        .prov
+        .restore(&out, dst, Some(&qala_storage::Blobs::Disk(storage.clone())))
+        .await
+        .unwrap();
     assert_eq!(r.files, 1);
     let (mut s, mut d) = (st.db(src).await, st.db(dst).await);
     assert_eq!(notes(&mut s).await, notes(&mut d).await);
@@ -173,7 +182,12 @@ async fn backup_restores_into_new_project() {
     assert!(rls);
 
     // The target is no longer empty: a second restore is rejected.
-    assert!(st.prov.restore(&out, dst, Some(&storage)).await.is_err());
+    assert!(
+        st.prov
+            .restore(&out, dst, Some(&qala_storage::Blobs::Disk(storage.clone())))
+            .await
+            .is_err()
+    );
     drop((s, d));
 
     let _ = std::fs::remove_dir_all(&out);
@@ -191,7 +205,12 @@ async fn tampered_backup_is_rejected_without_partial_data() {
     seed(&mut st.db(src).await, &storage, src.get()).await;
     let b = st
         .prov
-        .backup(src, &out, Some(&storage), true)
+        .backup(
+            src,
+            &out,
+            Some(&qala_storage::Blobs::Disk(storage.clone())),
+            true,
+        )
         .await
         .unwrap();
 

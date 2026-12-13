@@ -154,8 +154,17 @@ qala/
   /p/{id}/v1/storage/{bucket}/{name}` and listing. Files on local disk (`QALA_STORAGE_DIR`); the name is not written to
   disk (the object id is); uploads stream to a temporary file (limit + sha256), the record is inserted with the caller's
   role, the file is moved, commit. Downloads get `nosniff`, a `sandbox` CSP, and script types are sent as `attachment`.
-  `qala storage bucket`. Test: `tests/src/storage.rs`. Remaining: S3-compatible storage, signed URLs, orphan file
-  cleanup (after crashes, files of deleted projects), multipart upload for large files, image transforms
+  `qala storage bucket`. Test: `tests/src/storage.rs`. Remaining: orphan file cleanup (after crashes, files of
+  projects purged from the recycle bin), multipart upload for large files, image transforms
+- [x] S3-compatible Storage and signed links (2026-12-13, Phase 5): new crate `qala-storage` (SigV4 signing checked
+  against the AWS example, a small hyper + rustls S3 client: put / get / delete / copy / list, path or virtual-hosted
+  style) and `Blobs` (disk or S3). `QALA_S3_*` settings; uploads are staged in `QALA_STORAGE_TMP`, stored, then
+  recorded (the file is removed if the insert fails). Signed links: `POST /p/{id}/v1/storage-url/{bucket}/{name}`
+  for callers who can read the object, `GET` with `t` / `kid` / `sig` serves the file without a key; HMAC key derived
+  per project from the master key (`MasterKey::mac_key`). Branches copy `storage.objects` and the files
+  (`Provisioner::branch_objects`, not for anonymized copies); backups and restores read and write through `Blobs`;
+  `project delete --now` and drills remove the project's files. CI job `s3` runs the client against MinIO. Tests:
+  `qala-storage` unit tests, `tests/src/storage.rs` (links), `tests/src/branch.rs` (files)
 - [x] Webhooks, first slice (2026-12-13, Phase 6 / Y29): meta 0011 `webhooks` (secret envelope encrypted, covered by
   master key rotation) and the `webhook_deliveries` queue (`SKIP LOCKED` + lease, 8 attempts with 5 s → 3 h backoff, a
   circuit breaker after 20 consecutive failures, replay with the same id, kept for 14 days). `qala-webhooks`: Standard
@@ -189,7 +198,7 @@ qala/
   `REPEATABLE READ READ ONLY`, target in one transaction, binary `COPY` stream, foreign key order, counters advanced,
   event / realtime logs cleared). `--anonymize`: column comment `qala:mask=...` or name guessing; seeded md5 masks,
   `auth.users` email derived from the id, password hash invalidated. `qala project branch`. Test:
-  `tests/src/branch.rs`. Remaining: copying Storage files, expiry for branches, automatic extraction of schemas from
+  `tests/src/branch.rs`. Remaining: expiry for branches, automatic extraction of schemas from
   before 0007
 - [x] Public forms (2026-12-13, Phase 7 / the core of Y19): tenant 0008 `qala.forms`, `form_challenges`,
   `form_submissions`; `form_get`, `form_challenge`, `form_submit` (spends the challenge, verifies `sha256(salt||n)`,
@@ -249,7 +258,7 @@ qala/
   (`with_shared_limits`, on in `serve`); the project rate limit is divided by the number of live nodes (heartbeat every
   10 s). CLI `qala nodes`. Test: `tests/src/cluster.rs`. Deviation from the design: a single-row update per attempt
   (sign-in / second factor only) instead of a quota-leasing `RateStore`; the Data API rate limit is divided by the node
-  count. Remaining: per-node IP limits, shared disk or an S3 backend for Storage, realtime presence
+  count. Remaining: per-node IP limits, realtime presence
 - [x] Vector search (2026-12-13, Phase 7): `qala project vector <id>` installs pgvector into `public` (prints the psql
   line if not a superuser). `POST /rest/{table}/search` with `cosine` / `l2` / `inner_product`, k ≤ 100, Data API
   filters, `max_distance`; column type and dimension are checked against the catalog, RLS applies. Branches and restores

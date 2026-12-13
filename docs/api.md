@@ -53,7 +53,9 @@ each optional feature in more detail.
 | `GET /p/{id}/v1/realtime/{table}?after=n` | `apikey`, optional Bearer → `text/event-stream`; event `id`, `event: insert/update/delete`, `data: {"pk", "record"}`. `record` is the row's current state (no event if it is not visible); delete events go only to `sk` keys. Requires a single-column primary key; the stream closes after 5 min and the client reconnects |
 | `PUT /p/{id}/v1/storage/{bucket}/{name}` | `apikey`, optional Bearer; the body is the file itself, `Content-Type` is stored → `201` record. Same name `409`, over the limit `413`, RLS rejection `403` |
 | `GET /p/{id}/v1/storage/{bucket}/{name}` | The file; `nosniff`, `sandbox` CSP, HTML / SVG / JS served as `attachment`. An object that is not visible returns `404` |
-| `DELETE /p/{id}/v1/storage/{bucket}/{name}` | `204`; the file is deleted from disk too |
+| `DELETE /p/{id}/v1/storage/{bucket}/{name}` | `204`; the stored file is deleted too |
+| `POST /p/{id}/v1/storage-url/{bucket}/{name}` | `apikey`, optional Bearer; body `{"expires_in": seconds}` (optional, default 3600, at most 604800) → `{"url", "expires_at"}`. Only a caller who can read the object gets a link (else `404`). `url` is relative to the server address |
+| `GET /p/{id}/v1/storage-url/{bucket}/{name}?t=&kid=&sig=` | The file, **no key needed**, until `expires_at`. The link names one version of the object: after a delete or a new upload under the name it returns `404`; a wrong or expired signature returns `403`. Rotating the master key ends all links |
 | `GET /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=` | Visible objects `[{id, name, owner, size, content_type, created_at}]`, by name |
 | `POST /p/{id}/mcp` | `apikey`, optional Bearer; JSON-RPC 2.0 (MCP). Requests from a browser (`Origin`) get `403` |
 | `GET /health` · `GET /ready` | No auth; liveness and readiness |

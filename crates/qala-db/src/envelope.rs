@@ -53,6 +53,8 @@ pub struct MasterKey {
     key: LessSafeKey,
     /// SHA-256 digest of the key, to catch the same key loaded under two versions.
     fingerprint: [u8; 32],
+    /// Root for keys derived for other uses ([`MasterKey::mac_key`]); never the key itself.
+    derive_root: [u8; 32],
 }
 
 impl MasterKey {
@@ -61,15 +63,33 @@ impl MasterKey {
         let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
         let mut fingerprint = [0u8; 32];
         fingerprint.copy_from_slice(digest.as_ref());
+        let root = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes),
+            b"qala master key derivation v1",
+        );
+        let mut derive_root = [0u8; 32];
+        derive_root.copy_from_slice(root.as_ref());
         Self {
             id,
             key: aes_key(bytes),
             fingerprint,
+            derive_root,
         }
     }
 
     pub fn id(&self) -> i16 {
         self.id
+    }
+
+    /// An HMAC-SHA256 key for one use (`label`, e.g. `storage-url\n<project>`), derived from
+    /// this master key. Different labels give independent keys; rotating the master key
+    /// changes them all.
+    pub fn mac_key(&self, label: &[u8]) -> ring::hmac::Key {
+        let k = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.derive_root),
+            label,
+        );
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k.as_ref())
     }
 }
 

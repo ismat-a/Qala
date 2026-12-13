@@ -10,8 +10,8 @@ qala backup restore /var/backups/qala/42-2026-12-13 --as-project shop-restored
 qala backup drill 42          # backup + restore into a temporary project + timings, then deleted
 ```
 
-For Storage files, set the `QALA_STORAGE_DIR` environment variable to the same value as the server's Storage
-directory. If it is not set, only the object records are backed up.
+For Storage files, give the CLI the same storage settings as the server (`QALA_STORAGE_DIR`, or the `QALA_S3_*`
+variables for an S3 bucket). If neither is set, only the object records are backed up.
 
 ## What is included
 

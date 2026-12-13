@@ -7,7 +7,8 @@
 //! copy (joins across tables keep working), and it cannot be reversed without the seed.
 //!
 //! Scope: tables in the `public` schema, `auth.users` and `storage.buckets`. Storage objects
-//! (files) and sessions are not copied.
+//! and their files are copied separately with [`Provisioner::branch_objects`] (not for anonymized
+//! copies: a file cannot be masked). Sessions are not copied.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,6 +89,14 @@ impl Mask {
         };
         format!("(CASE WHEN {v} IS NULL THEN NULL ELSE ({masked})::{ty} END)")
     }
+}
+
+/// Result of [`Provisioner::branch_objects`].
+#[derive(Debug, Clone)]
+pub struct CopiedObjects {
+    pub rows: u64,
+    /// Objects with a record but no file; their records were not copied.
+    pub missing: Vec<uuid::Uuid>,
 }
 
 /// Copy settings.
@@ -188,6 +197,89 @@ impl Provisioner {
                 .await?;
         }
         self.copy_data(src, dst, opts).await
+    }
+
+    /// Copies Storage object records and their files from `src` to `dst` (after
+    /// [`Provisioner::branch_into`]). Files are copied first (server-side for S3), then the
+    /// records in one transaction from the same snapshot; an object whose file is missing is
+    /// skipped and returned.
+    pub async fn branch_objects(
+        &self,
+        src: ProjectId,
+        dst: ProjectId,
+        blobs: &qala_storage::Blobs,
+    ) -> Result<CopiedObjects, TenantError> {
+        self.require_active(src).await?;
+        self.require_active(dst).await?;
+        self.grant_service(&[src, dst]).await?;
+        let (sp, dp) = (
+            ProjectRoles::for_project(src),
+            ProjectRoles::for_project(dst),
+        );
+        let da = AdminRoles::for_project(dst);
+        let mut s = self.project_conn(src).await?;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL ROLE {}",
+            sp.service()
+        )))
+        .execute(&mut s)
+        .await?;
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM storage.objects ORDER BY id")
+            .fetch_all(&mut s)
+            .await?;
+        let mut missing = Vec::new();
+        for id in &ids {
+            let r = blobs
+                .copy(
+                    &qala_storage::object_key(src.get(), id),
+                    &qala_storage::object_key(dst.get(), id),
+                )
+                .await;
+            match r {
+                Ok(()) => {}
+                Err(e) if e.is_not_found() => missing.push(*id),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut d = self.project_conn(dst).await?;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "BEGIN; SET LOCAL ROLE {}",
+            dp.service()
+        )))
+        .execute(&mut d)
+        .await?;
+        let skip = missing
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let cols = "id, bucket, name, owner, size, content_type, sha256, created_at";
+        let r = async {
+            let rows = copy_table(
+                &mut s,
+                &mut d,
+                &format!(
+                    "SELECT {cols} FROM storage.objects WHERE id <> ALL('{{{skip}}}'::uuid[])"
+                ),
+                &format!("storage.objects ({cols})"),
+            )
+            .await?;
+            // The insert trigger queued `storage.object.created` events: not news for the copy.
+            clear_logs(&mut d, &da).await?;
+            Ok::<_, TenantError>(rows)
+        }
+        .await;
+        let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        sqlx::raw_sql(AssertSqlSafe(end)).execute(&mut d).await?;
+        sqlx::raw_sql("ROLLBACK").execute(&mut s).await?;
+        s.close().await?;
+        d.close().await?;
+        if r.is_err() {
+            for id in &ids {
+                let _ = blobs.delete(&qala_storage::object_key(dst.get(), id)).await;
+            }
+        }
+        Ok(CopiedObjects { rows: r?, missing })
     }
 
     /// Transfers the source's data (a single snapshot) to the target. The target's schema must

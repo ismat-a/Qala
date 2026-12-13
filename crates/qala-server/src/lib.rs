@@ -189,6 +189,10 @@ pub fn router_with(
         .route("/p/{project}/v1/realtime/{table}", get(realtime::subscribe))
         .route("/p/{project}/v1/storage/{bucket}", get(storage::list))
         .route(
+            "/p/{project}/v1/storage-url/{bucket}/{*name}",
+            get(storage::signed_download).post(storage::create_url),
+        )
+        .route(
             "/p/{project}/v1/storage/{bucket}/{*name}",
             get(storage::download)
                 .put(storage::upload)

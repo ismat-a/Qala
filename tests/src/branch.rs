@@ -139,6 +139,61 @@ async fn branch_copies_schema_and_data() {
 }
 
 #[tokio::test]
+async fn branch_copies_storage_objects_and_files() {
+    let st = Stack::new(admin_or_skip!(), 2).await;
+    let (src, dst) = (st.projects[0], st.projects[1]);
+    st.prov.run_user_sql(src, SCHEMA).await.unwrap();
+    let user = seed(&mut st.db(src).await).await;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO storage.objects (bucket, name, owner, size, content_type, sha256)
+         VALUES ('docs', 'a.txt', $1, 5, 'text/plain', sha256('hello'::bytea)),
+                ('docs', 'gone.txt', $1, 1, 'text/plain', sha256('x'::bytea))
+         RETURNING id",
+    )
+    .bind(user)
+    .fetch_all(&mut st.db(src).await)
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("qala-branch-{}", Uuid::now_v7()));
+    let blobs = qala_storage::Blobs::Disk(root.clone());
+    // Only the first object has a file.
+    blobs
+        .put_bytes(&qala_storage::object_key(src.get(), ids[0]), "hello".into())
+        .await
+        .unwrap();
+
+    let opts = BranchOptions {
+        anonymize: false,
+        seed: "x".into(),
+    };
+    st.prov.branch_into(src, dst, &opts).await.unwrap();
+    let o = st.prov.branch_objects(src, dst, &blobs).await.unwrap();
+    assert_eq!(o.rows, 1);
+    assert_eq!(o.missing, vec![ids[1]]);
+    let mut d = st.db(dst).await;
+    let rows: Vec<(Uuid, String, Option<Uuid>)> =
+        sqlx::query_as("SELECT id, name, owner FROM storage.objects")
+            .fetch_all(&mut d)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(ids[0], "a.txt".into(), Some(user))]);
+    let file = root.join(dst.get().to_string()).join(ids[0].to_string());
+    assert_eq!(std::fs::read(file).unwrap(), b"hello");
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM qala.events")
+        .fetch_one(&mut d)
+        .await
+        .unwrap();
+    assert_eq!(events, 0, "copied objects are not announced as new uploads");
+    // The source is untouched.
+    assert!(
+        root.join(src.get().to_string())
+            .join(ids[0].to_string())
+            .exists()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn anonymized_branch_masks_personal_data_deterministically() {
     let st = Stack::new(admin_or_skip!(), 4).await;
     let [src, a, b, c] = st.projects[..] else {
