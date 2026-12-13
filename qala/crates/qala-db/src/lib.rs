@@ -1,0 +1,23 @@
+//! Veritabanı katmanı. Modüller veritabanına yalnızca [`ScopedTx`] üzerinden ulaşır;
+//! ham bağlantı bu crate'in dışına çıkmaz.
+
+pub mod budget;
+pub mod ctx;
+pub mod envelope;
+pub mod error;
+pub mod meta;
+pub mod pool;
+pub mod registry;
+pub mod rest;
+pub mod schema_cache;
+pub mod scoped_tx;
+
+pub use budget::{Budget, BudgetPermit};
+pub use ctx::{Anon, Authed, Ctx, RoleState, Service};
+pub use envelope::{CryptoError, MasterKey, SealedSecret, SecretPurpose};
+pub use error::DbError;
+pub use meta::{MetaDb, ProjectStatus, TenantCredentials};
+pub use pool::{TenantConnectOptions, TenantPool};
+pub use registry::{PoolRegistry, RegistryConfig};
+pub use scoped_tx::ScopedTx;
+pub use sqlx::postgres::PgSslMode;

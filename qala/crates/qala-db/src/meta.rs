@@ -1,0 +1,430 @@
+//! Meta veritabanı (`qala_meta`): projelerin durumu ve şifreli bağlantı sırları.
+//!
+//! Bağlantı Qala'nın yönetim rolüyle açılır; proje rolleri bu veritabanına bağlanamaz
+//! (migration `PUBLIC CONNECT`'i kapatır).
+
+use std::fmt;
+use std::time::Duration;
+
+use qala_types::secret::TokenHash;
+use qala_types::{ApiKeyId, ProjectId};
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::envelope::SealedSecret;
+use crate::error::DbError;
+
+/// `migrations/meta` derlemeye gömülüdür: tek binary, çalışma anında dosya gerekmez.
+pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations/meta");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectStatus {
+    Provisioning,
+    Warming,
+    Active,
+    Deleting,
+    Deleted,
+}
+
+impl ProjectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Warming => "warming",
+            Self::Active => "active",
+            Self::Deleting => "deleting",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "provisioning" => Self::Provisioning,
+            "warming" => Self::Warming,
+            "active" => Self::Active,
+            "deleting" => Self::Deleting,
+            "deleted" => Self::Deleted,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for ProjectStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Havuz açmak için gereken her şey, tek sorguda.
+#[derive(Debug)]
+pub struct TenantCredentials {
+    pub status: ProjectStatus,
+    /// Proje `provisioning` iken henüz olmayabilir.
+    pub secret: Option<SealedSecret>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetaDb {
+    pool: PgPool,
+}
+
+impl MetaDb {
+    pub fn connect_lazy(opts: PgConnectOptions, max_connections: u32) -> Self {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .min_connections(0)
+            .acquire_timeout(Duration::from_secs(2))
+            .idle_timeout(Some(Duration::from_secs(300)))
+            .connect_lazy_with(opts.application_name("qala-meta"));
+        Self { pool }
+    }
+
+    /// Bekleyen meta migration'larını uygular; uygulanmış olanları atlar.
+    pub async fn migrate(&self) -> Result<(), DbError> {
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Yeni proje kaydı (`provisioning`); kimlik meta'dan gelir.
+    pub async fn create_project(&self, slug: &str) -> Result<ProjectId, DbError> {
+        let id: i64 = sqlx::query_scalar("INSERT INTO projects (slug) VALUES ($1) RETURNING id")
+            .bind(slug)
+            .fetch_one(&self.pool)
+            .await?;
+        ProjectId::new(id).ok_or(DbError::Inconsistent("projects.id pozitif değil"))
+    }
+
+    pub async fn project_status(&self, id: ProjectId) -> Result<Option<ProjectStatus>, DbError> {
+        let row: Option<String> = sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+            .bind(id.get())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|s| parse_status(&s)).transpose()
+    }
+
+    /// Durum yalnızca `from` içindeyse `to` olur. Değiştiyse `true`.
+    pub async fn transition_status(
+        &self,
+        id: ProjectId,
+        from: &[ProjectStatus],
+        to: ProjectStatus,
+    ) -> Result<bool, DbError> {
+        let from: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+        let done = sqlx::query(
+            "UPDATE projects SET status = $3, updated_at = now() WHERE id = $1 AND status = ANY($2)",
+        )
+        .bind(id.get())
+        .bind(&from)
+        .bind(to.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Projeye özel CORS listesi; liste atanmamışsa veya proje yoksa `None`.
+    pub async fn project_cors_origins(
+        &self,
+        id: ProjectId,
+    ) -> Result<Option<Vec<String>>, DbError> {
+        let row: Option<Option<Vec<String>>> =
+            sqlx::query_scalar("SELECT cors_origins FROM projects WHERE id = $1")
+                .bind(id.get())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.flatten())
+    }
+
+    /// Listeyi yazar (`None`: genel ayara döner). Proje yoksa `false`.
+    pub async fn set_project_cors_origins(
+        &self,
+        id: ProjectId,
+        origins: Option<&[String]>,
+    ) -> Result<bool, DbError> {
+        let r =
+            sqlx::query("UPDATE projects SET cors_origins = $2, updated_at = now() WHERE id = $1")
+                .bind(id.get())
+                .bind(origins)
+                .execute(&self.pool)
+                .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Sır yoksa yazar, varsa dokunmaz. Eşzamanlı provisioning çalışmaları böylece tek
+    /// şifrede buluşur. Yazdıysa `true`.
+    pub async fn insert_login_secret_if_absent(
+        &self,
+        id: ProjectId,
+        s: &SealedSecret,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "INSERT INTO project_secrets (project_id, master_key_id, wrapped_dek, login_password)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (project_id) DO NOTHING",
+        )
+        .bind(id.get())
+        .bind(s.master_key_id)
+        .bind(&s.wrapped_dek)
+        .bind(&s.ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn delete_login_secret(&self, id: ProjectId) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM project_secrets WHERE project_id = $1")
+            .bind(id.get())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Proje yoksa `None`.
+    pub async fn tenant_credentials(
+        &self,
+        id: ProjectId,
+    ) -> Result<Option<TenantCredentials>, DbError> {
+        type Row = (String, Option<i16>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT p.status, s.master_key_id, s.wrapped_dek, s.login_password
+             FROM projects p LEFT JOIN project_secrets s ON s.project_id = p.id
+             WHERE p.id = $1",
+        )
+        .bind(id.get())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((status, key_id, dek, password)) = row else {
+            return Ok(None);
+        };
+        let secret = match (key_id, dek, password) {
+            (Some(master_key_id), Some(wrapped_dek), Some(ciphertext)) => Some(SealedSecret {
+                master_key_id,
+                wrapped_dek,
+                ciphertext,
+            }),
+            _ => None,
+        };
+        Ok(Some(TenantCredentials {
+            status: parse_status(&status)?,
+            secret,
+        }))
+    }
+
+    /// Yeni `pk_` anahtarının özetini kaydeder.
+    pub async fn insert_api_key(
+        &self,
+        id: ProjectId,
+        hash: &TokenHash,
+    ) -> Result<ApiKeyId, DbError> {
+        let key: Uuid = sqlx::query_scalar(
+            "INSERT INTO api_keys (project_id, kind, key_hash) VALUES ($1, 'pk', $2) RETURNING id",
+        )
+        .bind(id.get())
+        .bind(hash.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ApiKeyId::from_uuid(key))
+    }
+
+    /// Anahtarı iptal eder; anahtar yok veya zaten iptal edilmişse `false`.
+    pub async fn revoke_api_key(&self, hash: &TokenHash) -> Result<bool, DbError> {
+        let r = sqlx::query(
+            "UPDATE api_keys SET revoked_at = now() WHERE key_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// İptal edilmemiş anahtarın projesi; yoksa `None`.
+    pub async fn api_key_project(&self, hash: &TokenHash) -> Result<Option<ProjectId>, DbError> {
+        let id: Option<i64> = sqlx::query_scalar(
+            "SELECT project_id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        id.map(|i| ProjectId::new(i).ok_or(DbError::Inconsistent("api_keys.project_id")))
+            .transpose()
+    }
+
+    /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler).
+    pub async fn insert_refresh_token(
+        &self,
+        project: ProjectId,
+        user: Uuid,
+        token_version: i32,
+        hash: &TokenHash,
+        ttl_secs: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, project_id, user_id, token_version, expires_at)
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(project.get())
+        .bind(user)
+        .bind(token_version)
+        .bind(ttl_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Token'ı tek seferlik kullanır: `(kullanıcı, token_version)`. Yok, süresi dolmuş veya
+    /// daha önce kullanılmışsa `None`.
+    pub async fn consume_refresh_token(
+        &self,
+        project: ProjectId,
+        hash: &TokenHash,
+    ) -> Result<Option<(Uuid, i32)>, DbError> {
+        Ok(sqlx::query_as(
+            "UPDATE refresh_tokens SET used_at = now()
+             WHERE token_hash = $1 AND project_id = $2 AND used_at IS NULL AND expires_at > now()
+             RETURNING user_id, token_version",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(project.get())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Süresi dolmamış token'ın `(sahibi, token_version)`; `only_used`: yalnızca 10 sn'den önce
+    /// kullanılmışsa (yeniden kullanım tespiti; daha yakın tekrar, istemcinin hata sonrası yeniden
+    /// denemesi sayılır). Süresi dolmuş token kimsenin oturumunu kapatamaz.
+    pub async fn refresh_token_owner(
+        &self,
+        project: ProjectId,
+        hash: &TokenHash,
+        only_used: bool,
+    ) -> Result<Option<(Uuid, i32)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT user_id, token_version FROM refresh_tokens
+             WHERE token_hash = $1 AND project_id = $2 AND expires_at > now()
+               AND (NOT $3 OR used_at < now() - interval '10 seconds')",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(project.get())
+        .bind(only_used)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Kullanıcının `below_version`'dan eski nesildeki refresh token'larını siler; arada açılmış
+    /// güncel oturumlar kalır.
+    pub async fn revoke_refresh_tokens(
+        &self,
+        project: ProjectId,
+        user: Uuid,
+        below_version: i32,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM refresh_tokens
+             WHERE project_id = $1 AND user_id = $2 AND token_version < $3",
+        )
+        .bind(project.get())
+        .bind(user)
+        .bind(below_version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Süresi dolmuş refresh token'lardan en çok `limit` tanesini siler; silinen sayı.
+    pub async fn delete_expired_refresh_tokens(&self, limit: i64) -> Result<u64, DbError> {
+        let r = sqlx::query(
+            "DELETE FROM refresh_tokens WHERE token_hash IN
+               (SELECT token_hash FROM refresh_tokens WHERE expires_at < now() LIMIT $1)",
+        )
+        .bind(limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Projenin etkin imza anahtarı `(kid, şifreli özel anahtar)`.
+    pub async fn signing_key(
+        &self,
+        id: ProjectId,
+    ) -> Result<Option<(String, SealedSecret)>, DbError> {
+        let row: Option<(String, i16, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT kid, master_key_id, wrapped_dek, private_key FROM signing_keys
+             WHERE project_id = $1 AND retired_at IS NULL",
+        )
+        .bind(id.get())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(kid, master_key_id, wrapped_dek, ciphertext)| {
+            (
+                kid,
+                SealedSecret {
+                    master_key_id,
+                    wrapped_dek,
+                    ciphertext,
+                },
+            )
+        }))
+    }
+
+    /// Etkin anahtar yoksa yazar; eşzamanlı ilk istekler `signing_key` ile aynı anahtarda buluşur.
+    pub async fn insert_signing_key_if_absent(
+        &self,
+        id: ProjectId,
+        kid: &str,
+        s: &SealedSecret,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO signing_keys (project_id, kid, master_key_id, wrapped_dek, private_key)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id.get())
+        .bind(kid)
+        .bind(s.master_key_id)
+        .bind(&s.wrapped_dek)
+        .bind(&s.ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Projenin migration kilidi (oturum düzeyinde advisory lock, `qala_meta`'da). Bağlantı
+    /// havuzdan koparılır: kilit, dönen bağlantı kapanınca (drop dahil) kendiliğinden bırakılır.
+    pub async fn migration_lock(&self, id: ProjectId) -> Result<PgConnection, DbError> {
+        let mut conn = self.pool.acquire().await?.detach();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(id.get())
+            .execute(&mut conn)
+            .await?;
+        Ok(conn)
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {
+    ProjectStatus::parse(s).ok_or(DbError::Inconsistent("projects.status bilinmeyen değer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_roundtrip() {
+        for s in [
+            ProjectStatus::Provisioning,
+            ProjectStatus::Warming,
+            ProjectStatus::Active,
+            ProjectStatus::Deleting,
+            ProjectStatus::Deleted,
+        ] {
+            assert_eq!(ProjectStatus::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(ProjectStatus::parse("Active"), None);
+    }
+}

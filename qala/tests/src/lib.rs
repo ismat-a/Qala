@@ -1,0 +1,23 @@
+//! PostgreSQL 19 entegrasyon testleri. `DATABASE_URL` yoksa veritabanı testleri atlanır.
+//!
+//! Yerel çalıştırma:
+//!   docker compose -f deploy/compose.yaml up -d --wait db
+//!   $env:DATABASE_URL = "postgres://postgres:qala@host.docker.internal:55432/postgres"
+//!   ./scripts/cargo.ps1 test --workspace
+
+#[cfg(test)]
+mod auth;
+#[cfg(test)]
+mod pg_version;
+#[cfg(test)]
+mod provision;
+#[cfg(test)]
+mod registry;
+#[cfg(test)]
+mod rest;
+#[cfg(test)]
+mod restricted;
+#[cfg(test)]
+mod support;
+#[cfg(test)]
+mod tenant_pool;

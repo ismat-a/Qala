@@ -1,0 +1,76 @@
+# Qala
+
+Açık kaynak PostgreSQL backend platformu (Rust). Tasarım: [docs/design.md](docs/design.md).
+
+Durum: ilk kullanılabilir dilim.
+- **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token, `pk` API anahtarı), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk).
+- **Veri API'si:** RLS altında tek tabloda okuma, ekleme, güncelleme (`PATCH`) ve silme (`DELETE`). Okumada `order=kolon.desc,diğer`, `limit` (en çok 1000) ve `offset`; güncelleme ve silme yalnızca `kolon=eq.değer` filtresi alır ve en az birini ister. `qala db push` ile tablo ve politika.
+- **Sürüm yükseltme:** `qala project upgrade <id>` eski projelere sonradan eklenen tenant nesnelerini uygular.
+- **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
+- **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
+
+Docker olmadan çalıştırma: [docs/deploy.md](docs/deploy.md). Örnek site: [examples/notes](examples/notes/README.md). Plan: [docs/plan-faz0.md](docs/plan-faz0.md).
+
+```powershell
+$env:QALA_META_URL   = "postgres://...@localhost:5432/qala_meta"   # meta veritabanı (önceden oluşturulmuş)
+$env:QALA_ADMIN_URL  = "postgres://qala_mgmt:...@localhost:5432/postgres"  # yönetim rolü: superuser değil; CREATEROLE CREATEDB BYPASSRLS + pg_signal_backend
+$env:QALA_MASTER_KEY = "<32 baytın base64'ü>"                         # kaybı = proje sırlarının kaybı
+qala doctor                         # eksik ortam değişkeni, rol yetkisi, migration varsa söyler
+qala migrate
+qala project create demo-app        # "proje 1 hazır"
+qala db push 1 schema.sql          # tablo + RLS politikaları, p_1_owner olarak
+qala keys create 1                 # qala_pk_1_... (bir kez gösterilir)
+qala keys revoke qala_pk_1_...      # iptal; çalışan sunucu en geç 60 sn içinde reddeder
+qala serve                         # 127.0.0.1:8080
+```
+
+| Uç | Gövde / başlık |
+| --- | --- |
+| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (en az 15 karakter) → `201 {access_token, expires_in, user}` |
+| `POST /p/{id}/v1/auth/token?grant_type=password` | `apikey`; `{"email", "password"}` → `200 {access_token, ...}` |
+| `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
+| `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
+| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&limit=n` | `apikey`, Bearer varsa `user` rolü yoksa `anon` → JSON dizi |
+| `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır |
+
+API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler.
+
+## Yapı
+
+| Yol | Görev |
+| --- | --- |
+| `crates/qala-types` | Newtype'lar, `Ident`, `RoleName`, `VerifiedClaims`, `ApiError`; IO yok |
+| `crates/qala-db` | Meta DB, zarf şifreleme, `TenantPool`, bütçe, `ScopedTx`, `PoolRegistry`, açık tablolar, REST sorguları |
+| `crates/qala-tenant` | Rol ve veritabanı provisioning / silme; proje içi `auth` şeması |
+| `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` API anahtarı, kayıt / giriş |
+| `crates/qala-server` | axum router: `/health`, `/ready`, auth uçları |
+| `crates/qala-cli` | `qala` binary'si |
+| `tests/` (`qala-it`) | PostgreSQL 19 entegrasyon testleri |
+| `migrations/meta`, `migrations/tenant` | Meta ve tenant SQL migration'ları |
+| `deploy/`, `scripts/` | Docker geliştirme ortamı, `cargo.ps1` |
+| `docs/` | Tasarım (`design.md`, tek kaynak) ve faz planı |
+| `examples/` | Örnek siteler (`notes`: tek HTML dosyası) |
+
+Bağımlılık yönü: `qala-types` ← `qala-db` ← modüller ← `qala-server` ← `qala-cli`.
+Tasarımdaki diğer crate'ler (`qala-query`, `qala-settings`, `qala-jobs`, `qala-doctor` …)
+ilk kodlarıyla birlikte eklenir; boş iskelet tutulmaz.
+
+## Docker ile derleme (Windows'a Rust kurmadan)
+
+```powershell
+docker build -t qala-dev -f deploy/dev.Dockerfile deploy
+./scripts/cargo.ps1 check --workspace
+./scripts/cargo.ps1 lint          # clippy -D warnings (.cargo/config.toml)
+./scripts/cargo.ps1 deny check
+```
+
+Veritabanı testleri:
+
+```powershell
+docker compose -f deploy/compose.yaml up -d --wait db
+$env:DATABASE_URL = "postgres://postgres:qala@host.docker.internal:55432/postgres"
+./scripts/cargo.ps1 test --workspace
+docker compose -f deploy/compose.yaml down -v
+```
+
+Önbellek volume'ları: `qala-cargo-registry`, `qala-cargo-git`, `qala-target`.

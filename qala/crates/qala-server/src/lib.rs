@@ -1,0 +1,658 @@
+//! HTTP sunucusu: axum router ve handler'lar.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+pub use axum::http::HeaderValue;
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use qala_auth::{Auth, Session, UserInfo};
+use qala_db::Ctx;
+use qala_db::rest::{self, Select};
+use qala_types::{ApiError, ProjectId, RequestId};
+use serde::{Deserialize, Serialize};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::timeout::TimeoutLayer;
+
+/// Router'ı verilen dinleyicide çalıştırır; `shutdown` tamamlanınca bağlantıları kapatarak döner.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    auth: Arc<Auth>,
+    origins: Option<Vec<HeaderValue>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app =
+        router_with_origins(auth, origins).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Bir isteğin toplam süresi; aşılırsa istek bırakılır (açık transaction geri alınır) ve 503 döner.
+// shortcut: yanıt gövdesi boş (ApiError biçimi yok) ve süre sabit; ayar modülü gelince yapılandırılır.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn timeout(d: Duration) -> TimeoutLayer {
+    TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, d)
+}
+
+/// Her origin'e açık router (geliştirme ve testler).
+pub fn router(auth: Arc<Auth>) -> Router {
+    router_with_origins(auth, None)
+}
+
+/// Uygulama router'ı; `origins` verilirse yalnızca bu origin'ler tarayıcıdan çağırabilir.
+pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/p/{project}/v1/auth/signup", post(signup))
+        .route("/p/{project}/v1/auth/token", post(token))
+        .route("/p/{project}/v1/auth/logout", post(logout))
+        .route("/p/{project}/v1/auth/user", get(user).put(change_password))
+        .route(
+            "/p/{project}/v1/rest/{table}",
+            get(rest_select)
+                .post(rest_insert)
+                .patch(rest_update)
+                .delete(rest_delete),
+        )
+        .with_state(auth.clone())
+        .layer(timeout(REQUEST_TIMEOUT))
+        .layer(cors(auth, origins))
+}
+
+/// Tarayıcıdan çağrı. Projeye liste atanmışsa (`qala project cors`) yalnızca o; yoksa genel liste,
+/// o da yoksa her origin. Çerez kullanılmadığı için (kimlik `apikey` + `Authorization` başlığında)
+/// her origin'e açmak oturum çalınmasına yol açmaz.
+fn cors(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -> CorsLayer {
+    let origins: Option<Arc<[HeaderValue]>> = origins.map(Into::into);
+    let allow = AllowOrigin::async_predicate(move |origin, parts| {
+        let (auth, global) = (auth.clone(), origins.clone());
+        let project = path_project(parts.uri.path());
+        async move {
+            let list = match project {
+                // Liste okunamıyorsa izin verilmez.
+                Some(p) => match auth.cors_origins(p).await {
+                    Ok(list) => list,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "CORS listesi okunamadı");
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            origin_allowed(&origin, list.as_deref(), global.as_deref())
+        }
+    });
+    CorsLayer::new()
+        .allow_origin(allow)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("apikey"),
+        ])
+}
+
+fn path_project(path: &str) -> Option<ProjectId> {
+    let id = path.strip_prefix("/p/")?.split('/').next()?;
+    ProjectId::new(id.parse().ok()?)
+}
+
+fn origin_allowed(
+    origin: &HeaderValue,
+    project: Option<&[String]>,
+    global: Option<&[HeaderValue]>,
+) -> bool {
+    match (project, global) {
+        (Some(list), _) => list.iter().any(|o| o.as_bytes() == origin.as_bytes()),
+        (None, Some(list)) => list.contains(origin),
+        (None, None) => true,
+    }
+}
+
+/// `QALA_CORS_ORIGINS`: virgülle ayrılmış `https://uygulama.com` listesi. Tarayıcının gönderdiği
+/// `Origin` biçimi zorunlu (yol, sondaki `/` ve `*` yok); yoksa istek hiçbir zaman eşleşmez.
+pub fn parse_origins(csv: &str) -> Result<Vec<HeaderValue>, String> {
+    let list = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(|o| {
+            let ok = o
+                .strip_prefix("https://")
+                .or_else(|| o.strip_prefix("http://"))
+                .is_some_and(|h| !h.is_empty() && !h.contains(['/', '*', ' ']));
+            if !ok {
+                return Err(format!(
+                    "geçersiz origin {o:?}: http(s)://host[:port], yol ve * yok"
+                ));
+            }
+            HeaderValue::from_str(o).map_err(|_| format!("geçersiz origin {o:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if list.is_empty() {
+        return Err("origin listesi boş".into());
+    }
+    Ok(list)
+}
+
+/// Sağlık yanıtı.
+#[derive(Debug, Serialize)]
+struct Status {
+    status: &'static str,
+}
+
+/// Süreç ayakta mı.
+async fn health() -> Json<Status> {
+    Json(Status { status: "ok" })
+}
+
+/// Trafik almaya hazır mı. Faz 0: meta DB bağlantısı ve migration sürümü kontrolü eklenecek.
+async fn ready() -> Json<Status> {
+    Json(Status { status: "ok" })
+}
+
+/// `ApiError`'ın HTTP yanıtı: `{"error": {"code", "message", "request_id"}}`.
+#[derive(Debug)]
+struct HttpError(ApiError);
+
+impl<E: Into<ApiError>> From<E> for HttpError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        // shortcut: request_id yalnızca hata yanıtında üretilir; tower-http RequestId katmanı gelince istek başında.
+        let request_id = RequestId::from_uuid(uuid::Uuid::now_v7());
+        if let ApiError::Internal(detail) = &self.0 {
+            tracing::error!(%request_id, %detail, "iç hata");
+        }
+        let status =
+            StatusCode::from_u16(self.0.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut res = (status, Json(self.0.body(request_id))).into_response();
+        if let Some(secs) = self.0.retry_after_secs() {
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        res
+    }
+}
+
+type ApiResult<T> = Result<T, HttpError>;
+
+/// Yoldaki proje ve `apikey` başlığı. Her proje ucunun ilk adımı.
+async fn project(auth: &Auth, id: i64, headers: &HeaderMap) -> ApiResult<ProjectId> {
+    let project = ProjectId::new(id).ok_or(ApiError::NotFound)?;
+    let key = headers
+        .get("apikey")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ApiError::Unauthorized)?;
+    auth.check_api_key(project, key).await?;
+    Ok(project)
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    email: String,
+    password: String,
+}
+
+/// axum'un `Json` reddi kendi biçiminde döner; gövde burada ayrıştırılıp hata biçimi korunur.
+fn credentials(body: &Bytes) -> ApiResult<Credentials> {
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::InvalidInput("gövde {\"email\", \"password\"} olmalı".into()).into())
+}
+
+/// Bağlantıyı açanın adresi; aynı makinedeki ters vekilden geliyorsa vekilin eklediği son
+/// `X-Forwarded-For` girdisi. Dışarıdan gelen istekte başlık okunmaz (taklit edilebilir).
+// shortcut: yalnızca loopback vekil güvenilir; vekil başka makinedeyse tüm istemciler tek IP sayılır,
+// o zaman güvenilen vekil listesi ayarı.
+fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !peer.to_canonical().is_loopback() {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+/// Adres yalnızca gerçek dinleyicide bilinir; router'ı doğrudan çağıran testlerde yoktur.
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// `project` + IP sınırı: parola ve token uçlarının ilk adımı.
+async fn limited_project(
+    auth: &Auth,
+    id: i64,
+    headers: &HeaderMap,
+    peer: Peer,
+) -> ApiResult<ProjectId> {
+    let project = project(auth, id, headers).await?;
+    if let Some(Extension(ConnectInfo(addr))) = peer {
+        auth.check_ip(project, client_ip(addr.ip(), headers))?;
+    }
+    Ok(project)
+}
+
+async fn signup(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Session>)> {
+    let project = limited_project(&auth, id, &headers, peer).await?;
+    let c = credentials(&body)?;
+    let session = auth.signup(project, &c.email, &c.password).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    grant_type: Option<String>,
+}
+
+async fn token(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    Query(grant): Query<Grant>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Session>> {
+    let project = limited_project(&auth, id, &headers, peer).await?;
+    match grant.grant_type.as_deref() {
+        Some("password") => {
+            let c = credentials(&body)?;
+            Ok(Json(auth.login(project, &c.email, &c.password).await?))
+        }
+        Some("refresh_token") => {
+            let r = refresh_body(&body)?;
+            Ok(Json(auth.refresh(project, &r.refresh_token).await?))
+        }
+        _ => Err(
+            ApiError::InvalidInput("desteklenen grant_type: password, refresh_token".into()).into(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RefreshBody {
+    refresh_token: String,
+}
+
+fn refresh_body(body: &Bytes) -> ApiResult<RefreshBody> {
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::InvalidInput("gövde {\"refresh_token\"} olmalı".into()).into())
+}
+
+/// Sahibinin tüm refresh token'larını siler; bilinmeyen token da 204 döner (varlık sızdırmaz).
+async fn logout(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    let project = project(&auth, id, &headers).await?;
+    auth.logout(project, &refresh_body(&body)?.refresh_token)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<UserInfo>> {
+    let project = project(&auth, id, &headers).await?;
+    let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
+    let ctx = auth.authenticate(project, token).await?;
+    Ok(Json(auth.user(&ctx).await?))
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current_password: String,
+    password: String,
+}
+
+async fn change_password(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Session>> {
+    let project = limited_project(&auth, id, &headers, peer).await?;
+    let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
+    let ctx = auth.authenticate(project, token).await?;
+    let c: PasswordChange = serde_json::from_slice(&body).map_err(|_| {
+        ApiError::InvalidInput("gövde {\"current_password\", \"password\"} olmalı".into())
+    })?;
+    Ok(Json(
+        auth.change_password(&ctx, &c.current_password, &c.password)
+            .await?,
+    ))
+}
+
+/// `Authorization: Bearer <token>` (şema büyük/küçük harf duyarsız); başlık yoksa `None`.
+/// Başlık var ama okunamıyorsa 401: istek sessizce anonim rolle çalışmaz.
+fn bearer(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    let Some(v) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    match v.to_str().ok().and_then(|v| v.split_once(' ')) {
+        Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.trim().is_empty() => {
+            Ok(Some(t.trim()))
+        }
+        _ => Err(ApiError::Unauthorized.into()),
+    }
+}
+
+/// PostgreSQL'in ürettiği JSON metni, ayrıştırılmadan.
+fn json_text(status: StatusCode, body: String) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Token varsa oturumlu (`user` rolü), yoksa `anon`. Geçersiz token anon'a düşmez, 401 alır.
+async fn rest_select(
+    State(auth): State<Arc<Auth>>,
+    Path((id, table)): Path<(i64, String)>,
+    Query(params): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let project = project(&auth, id, &headers).await?;
+    let q = Select::from_query(params)?;
+    let pool = auth.registry().get(project).await?;
+    let rows = match bearer(&headers)? {
+        Some(t) => {
+            let ctx = auth.authenticate(project, t).await?;
+            rest::select(&pool, &ctx, &table, &q).await?
+        }
+        None => rest::select(&pool, &Ctx::anon(project), &table, &q).await?,
+    };
+    Ok(json_text(StatusCode::OK, rows))
+}
+
+async fn rest_insert(
+    State(auth): State<Arc<Auth>>,
+    Path((id, table)): Path<(i64, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let project = project(&auth, id, &headers).await?;
+    let row: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::InvalidInput("gövde JSON nesnesi olmalı".into()))?;
+    let pool = auth.registry().get(project).await?;
+    let out = match bearer(&headers)? {
+        Some(t) => {
+            let ctx = auth.authenticate(project, t).await?;
+            rest::insert(&pool, &ctx, &table, &row).await?
+        }
+        None => rest::insert(&pool, &Ctx::anon(project), &table, &row).await?,
+    };
+    Ok(json_text(StatusCode::CREATED, out))
+}
+
+async fn rest_update(
+    State(auth): State<Arc<Auth>>,
+    Path((id, table)): Path<(i64, String)>,
+    Query(params): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let project = project(&auth, id, &headers).await?;
+    let q = Select::from_query(params)?;
+    let row: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::InvalidInput("gövde JSON nesnesi olmalı".into()))?;
+    let pool = auth.registry().get(project).await?;
+    let out = match bearer(&headers)? {
+        Some(t) => {
+            let ctx = auth.authenticate(project, t).await?;
+            rest::update(&pool, &ctx, &table, &q, &row).await?
+        }
+        None => rest::update(&pool, &Ctx::anon(project), &table, &q, &row).await?,
+    };
+    Ok(json_text(StatusCode::OK, out))
+}
+
+async fn rest_delete(
+    State(auth): State<Arc<Auth>>,
+    Path((id, table)): Path<(i64, String)>,
+    Query(params): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let project = project(&auth, id, &headers).await?;
+    let q = Select::from_query(params)?;
+    let pool = auth.registry().get(project).await?;
+    let out = match bearer(&headers)? {
+        Some(t) => {
+            let ctx = auth.authenticate(project, t).await?;
+            rest::delete(&pool, &ctx, &table, &q).await?
+        }
+        None => rest::delete(&pool, &Ctx::anon(project), &table, &q).await?,
+    };
+    Ok(json_text(StatusCode::OK, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_request_gets_503() {
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(|| async { tokio::time::sleep(Duration::from_millis(300)).await }),
+            )
+            .route("/fast", get(|| async {}))
+            .layer(timeout(Duration::from_millis(50)));
+        let get = |p: &str| Request::builder().uri(p).body(Body::empty()).unwrap();
+        let slow = app.clone().oneshot(get("/slow")).await.unwrap();
+        assert_eq!(slow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let fast = app.oneshot(get("/fast")).await.unwrap();
+        assert_eq!(fast.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn bearer_scheme() {
+        let h = |v: Option<&str>| {
+            let mut m = HeaderMap::new();
+            if let Some(v) = v {
+                m.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
+            }
+            m
+        };
+        assert_eq!(bearer(&h(None)).unwrap(), None);
+        assert_eq!(bearer(&h(Some("Bearer abc"))).unwrap(), Some("abc"));
+        assert_eq!(bearer(&h(Some("bearer abc"))).unwrap(), Some("abc"));
+        for bad in ["Basic abc", "Bearer", "Bearer  ", "abc"] {
+            assert!(bearer(&h(Some(bad))).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn origins_must_match_browser_format() {
+        assert_eq!(
+            parse_origins("https://a.com, http://localhost:3000")
+                .unwrap()
+                .len(),
+            2
+        );
+        for bad in [
+            "",
+            "a.com",
+            "https://a.com/",
+            "https://*.a.com",
+            "ftp://a.com",
+        ] {
+            assert!(parse_origins(bad).is_err(), "{bad}");
+        }
+    }
+    use axum::body::Body;
+    use axum::http::Request;
+    use qala_db::{Budget, MasterKey, MetaDb, PgSslMode, PoolRegistry, RegistryConfig};
+    use tower::ServiceExt;
+
+    /// Veritabanına bağlanmayan durum: yalnızca bağlantı gerektirmeyen yollar için.
+    fn offline_auth() -> Arc<Auth> {
+        let meta = MetaDb::connect_lazy("postgres://x@127.0.0.1:1/x".parse().unwrap(), 1);
+        let master = Arc::new(MasterKey::from_bytes(1, &[0; 32]));
+        let config = RegistryConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ssl_mode: PgSslMode::Disable,
+            max_connections_per_pool: 1,
+            max_pools: 1,
+            idle_after: std::time::Duration::from_secs(60),
+        };
+        let registry = Arc::new(PoolRegistry::new(
+            meta.clone(),
+            master.clone(),
+            Budget::new(1),
+            config,
+        ));
+        Arc::new(Auth::new(meta, master, registry, 1).unwrap())
+    }
+
+    async fn send(req: Request<Body>) -> Response {
+        router(offline_auth()).oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_and_ready_return_200() {
+        for path in ["/health", "/ready"] {
+            let res = send(Request::get(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowlist_admits_only_listed_origins() {
+        let app = router_with_origins(
+            offline_auth(),
+            Some(parse_origins("https://ornek.com").unwrap()),
+        );
+        let preflight = |origin: &'static str| {
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/p/0/v1/rest/notes")
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let ok = app
+            .clone()
+            .oneshot(preflight("https://ornek.com"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok.headers()["access-control-allow-origin"],
+            "https://ornek.com"
+        );
+        let evil = app.oneshot(preflight("https://kotu.com")).await.unwrap();
+        assert!(evil.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_preflight_allows_apikey_header() {
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/p/0/v1/rest/notes")
+            .header("origin", "https://ornek.com")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "apikey, authorization, content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let res = send(req).await;
+        assert!(res.status().is_success());
+        let h = res.headers();
+        assert_eq!(h["access-control-allow-origin"], "https://ornek.com");
+        assert!(
+            h["access-control-allow-headers"]
+                .to_str()
+                .unwrap()
+                .contains("apikey")
+        );
+    }
+
+    #[test]
+    fn project_list_replaces_global_list() {
+        let h = HeaderValue::from_static;
+        let global = [h("https://genel.com")];
+        let own = ["https://proje.com".to_owned()];
+        let ok = |o, p, g| origin_allowed(&h(o), p, g);
+        assert!(ok("https://proje.com", Some(&own[..]), Some(&global[..])));
+        assert!(!ok("https://genel.com", Some(&own[..]), Some(&global[..])));
+        assert!(!ok("https://proje.com", None, Some(&global[..])));
+        assert!(ok("https://her.com", None, None));
+        assert_eq!(path_project("/p/7/v1/rest/x").map(|p| p.get()), Some(7));
+        assert!(path_project("/health").is_none());
+    }
+
+    #[test]
+    fn forwarded_for_is_read_only_from_loopback_proxy() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 2.2.2.2"),
+        );
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(client_ip(ip("127.0.0.1"), &h), ip("2.2.2.2"));
+        assert_eq!(client_ip(ip("::1"), &h), ip("2.2.2.2"));
+        assert_eq!(client_ip(ip("9.9.9.9"), &h), ip("9.9.9.9"));
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), &HeaderMap::new()),
+            ip("127.0.0.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_404() {
+        let res = send(Request::get("/nope").body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn missing_or_foreign_api_key_is_401_without_db() {
+        let no_key = Request::get("/p/7/v1/auth/user")
+            .body(Body::empty())
+            .unwrap();
+        let res = send(no_key).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], "unauthorized");
+
+        // anahtar başka projeye yazılı: meta'ya gitmeden reddedilir
+        let foreign = Request::get("/p/7/v1/auth/user")
+            .header("apikey", "qala_pk_8_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(foreign).await.status(), StatusCode::UNAUTHORIZED);
+    }
+}

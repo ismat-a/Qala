@@ -1,0 +1,41 @@
+# cargo-deny politikası. CI'da zorunlu: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+# Tüm güvenlik bildirimleri hata; istisna gerekirse gerekçesiyle buraya yazılır.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # C bağımlılığı: musl statik binary hedefini bozar. TLS sağlayıcısı ring olmalı.
+    { crate = "aws-lc-rs", reason = "ring kullanılır (D4)" },
+    { crate = "aws-lc-sys", reason = "ring kullanılır (D4)" },
+    { crate = "openssl-sys", reason = "rustls kullanılır" },
+    # Bilinen sandbox kaçışları ve başlık sızıntısı (v2.3 sürüm sabitleme tablosu).
+    { crate = "wasmtime:<48.0.7", reason = "CVE-2026-115889 / 115893" },
+    { crate = "rmcp:<2.1.0", reason = "CVE-2026-64684" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

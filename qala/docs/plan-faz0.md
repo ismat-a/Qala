@@ -1,0 +1,104 @@
+# Qala — Faz 0 planı
+
+Durum: 2026-11-30. `[x]` tamamlandı, `[~]` kısmen / plandan farklı yapıldı, `[ ]` yapılmadı.
+
+## Bağlam
+
+Tasarım tamamlandı ([design.md](design.md)). Bu plan yalnızca **yapıyı** kurar: derlenen boş crate'ler, doğru bağımlılık yönü, sürüm sabitlemeleri, Docker'da derleme/test ortamı ve CI. Gerçek kod sonraki adımlardır (aşağıda "Sonraki adımlar").
+
+Kararlar: derleme **Docker'da** (makinede Rust/MSVC yok), **yalnızca Faz 0 crate'leri**, kök **`C:\0ismat\Project\Advanced_Db\qala`**.
+
+## Yapı
+
+```
+qala/
+├── Cargo.toml              # [workspace] resolver 3, edition 2024, [workspace.dependencies], lints
+├── rust-toolchain.toml     # 1.100.0 + clippy, rustfmt
+├── deny.toml               # lisans izin listesi; wasmtime <48.0.7 ve rmcp <2.1.0 ban; aws-lc-rs ban
+├── .gitignore  .gitattributes (eol=lf)  rustfmt.toml  README.md  LICENSE (Apache-2.0)
+├── crates/
+│   ├── qala-types/         # bağımlılık: yok
+│   ├── qala-query/         # → types          (+ fuzz/ dizini, workspace dışı)
+│   ├── qala-db/            # → types, query   (sqlx)
+│   ├── qala-settings/      # → types, db
+│   ├── qala-tenant/        # → types, db
+│   ├── qala-jobs/          # → types, db
+│   ├── qala-doctor/        # → types, db
+│   ├── qala-server/        # → yukarıdakiler (axum 0.8)
+│   └── qala-cli/           # → server (clap); binary adı `qala`
+├── migrations/meta/  migrations/tenant/
+├── tests/                  # PG 19 entegrasyon testleri (qala-it)
+├── deploy/                 # dev.Dockerfile, compose.yaml
+├── scripts/cargo.ps1       # docker run sarmalayıcı
+├── .github/workflows/ci.yml
+└── docs/design.md
+```
+
+## Adımlar
+
+- [x] **1. Klasör + git:** `qala/`, `git init -b main`, `.gitignore`, `.gitattributes`.
+- [x] **2. Docker geliştirme ortamı:** `deploy/dev.Dockerfile` (rust:1-bookworm, cargo-deny 0.22.2, musl target), `scripts/cargo.ps1`, `rust-toolchain.toml` = 1.100.0.
+  - Ek: PowerShell `--`'yi yuttuğu için `.cargo/config.toml`'da `cargo lint` takma adı.
+- [~] **3. Workspace `Cargo.toml`:** edition 2024, resolver 3, lints (`unsafe_code = "forbid"`, clippy `all`).
+  - sqlx 0.9.1 (`runtime-tokio, tls-rustls-ring-webpki, postgres, migrate, macros, json, uuid`); sqlx 0.9 nedeniyle `rust-version` 1.94.
+  - Plandan farkı: cargo kullanılmayan bağımlılıkları uyardığı için yalnızca kullanılanlar eklendi. `tower-http 0.6`, `garde 0.23`, `figment`, `jsonwebtoken 10`, uuid `v7` sürüm notu olarak `Cargo.toml`'da yorum satırında; `zeroize` doğrudan eklenmedi (secrecy üzerinden).
+- [x] **4. Crate'ler:** dokuz crate, izinli iç bağımlılıklar, modül iskeletleri. `qala-server`: `/health`, `/ready`. `qala-cli`: `serve` çalışır; `migrate`, `project`, `doctor` "henüz yazılmadı" hatası döner.
+- [x] **5. Test altyapısı:** `tests/` crate'i, `DATABASE_URL` yoksa atlar; PG 19 sürüm testi; `compose.yaml` PG 19'u `127.0.0.1:55432`'de açar.
+- [x] **6. Kalite kapıları:** `deny.toml`, `ci.yml` (fmt, clippy `-D warnings`, PG 19 servisli test, cargo-deny, aws-lc-rs ağaç kontrolü).
+- [x] **7. Docs:** `docs/design.md` kopyası, `README.md`.
+- [x] **8. İlk commit:** `0e6d7b2` "Faz 0 proje iskeleti".
+
+## Doğrulama
+
+- [x] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D warnings` (`cargo lint`)
+- [x] `cargo deny check` geçer; `cargo tree -i aws-lc-rs` ağaçta bulamaz
+- [x] Bağımlılık yönü: `qala-query` ağacında `sqlx` / `qala-db` yok; `qala-types` başka qala crate'ine bağlı değil
+- [x] PG 19 ile `cargo test --workspace` geçer (son durumda 45 test)
+- [x] `qala serve` + `/health` ve `/ready` → 200 (konteyner içinde curl ile)
+- [x] Test konteyneri kapatılır (`docker compose down -v`); önbellek volume'ları kalır
+- [ ] GitHub Actions'ın gerçekten çalışması (uzak depo yok)
+- [ ] musl statik release binary
+
+## Plan sonrası tamamlananlar
+
+- [x] **qala-types** — `cf3d375`: `ProjectId` ve UUID kimlikleri, `Ident`, `RoleName` / `ProjectRoles` / `AdminRoles`, `TokenHash`, `VerifiedClaims`, `ApiError` + SQLSTATE eşlemesi. Kısıtlı kurucular kaynak taramasıyla denetlenir.
+- [x] **qala-db çekirdeği** — `cf3d375`: `Budget`, `Ctx<Anon|Authed|Service>`, `TenantPool` (transaction başına rol/claim/timeout, bağlantı hijyeni), `ScopedTx`.
+- [x] **Meta DB ve havuz kaydı** — `a8987a3`: `migrations/meta/0001_projects.sql`, zarf şifreleme (ring AES-256-GCM), `MetaDb`, `PoolRegistry` (tembel açılış, `evict`, `evict_idle`).
+- [x] **qala-tenant provisioning** — `8e4cda0`: `Provisioner::provision` / `deprovision`, SCRAM doğrulayıcısı, superuser olmayan yönetim rolüyle testler.
+  - Sapmalar: `p_<id>_sql` şimdilik `NOLOGIN`; durum `provisioning` → `active` (warming yok).
+- [x] **Denetim düzeltmeleri** (2026-12-08, `../DENETIM-RAPORU.md`): `auth.uid()` boş claim'de NULL döner (anon/service);
+  provisioning son durum geçişini denetler; açık havuz tavanı (`RegistryConfig::max_pools`); yalnızca testin
+  kullandığı meta API'leri test desteğine taşındı; boş iskelet crate'ler (`qala-query`, `-settings`, `-jobs`,
+  `-doctor`) ve boş modüller kaldırıldı — kodu yazılırken yeniden eklenir; kökteki çift tasarım dokümanı silindi.
+
+- [x] **Faz 1, en küçük auth dilimi** (2026-12-09): `qala-auth` crate'i, `migrations/meta/0002_auth.sql`
+  (`api_keys`, `signing_keys`), proje içi `auth.users` + `auth.create_user` / `auth.login_lookup`
+  (`SECURITY DEFINER`, yalnızca `anon`'a açık; `user` rolü RLS ile yalnızca kendi satırını, parola özeti hariç görür).
+  Argon2id + semafor, NFC + 15–128 karakter; EdDSA JWT ring ile (D3 sapması, design.md); `qala_pk_` anahtarı;
+  `qala keys create`, `qala serve` gerçek durumla; `evict_idle` her 60 sn. Uçtan uca test: `tests/src/auth.rs`.
+  - Bilinen açık: `auth` şeması `provision` ile kurulur; bundan önce kurulmuş aktif projelere ulaşmaz (tenant migration runner).
+
+- [x] **En küçük veri API'si** (2026-12-09): `qala_db::schema_cache` (fail-closed: `public` + `ENABLE` + `FORCE` RLS,
+  önbelleksiz katalog sorgusu), `qala_db::rest` (`eq` filtreli `GET`, tek satır `POST`; değerler `json_populate_record`
+  ile, kolonlar `Ident`), `Provisioner::run_user_sql` / `qala db push` (geçici `LOGIN` migrator + `SET ROLE owner`,
+  `qala_meta` advisory lock), herkese açık CORS, `examples/notes`. Test: `tests/src/rest.rs` (iki kullanıcı RLS,
+  WITH CHECK, anon 403, açık olmayan tablo 404, `RESET ROLE` kaçışı).
+
+## Sonraki adımlar
+
+- [x] `qala project upgrade <id>`: etkin projede `init_database`'i yeniden çalıştırır (sürümlü tenant migration'ları gelene kadar)
+- [x] `qala doctor`: ortam değişkenleri, bağlantılar, meta migration'ları, yönetim rolü yetkileri, CORS ayarı
+- [ ] Auth tamamlama: refresh tolerans penceresi, `tv` kopyalar arası paylaşımı (şimdilik süreç içi önbellek), parola kara listesi, JWKS
+- [ ] Veri API'si devamı: keyset sayfalama (`order` + `offset` yapıldı), şema önbelleği, `qala.exposed_tables`
+- [~] CORS izin listesi: `qala project cors` yapıldı; kalan diğer `QALA_ENV=production` denetimleri
+- [x] Parola değiştirme (`PUT auth/user`, `tv` artar) ve IP bazlı rate limit (parola / token uçları)
+- [x] `evict_idle`'ı düzenli çağıran görev (`qala serve`, 60 sn)
+- [~] Ana anahtar `QALA_MASTER_KEY`'den (base64, 32 bayt) yüklenir, sürüm sabit 1. Kalan: dosyadan yükleme, rotasyon (DEK yeniden sarma)
+- [x] `qala migrate` (`QALA_META_URL`), `qala project create <slug>`, `qala project provision <id>`
+  (`QALA_ADMIN_URL`, `QALA_MASTER_KEY`); yerel PG 19'da superuser olmayan yönetim rolüyle elle denendi
+- [ ] Outbox işçisi (`qala-jobs`, `pending_ops`) provisioning / silmeyi tetiklesin
+- [ ] Tenant migration runner (sistem şemaları, `warming` durumu)
+- [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
+- [~] qala-server: `ApiError` yanıtı ve CORS var; kalan `RequestId` katmanı (istek başında), trace (istek zaman aşımı 30 sn yapıldı)
+- [ ] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor (rate limit aşaması)
+- [ ] Yeni crate'ler (`qala-query`, `qala-settings`, `qala-jobs`, `qala-doctor` …) ilk kodlarıyla birlikte eklenir

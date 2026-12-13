@@ -1,0 +1,98 @@
+# Docker olmadan çalıştırma
+
+Qala tek bir binary'dir; yanında yalnızca bir PostgreSQL (19+) kümesi gerekir. TLS'i binary
+yapmaz: HTTPS'i önündeki ters vekil (Caddy / nginx) sonlandırır, Qala yalnızca `127.0.0.1`'i dinler.
+
+## 1. PostgreSQL
+
+Meta veritabanı, yönetim rolü ve HTTP sunucusunun rolü (superuser olarak bir kez):
+
+```sql
+CREATE ROLE qala_mgmt LOGIN PASSWORD '...' CREATEROLE CREATEDB BYPASSRLS;
+GRANT pg_signal_backend TO qala_mgmt;
+CREATE DATABASE qala_meta OWNER qala_mgmt;
+-- qala serve bununla çalışır: küme yetkisi yok, meta'da yalnızca gereken tablolar (2. adım)
+CREATE ROLE qala_app LOGIN PASSWORD '...';
+```
+
+`qala_mgmt` rolleri ve veritabanlarını yönetir; bilgileri yalnızca operatörün kabuğunda durur, servisin
+ortamına konmaz. Sızan bir servis ortamı proje verilerine yine ulaştırır (ana anahtar login parolalarını
+açar), ama rol / veritabanı oluşturma ve küme yönetimi yetkisi vermez.
+
+PostgreSQL portunu internete açmayın; yalnızca Qala'nın makinesinden erişilebilsin.
+
+## 2. Derleme ve kurulum
+
+```powershell
+cargo build --release --locked -p qala-cli     # target/release/qala(.exe)
+```
+
+Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
+
+| Değişken | Anlamı |
+|---|---|
+| `QALA_META_URL` | CLI komutları: `postgres://qala_mgmt:...@localhost:5432/qala_meta`; `qala serve`: aynı adres `qala_app` ile |
+| `QALA_ADMIN_URL` | `qala_mgmt`, `.../postgres` veritabanı; yalnızca CLI kullanır, `qala serve` istemez |
+| `QALA_MASTER_KEY` | 32 baytın base64'ü (`openssl rand -base64 32`). **Kaybı, proje sırlarının kaybıdır**: yedekleyin |
+| `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa sunucu başlamaz |
+| `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
+
+```powershell
+qala doctor                        # ortam, bağlantı ve rol yetkilerini denetler; eksikse ne yapılacağını yazar
+qala migrate                       # sonra aşağıdaki grant'ler
+qala project create uygulamam      # "proje 1 hazır"
+qala db push 1 schema.sql
+qala keys create 1                 # qala_pk_1_... → istemciye
+qala keys revoke qala_pk_1_...      # sızan anahtarı kapatır (en geç 60 sn)
+qala project upgrade 1          # sonraki sürümlerde, mevcut projeler için
+qala project cors 1 https://uygulamam.com   # yalnızca bu projeye; --clear ile QALA_CORS_ORIGINS'e döner
+qala serve --listen 127.0.0.1:8080   # QALA_META_URL qala_app ile, QALA_ADMIN_URL yok
+```
+
+`qala migrate`'ten sonra, `qala_meta`'da `qala_mgmt` olarak (yeni sürüm meta'ya tablo eklerse sürüm
+notu ek grant'i yazar):
+
+```sql
+GRANT CONNECT ON DATABASE qala_meta TO qala_app;
+GRANT SELECT ON projects, project_secrets, api_keys, signing_keys, refresh_tokens TO qala_app;
+GRANT INSERT ON signing_keys TO qala_app;
+GRANT INSERT, UPDATE, DELETE ON refresh_tokens TO qala_app;
+```
+
+## 3. HTTPS: Caddy (sertifika otomatik)
+
+```
+api.uygulamam.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+## 4. Servis olarak çalıştırma
+
+**Linux (systemd)**, `/etc/systemd/system/qala.service`:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/qala serve --listen 127.0.0.1:8080
+# yalnızca QALA_META_URL (qala_app), QALA_MASTER_KEY, QALA_ENV, QALA_CORS_ORIGINS
+EnvironmentFile=/etc/qala/env
+User=qala
+Restart=on-failure
+```
+
+**Windows:** [NSSM](https://nssm.cc) ile (`nssm install qala C:\qala\qala.exe serve --listen 127.0.0.1:8080`,
+ortam değişkenlerini `nssm set qala AppEnvironmentExtra ...` ile verin) ya da Görev Zamanlayıcı'da
+"başlangıçta çalıştır" görevi.
+
+## Bilinen sınırlar
+
+- Giriş sınırı süreç içidir: tek kopya çalıştırın.
+- IP sınırı (parola / token uçları, proje ve IP başına dakikada 30) süreç içidir. İstemci IP'si
+  `X-Forwarded-For`'dan yalnızca aynı makinedeki (loopback) vekilden okunur. Caddy bunu kendisi ekler;
+  nginx'te `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` gerekir, yoksa herkes tek IP sayılır.
+- Yedekleme sizin: `pg_dump` (meta + `p_<id>` veritabanları) ve `QALA_MASTER_KEY`.
+- Çıkışta access token'ı kapatan `tv` önbelleği süreç içidir: tek kopya çalıştırın.
+- Yeni binary kurulunca önce `qala migrate` (yeni meta kolonları olmadan tarayıcı çağrıları reddedilir).
+- Qala yeni sürümde tenant nesneleri (ör. `auth.*` fonksiyonları) ekleyebilir. Yeni binary'yi kurduktan sonra her etkin proje için
+  bir kez `qala project upgrade <id>` çalıştırın (tekrar çalıştırılabilir, kullanıcı tablolarına dokunmaz); yapılmazsa
+  ilgili özellik (ör. çıkış, parola değiştirme) eski projelerde hata verir.

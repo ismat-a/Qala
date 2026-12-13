@@ -1,0 +1,410 @@
+//! `qala` komut satırı.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use clap::{Parser, Subcommand};
+use qala_auth::Auth;
+use qala_db::envelope::KEY_LEN;
+use qala_db::{Budget, MasterKey, MetaDb, PoolRegistry, RegistryConfig};
+use qala_tenant::Provisioner;
+use qala_types::ProjectId;
+use qala_types::secret::{ExposeSecret, SecretString};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{Connection, PgConnection};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "qala",
+    version,
+    about = "Qala: açık kaynak PostgreSQL backend platformu"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// HTTP sunucusunu başlatır.
+    Serve {
+        /// Dinlenecek adres.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: SocketAddr,
+    },
+    /// Meta veritabanı migration'larını çalıştırır (`QALA_META_URL`).
+    Migrate,
+    /// Publishable (`pk`) API anahtarı işlemleri.
+    #[command(subcommand)]
+    Keys(KeysCommand),
+    /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
+    #[command(subcommand)]
+    Db(DbCommand),
+    /// Proje işlemleri.
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Kurulum ve küme sağlığını denetler.
+    Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum DbCommand {
+    /// SQL dosyasını tek transaction'da çalıştırır.
+    Push {
+        project: i64,
+        file: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeysCommand {
+    /// Projeye yeni `pk` anahtarı açar; anahtar yalnızca bir kez yazdırılır.
+    Create { project: i64 },
+    /// Anahtarı iptal eder; çalışan sunucular en geç 60 sn içinde reddetmeye başlar.
+    Revoke { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    /// Proje kaydı açar ve veritabanını, rollerini kurar.
+    Create {
+        /// Küçük harf, rakam ve `-`; 3-40 karakter.
+        slug: String,
+    },
+    /// Yarım kalmış kurulumu tamamlar (tekrar çalıştırılabilir).
+    Provision { id: i64 },
+    /// Etkin projeye Qala'nın sonradan eklediği tenant nesnelerini uygular (tekrar çalıştırılabilir).
+    Upgrade { id: i64 },
+    /// Projenin tarayıcı (CORS) izin listesi; çalışan sunucu en geç 60 sn içinde uygular.
+    Cors {
+        id: i64,
+        /// `https://a.com,https://b.com`
+        #[arg(required_unless_present = "clear")]
+        origins: Option<String>,
+        /// Listeyi siler; `QALA_CORS_ORIGINS` geçerli olur.
+        #[arg(long, conflicts_with = "origins")]
+        clear: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    match Cli::parse().command {
+        Command::Serve { listen } => serve(listen).await,
+        Command::Migrate => {
+            let meta = meta()?;
+            meta.migrate().await.context("meta migration başarısız")?;
+            println!("meta migration'ları güncel");
+            Ok(())
+        }
+        Command::Project(ProjectCommand::Cors { id, origins, .. }) => cors(id, origins).await,
+        Command::Project(cmd) => project(cmd).await,
+        Command::Db(DbCommand::Push { project, file }) => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let sql = std::fs::read_to_string(&file)
+                .with_context(|| format!("{} okunamadı", file.display()))?;
+            let meta = meta()?;
+            Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta, master_key()?)
+                .run_user_sql(id, &sql)
+                .await
+                .with_context(|| format!("{} uygulanamadı", file.display()))?;
+            println!("{} proje {id} veritabanına uygulandı", file.display());
+            Ok(())
+        }
+        Command::Keys(KeysCommand::Create { project }) => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            let key = qala_auth::apikey::create(&meta()?, id)
+                .await
+                .context("anahtar yazılamadı (proje var mı?)")?;
+            println!("{}", key.expose_secret());
+            Ok(())
+        }
+        Command::Keys(KeysCommand::Revoke { key }) => {
+            if qala_auth::apikey::revoke(&meta()?, &SecretString::from(key)).await? {
+                println!("anahtar iptal edildi");
+                Ok(())
+            } else {
+                bail!("anahtar bulunamadı veya zaten iptal edilmiş")
+            }
+        }
+        Command::Doctor => doctor().await,
+    }
+}
+
+/// `qala doctor` çıktısı: her denetim bir satır, başarısızsa altında ne yapılacağı.
+#[derive(Default)]
+struct Report {
+    failed: u32,
+}
+
+impl Report {
+    fn check(&mut self, ok: bool, label: &str, hint: &str) {
+        println!("[{}] {label}", if ok { "ok" } else { "HATA" });
+        if !ok {
+            println!("       -> {hint}");
+            self.failed += 1;
+        }
+    }
+
+    fn note(&self, label: &str) {
+        println!("[!] {label}");
+    }
+}
+
+/// Kurulumu denetler: ortam değişkenleri, bağlantılar, migration'lar, yönetim rolünün yetkileri.
+/// Hata varsa sıfırdan farklı çıkış kodu verir.
+async fn doctor() -> anyhow::Result<()> {
+    let mut r = Report::default();
+    let meta_opts = pg_env("QALA_META_URL").ok();
+    let admin_opts = pg_env("QALA_ADMIN_URL").ok();
+    r.check(
+        meta_opts.is_some(),
+        "QALA_META_URL",
+        "ör. postgres://qala_mgmt:...@localhost:5432/qala_meta",
+    );
+    r.check(
+        admin_opts.is_some(),
+        "QALA_ADMIN_URL",
+        "ör. postgres://qala_mgmt:...@localhost:5432/postgres",
+    );
+    r.check(
+        master_key().is_ok(),
+        "QALA_MASTER_KEY",
+        "32 baytın base64'ü: openssl rand -base64 32",
+    );
+
+    if let Some(opts) = meta_opts {
+        match PgConnection::connect_with(&opts).await {
+            Ok(mut c) => {
+                r.check(true, "meta veritabanına bağlanıldı", "");
+                let migrated = sqlx::query("SELECT cors_origins FROM projects LIMIT 1")
+                    .execute(&mut c)
+                    .await
+                    .is_ok();
+                r.check(migrated, "meta migration'ları uygulanmış", "qala migrate");
+            }
+            Err(e) => r.check(false, "meta veritabanına bağlanıldı", &e.to_string()),
+        }
+    }
+
+    if let Some(opts) = admin_opts {
+        match PgConnection::connect_with(&opts).await {
+            Ok(mut c) => {
+                r.check(true, "yönetim bağlantısı açıldı", "");
+                // (superuser, createrole, createdb, bypassrls, pg_signal_backend üyesi, sürüm)
+                let (sup, role, db, rls, signal, ver): (bool, bool, bool, bool, bool, i32) =
+                    sqlx::query_as(
+                        "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls,
+                                pg_has_role(current_user, 'pg_signal_backend', 'member'),
+                                current_setting('server_version_num')::int
+                         FROM pg_roles WHERE rolname = current_user",
+                    )
+                    .fetch_one(&mut c)
+                    .await?;
+                r.check(
+                    ver >= 190_000,
+                    "PostgreSQL 19 veya üstü",
+                    "Qala yalnızca PostgreSQL 19'da test edilir",
+                );
+                r.check(role, "CREATEROLE", "ALTER ROLE <rol> CREATEROLE");
+                r.check(db, "CREATEDB", "ALTER ROLE <rol> CREATEDB");
+                r.check(rls || sup, "BYPASSRLS", "ALTER ROLE <rol> BYPASSRLS");
+                r.check(
+                    signal || sup,
+                    "pg_signal_backend üyeliği",
+                    "GRANT pg_signal_backend TO <rol>",
+                );
+                if sup {
+                    r.note("yönetim rolü superuser: çalışır ama superuser olmayan rol önerilir (docs/deploy.md)");
+                }
+            }
+            Err(e) => r.check(false, "yönetim bağlantısı açıldı", &e.to_string()),
+        }
+    }
+
+    let production = std::env::var("QALA_ENV").is_ok_and(|e| e == "production");
+    let origins = std::env::var("QALA_CORS_ORIGINS");
+    match (&origins, production) {
+        (Ok(csv), _) => r.check(qala_server::parse_origins(csv).is_ok(), "QALA_CORS_ORIGINS biçimi", "https://uygulama.com,... (yol, * ve sondaki / yok)"),
+        (Err(_), true) => r.check(false, "QALA_CORS_ORIGINS", "QALA_ENV=production iken zorunlu"),
+        (Err(_), false) => r.note("QALA_CORS_ORIGINS yok: her origin'den tarayıcı çağrısına açık (yalnızca geliştirme için)"),
+    }
+
+    if r.failed > 0 {
+        bail!("{} denetim başarısız", r.failed);
+    }
+    println!("her şey yolunda");
+    Ok(())
+}
+
+// shortcut: bütçe ve havuz sınırları sabit; ayar modülü (qala-settings) gelince yapılandırılır.
+/// Tüm projelerin aynı anda kullanabileceği bağlantı (PG `max_connections` 100 varsayımıyla).
+const BUDGET: usize = 40;
+const CONNECTIONS_PER_POOL: u32 = 5;
+
+async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
+    let meta_opts = pg_env("QALA_META_URL")?;
+    let meta = MetaDb::connect_lazy(meta_opts.clone(), 4);
+    let master = master_key()?;
+    // Proje veritabanları meta ile aynı kümede.
+    // shortcut: yalnızca host / port / sslmode taşınır, sslrootcert gibi TLS ayarları proje
+    // havuzlarına geçmez; özel CA ile verify-full gereken kurulumda meta seçeneklerinden türetilir.
+    let registry = Arc::new(PoolRegistry::new(
+        meta.clone(),
+        master.clone(),
+        Budget::new(BUDGET),
+        RegistryConfig {
+            host: meta_opts.get_host().to_owned(),
+            port: meta_opts.get_port(),
+            ssl_mode: meta_opts.get_ssl_mode(),
+            max_connections_per_pool: CONNECTIONS_PER_POOL,
+            max_pools: BUDGET / CONNECTIONS_PER_POOL as usize,
+            idle_after: Duration::from_secs(5 * 60),
+        },
+    ));
+    let hashes = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let auth = Arc::new(Auth::new(meta.clone(), master, registry.clone(), hashes)?);
+
+    // Boştaki havuzlar kapanır; aksi halde tavan dolunca yeni projeler beklemeye girer.
+    // Süresi dolan refresh token'lar da silinir (geri dönmeyen kullanıcılarınki dahil).
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let closed = registry.evict_idle().await;
+            if closed > 0 {
+                tracing::debug!(closed, "boştaki proje havuzları kapatıldı");
+            }
+            if let Err(e) = meta.delete_expired_refresh_tokens(10_000).await {
+                tracing::warn!(error = %e, "süresi dolan refresh token'lar silinemedi");
+            }
+        }
+    });
+
+    let origins = cors_origins()?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("{listen} dinlenemedi"))?;
+    tracing::info!(%listen, "qala dinliyor");
+    qala_server::serve(listener, auth, origins, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
+}
+
+/// `QALA_CORS_ORIGINS` yoksa her origin'e açık (geliştirme); `QALA_ENV=production` iken zorunlu.
+fn cors_origins() -> anyhow::Result<Option<Vec<qala_server::HeaderValue>>> {
+    match std::env::var("QALA_CORS_ORIGINS") {
+        Ok(csv) => Ok(Some(
+            qala_server::parse_origins(&csv).map_err(anyhow::Error::msg)?,
+        )),
+        Err(_) if std::env::var("QALA_ENV").is_ok_and(|e| e == "production") => {
+            anyhow::bail!("QALA_ENV=production iken QALA_CORS_ORIGINS zorunlu")
+        }
+        Err(_) => {
+            tracing::warn!("QALA_CORS_ORIGINS yok: her origin'den tarayıcı çağrısına açık");
+            Ok(None)
+        }
+    }
+}
+
+/// `origins` yoksa liste silinir.
+async fn cors(id: i64, origins: Option<String>) -> anyhow::Result<()> {
+    let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+    let list = origins
+        .map(|csv| {
+            let parsed = qala_server::parse_origins(&csv).map_err(anyhow::Error::msg)?;
+            parsed
+                .iter()
+                .map(|h| Ok(h.to_str()?.to_owned()))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .transpose()?;
+    if !meta()?
+        .set_project_cors_origins(id, list.as_deref())
+        .await?
+    {
+        bail!("proje {id} yok");
+    }
+    println!("proje {id} CORS listesi güncellendi");
+    Ok(())
+}
+
+async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
+    let meta = meta()?;
+    let provisioner = Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta.clone(), master_key()?);
+    let id = match cmd {
+        ProjectCommand::Create { slug } => meta
+            .create_project(&slug)
+            .await
+            .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?,
+        ProjectCommand::Provision { id } => {
+            ProjectId::new(id).context("proje kimliği pozitif olmalı")?
+        }
+        ProjectCommand::Cors { .. } => unreachable!("main ayrı işler"),
+        ProjectCommand::Upgrade { id } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            provisioner
+                .upgrade(id)
+                .await
+                .with_context(|| format!("proje {id} güncellenemedi"))?;
+            println!("proje {id} güncel");
+            return Ok(());
+        }
+    };
+    provisioner.provision(id).await.with_context(|| {
+        format!("proje {id} kurulamadı; düzeltip `qala project provision {id}` ile tekrar deneyin")
+    })?;
+    println!("proje {id} hazır");
+    Ok(())
+}
+
+/// Meta veritabanı (`QALA_META_URL`); CLI tek iş yaptığı için iki bağlantı yeter.
+fn meta() -> anyhow::Result<MetaDb> {
+    Ok(MetaDb::connect_lazy(pg_env("QALA_META_URL")?, 2))
+}
+
+fn pg_env(name: &str) -> anyhow::Result<PgConnectOptions> {
+    std::env::var(name)
+        .with_context(|| format!("{name} ortam değişkeni yok"))?
+        .parse()
+        .with_context(|| format!("{name} geçerli bir PostgreSQL adresi değil"))
+}
+
+/// `QALA_MASTER_KEY`: 32 baytın base64'ü (ör. `openssl rand -base64 32`).
+// shortcut: anahtar sürümü sabit 1; rotasyon (DEK yeniden sarma) gelince `QALA_MASTER_KEY_ID` eklenir.
+fn master_key() -> anyhow::Result<Arc<MasterKey>> {
+    let raw = std::env::var("QALA_MASTER_KEY").context("QALA_MASTER_KEY ortam değişkeni yok")?;
+    Ok(Arc::new(MasterKey::from_bytes(1, &decode_key(&raw)?)))
+}
+
+fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
+    let bytes = STANDARD
+        .decode(raw.trim())
+        .context("QALA_MASTER_KEY base64 değil")?;
+    bytes
+        .try_into()
+        .ok()
+        .with_context(|| format!("QALA_MASTER_KEY {KEY_LEN} bayt olmalı"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_key_must_be_32_base64_bytes() {
+        assert_eq!(decode_key(&STANDARD.encode([7u8; 32])).unwrap(), [7u8; 32]);
+        assert!(decode_key(&STANDARD.encode([7u8; 31])).is_err());
+        assert!(decode_key("not base64!").is_err());
+    }
+}

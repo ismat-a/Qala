@@ -1,0 +1,19 @@
+# Yerel test veritabanı. Yalnızca 127.0.0.1'e açılır; şifre yalnızca test içindir.
+#   docker compose -f deploy/compose.yaml up -d db
+#   docker compose -f deploy/compose.yaml down -v
+name: qala-dev
+
+services:
+  db:
+    image: postgres:19
+    environment:
+      POSTGRES_PASSWORD: qala
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql

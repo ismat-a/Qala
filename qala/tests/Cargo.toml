@@ -1,0 +1,24 @@
+[package]
+name = "qala-it"
+description = "PostgreSQL 19 entegrasyon testleri"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+qala-types.workspace = true
+qala-db = { workspace = true, features = ["test-probe"] }
+qala-tenant.workspace = true
+qala-auth.workspace = true
+qala-server.workspace = true
+axum.workspace = true
+tower.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+uuid.workspace = true
