@@ -70,6 +70,16 @@ impl std::fmt::Debug for ClaimedDelivery {
     }
 }
 
+/// Projenin veritabanındaki `qala.events` satırı.
+#[derive(Debug, Clone)]
+pub struct ProjectEvent {
+    pub id: Uuid,
+    pub event: String,
+    pub data: serde_json::Value,
+    /// Unix saniye (kesirli).
+    pub created_at: f64,
+}
+
 /// Bir denemenin sonucu.
 #[derive(Debug, Clone)]
 pub enum DeliveryResult {
@@ -212,6 +222,56 @@ impl MetaDb {
         .execute(self.pool())
         .await?;
         Ok(r.rows_affected())
+    }
+
+    /// Projenin veritabanından taşınan olayları eşleşen her uç nokta için kuyruğa yazar.
+    /// Teslim kimliği olay ve uç noktadan türetilir: aynı olay yeniden taşınırsa (önceki taşıma
+    /// silmeden önce kesildi) yeni teslim açılmaz.
+    pub async fn enqueue_project_events(
+        &self,
+        project: ProjectId,
+        events: &[ProjectEvent],
+    ) -> Result<u64, DbError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<Uuid> = events.iter().map(|e| e.id).collect();
+        let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+        let data: Vec<&serde_json::Value> = events.iter().map(|e| &e.data).collect();
+        let at: Vec<f64> = events.iter().map(|e| e.created_at).collect();
+        let r = sqlx::query(
+            r#"INSERT INTO webhook_deliveries (id, webhook_id, event, payload)
+               SELECT 'msg_' || md5(e.id::text || ':' || w.id::text), w.id, e.event,
+                      json_build_object(
+                          'type', e.event,
+                          'timestamp', to_char(to_timestamp(e.at) AT TIME ZONE 'UTC',
+                                               'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                          'data', e.data)::text
+               FROM unnest($2::uuid[], $3::text[], $4::jsonb[], $5::float8[])
+                    AS e (id, event, data, at)
+               JOIN webhooks w ON w.project_id = $1 AND w.disabled_at IS NULL
+                              AND (e.event = ANY (w.events) OR '*' = ANY (w.events))
+               ON CONFLICT (id) DO NOTHING"#,
+        )
+        .bind(project.get())
+        .bind(&ids)
+        .bind(&names)
+        .bind(&data)
+        .bind(&at)
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Etkin webhook'u olan projeler (olay taşıyıcısının düzenli taradığı).
+    pub async fn projects_with_webhooks(&self) -> Result<Vec<ProjectId>, DbError> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT w.project_id FROM webhooks w JOIN projects p ON p.id = w.project_id
+             WHERE w.disabled_at IS NULL AND p.status = 'active'",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(ids.into_iter().filter_map(ProjectId::new).collect())
     }
 
     /// Zamanı gelmiş en çok `limit` teslimi `lease` süresince kiralar; deneme sayısı artar.

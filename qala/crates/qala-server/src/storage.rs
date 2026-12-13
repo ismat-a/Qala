@@ -193,14 +193,7 @@ pub(crate) async fn upload(
         .await);
     match res {
         Ok(row) => {
-            auth.emit_event(
-                key.project,
-                "storage.object.created",
-                serde_json::json!({
-                    "bucket": bucket, "name": name, "size": size, "content_type": ctype,
-                }),
-            )
-            .await;
+            auth.relay_events_now(key.project).await;
             Ok(json_text(StatusCode::CREATED, row))
         }
         Err(e) => {
@@ -290,12 +283,7 @@ pub(crate) async fn remove(
     {
         tracing::warn!(object = %obj, error = %e, "silinen nesnenin dosyası kaldırılamadı");
     }
-    auth.emit_event(
-        key.project,
-        "storage.object.deleted",
-        serde_json::json!({ "bucket": bucket, "name": name }),
-    )
-    .await;
+    auth.relay_events_now(key.project).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

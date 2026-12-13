@@ -587,6 +587,8 @@ const BUDGET: usize = 40;
 const CONNECTIONS_PER_POOL: u32 = 5;
 /// API anahtarı `last_used_at` toplu yazım aralığı.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
+/// Webhook'u olan projelerde bekleyen olayların taranma aralığı.
+const EVENT_SWEEP: Duration = Duration::from_secs(5);
 
 fn webhook_allow_private() -> bool {
     std::env::var("QALA_WEBHOOK_ALLOW_PRIVATE").is_ok_and(|v| v == "1" || v == "true")
@@ -604,7 +606,7 @@ fn parse_events(s: &str) -> anyhow::Result<Vec<String>> {
     }
     if let Some(bad) = events.iter().find(|e| !qala_webhooks::known_event(e)) {
         bail!(
-            "bilinmeyen olay {bad:?}; geçerli: {} ya da *",
+            "bilinmeyen olay {bad:?}; geçerli: {}, app.<ad> ya da *",
             qala_webhooks::EVENTS.join(", ")
         );
     }
@@ -996,6 +998,33 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         )
         .run(stop_jobs.subscribe()),
     );
+
+    // Olay taşıyıcı: webhook'u olan projelerde `qala.events`'te kalanları (yazmadan hemen sonraki
+    // taşıma başarısızsa ya da olay sahibin kendi tetikleyicisinden geldiyse) kuyruğa alır.
+    {
+        let auth = auth.clone();
+        let meta = meta.clone();
+        let mut stop = stop_jobs.subscribe();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(EVENT_SWEEP);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = stop.changed() => break,
+                }
+                let projects = match meta.projects_with_webhooks().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "webhook'lu projeler okunamadı");
+                        continue;
+                    }
+                };
+                for p in projects {
+                    auth.relay_events_now(p).await;
+                }
+            }
+        });
+    }
 
     // Boştaki havuzlar kapanır; aksi halde tavan dolunca yeni projeler beklemeye girer.
     // Süresi dolan refresh token'lar da silinir (geri dönmeyen kullanıcılarınki dahil).

@@ -155,8 +155,13 @@ qala/
   hatada devre kesici, aynı kimlikle tekrar oynatma, 14 gün saklama). `qala-webhooks`: Standard Webhooks imzası
   (belirtim örneğiyle test), yalnızca https, çözülen ve verilen adres genel değilse bağlanmaz, yönlendirme yok, 10 sn.
   Olaylar: `user.created`, `storage.object.created/deleted`, `webhook.test`. `qala webhooks ...`.
-  Test: `tests/src/webhooks.rs`. Kalan: olay ile iş aynı transaction'da değil (meta ayrı veritabanı; çökmede olay
-  kaybolabilir), tablo değişikliği olayları (realtime günlüğünden), HTTP yönetim API'si, proje başına teslim kotası
+  Test: `tests/src/webhooks.rs`. Kalan: tablo değişikliği olayları (realtime günlüğünden), HTTP yönetim API'si,
+  proje başına teslim kotası
+- [x] Olay kuyruğu (2026-12-13, Faz 6): tenant 0005 `qala.events`. Olaylar işle aynı transaction'da tetikleyiciyle
+  yazılır (`auth.users` INSERT, `storage.objects` INSERT / DELETE); iş geri alınırsa olay da yok. Sahip kendi olayını
+  `qala.emit('app.<ad>', data)` ile yazar (hazır adlar reddedilir). Taşıyıcı commit'ten hemen sonra ve 5 sn'de bir
+  web kancası olan projeleri tarar: `events_take` → meta `webhook_deliveries` (teslim kimliği olay + uç noktadan
+  türetilir, tekrar taşıma çift teslim açmaz) → `events_ack`. Taşınmayan olaylar 7 gün sonra silinir.
 - [x] TOTP ikinci adımı (2026-12-13, Faz 6): meta 0012 `mfa_totp` (sır zarf şifreli, ana anahtar rotasyonu kapsar;
   `last_step` ile aynı kod ikinci kez geçmez), `mfa_recovery_codes` (10 kod, yalnızca özet, tek kullanımlık),
   `mfa_challenges` (parolası doğru giriş: 5 dk, 5 deneme, tek kullanımlık; arada çıkış / parola değişikliği olduysa

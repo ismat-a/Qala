@@ -31,4 +31,4 @@ pub use pool::{TenantConnectOptions, TenantPool};
 pub use registry::{PoolRegistry, RegistryConfig};
 pub use scoped_tx::ScopedTx;
 pub use sqlx::postgres::PgSslMode;
-pub use webhooks::{ClaimedDelivery, DeliveryInfo, DeliveryResult, WebhookInfo};
+pub use webhooks::{ClaimedDelivery, DeliveryInfo, DeliveryResult, ProjectEvent, WebhookInfo};

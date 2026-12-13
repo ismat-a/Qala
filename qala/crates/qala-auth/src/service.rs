@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dashmap::DashMap;
 use qala_db::envelope::{self, SecretPurpose};
 use qala_db::{
-    Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken, Service, TotpFactor,
+    Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, ProjectEvent, RefreshToken, Service,
+    TotpFactor,
 };
 use qala_types::secret::{ExposeSecret, SecretString, TokenHash};
 use qala_types::{ApiKeyId, KeyId, ProjectId, UnixTime, UserId};
@@ -33,6 +34,9 @@ pub use mfa::{
 };
 
 const UNIQUE_VIOLATION: &str = "23505";
+const UNDEFINED_FUNCTION: &str = "42883";
+/// Bir taşımada okunan en çok olay.
+const RELAY_BATCH: i32 = 200;
 /// `tv` önbelleğinin kayıt tavanı.
 const TV_CACHE_CAP: usize = 100_000;
 /// Önbellekteki `tv` bu süreden eskiyse DB'den yeniden okunur: çok kopyalı çalışmada başka
@@ -178,16 +182,65 @@ impl Auth {
         &self.meta
     }
 
-    /// Olayı projenin webhook kuyruğuna yazar. İşlem zaten bittiği için hata isteği bozmaz,
-    /// yalnızca günlüğe yazılır (shortcut: proje ve meta veritabanları ayrı; olay ile iş aynı
-    /// transaction'da değil, bu arada süreç çökerse olay kaybolabilir).
-    pub async fn emit_event(&self, project: ProjectId, event: &str, data: serde_json::Value) {
-        if let Err(e) = self
-            .meta
-            .enqueue_webhook_event(project, event, &data, None)
-            .await
-        {
-            tracing::warn!(%project, event, error = %e, "webhook olayı kuyruğa yazılamadı");
+    /// Projenin veritabanında (`qala.events`) bekleyen olayları webhook teslim kuyruğuna taşır;
+    /// taşınan olay sayısı. Olaylar işin kendi transaction'ında yazılır (tetikleyiciler), burada
+    /// yalnızca taşınır: süreç arada çökerse olay kaybolmaz, sonraki taşımada gider. Tenant
+    /// migration 5'i henüz almamış projede iş yoktur.
+    pub async fn relay_events(&self, project: ProjectId) -> Result<usize, AuthError> {
+        let pool = self.registry.get(project).await?;
+        let mut total = 0;
+        loop {
+            let mut tx = pool.begin(&Ctx::anon(project)).await?;
+            let taken = sqlx::query_as::<_, (Uuid, String, serde_json::Value, f64)>(
+                "SELECT id, event, data, EXTRACT(EPOCH FROM created_at)::float8
+                 FROM qala.events_take($1)",
+            )
+            .bind(RELAY_BATCH)
+            .fetch_all(tx.conn())
+            .await;
+            let rows = match taken {
+                Ok(rows) => rows,
+                Err(sqlx::Error::Database(d))
+                    if d.code().as_deref() == Some(UNDEFINED_FUNCTION) =>
+                {
+                    return Ok(total);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            tx.commit().await?;
+            if rows.is_empty() {
+                return Ok(total);
+            }
+            let n = rows.len();
+            let events: Vec<ProjectEvent> = rows
+                .into_iter()
+                .map(|(id, event, data, created_at)| ProjectEvent {
+                    id,
+                    event,
+                    data,
+                    created_at,
+                })
+                .collect();
+            self.meta.enqueue_project_events(project, &events).await?;
+            let ids: Vec<Uuid> = events.iter().map(|e| e.id).collect();
+            let mut tx = pool.begin(&Ctx::anon(project)).await?;
+            sqlx::query("SELECT qala.events_ack($1)")
+                .bind(&ids)
+                .execute(tx.conn())
+                .await?;
+            tx.commit().await?;
+            total += n;
+            if n < RELAY_BATCH as usize {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Yazma isteğinden sonra hemen taşır; hata isteği bozmaz (olay yerinde kalır, düzenli
+    /// tarama ya da sonraki yazma taşır).
+    pub async fn relay_events_now(&self, project: ProjectId) {
+        if let Err(e) = self.relay_events(project).await {
+            tracing::warn!(%project, error = %e, "olaylar webhook kuyruğuna taşınamadı");
         }
     }
 
@@ -440,12 +493,7 @@ impl Auth {
             Err(e) => return Err(e.into()),
         };
         tx.commit().await?;
-        self.emit_event(
-            project,
-            "user.created",
-            serde_json::json!({ "id": id, "email": email }),
-        )
-        .await;
+        self.relay_events_now(project).await;
         self.session(project, UserId::from_uuid(id), 0, None).await
     }
 
