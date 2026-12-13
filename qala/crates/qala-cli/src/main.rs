@@ -1029,7 +1029,38 @@ fn storage_config() -> anyhow::Result<Option<qala_server::Storage>> {
             .context("QALA_STORAGE_MAX_BYTES pozitif bir sayı olmalı")?,
         Err(_) => qala_server::DEFAULT_STORAGE_MAX_BYTES,
     };
-    Ok(Some(qala_server::Storage::new(dir, max)))
+    let storage = qala_server::Storage::new(dir, max);
+    Ok(Some(match scanner()? {
+        Some(s) => {
+            tracing::info!(scanner = s.name(), "yüklemeler virüs taramasından geçer");
+            storage.with_scanner(s)
+        }
+        None => storage,
+    }))
+}
+
+/// `QALA_CLAMAV=host:port` → ClamAV (`clamd`); `QALA_SCAN=eicar` → yalnızca EICAR test dizesini
+/// tanıyan yerel tarayıcı (geliştirme). İkisi yoksa tarama yok.
+fn scanner() -> anyhow::Result<Option<Arc<dyn qala_server::scan::VirusScanner>>> {
+    if let Ok(addr) = std::env::var("QALA_CLAMAV") {
+        let secs = match std::env::var("QALA_CLAMAV_TIMEOUT_SECS") {
+            Ok(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .context("QALA_CLAMAV_TIMEOUT_SECS pozitif bir sayı olmalı")?,
+            Err(_) => 30,
+        };
+        return Ok(Some(Arc::new(qala_server::scan::Clamd::new(
+            addr,
+            Duration::from_secs(secs),
+        ))));
+    }
+    match std::env::var("QALA_SCAN").as_deref() {
+        Ok("eicar") => Ok(Some(Arc::new(qala_server::scan::Eicar))),
+        Ok(other) => bail!("QALA_SCAN: bilinmeyen tarayıcı {other:?} (yalnızca eicar)"),
+        Err(_) => Ok(None),
+    }
 }
 
 async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
@@ -1240,6 +1271,13 @@ fn production_problems() -> Vec<String> {
         {
             out.push(format!("{name}: {p}"));
         }
+    }
+    if std::env::var("QALA_SCAN").is_ok_and(|v| v == "eicar") {
+        out.push(
+            "QALA_SCAN=eicar: yalnızca test dizesini tanır, gerçek koruma sağlamaz; \
+             QALA_CLAMAV=host:port kullanın"
+                .into(),
+        );
     }
     if webhook_allow_private() {
         out.push(

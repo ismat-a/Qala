@@ -220,6 +220,11 @@ qala/
   başarısızlık). CLI `qala plugin`. Test: `tests/src/plugins.rs`. Tasarımdan sapma: `hooks` Cargo feature'ı yok
   (wasmtime her zaman derlenir); panel yerine CLI. Kalan: `qala.query()`, `qala.fetch()`, signup / dosya / abuse
   hook'ları, MCP ve form yazımlarında hook, kopya / yedekte eklentiler, Rust hook SDK crate'i, süreç izolasyonu
+- [x] Virüs taraması (2026-12-13, Faz 7): `qala_server::scan::VirusScanner` arayüzü; `Clamd` (`INSTREAM`, TCP,
+  zaman aşımı) ve geliştirme için `Eicar`. Storage yüklemesi geçici dosyayı kayıttan önce tarar: zararlı `422` +
+  `qala::audit` günlüğü, tarayıcı hatası `503` (kapalı başarısızlık). `QALA_CLAMAV`, `QALA_SCAN=eicar` (üretimde
+  engellenir). Test: birim (sahte `clamd`), `tests/src/scan.rs`. Kalan: imza güncellemesinden sonra var olan
+  dosyaları yeniden tarama, form dosya alanı (alan henüz yok)
 - [~] Çok sunuculu çalışma (2026-12-13, Faz 7): meta 0017 `nodes`, `rate_counters` (`UNLOGGED`) ve `qala_cluster`
   kanalına `NOTIFY` atan tetikleyiciler (`api_keys` iptal / süre / silme, `signing_keys`, `projects` durum / CORS);
   `tv` olayı çıkış, parola değişimi ve silmede elle. Her düğüm dinler, ilgili önbelleği siler, kopunca tümünü
