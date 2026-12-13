@@ -60,6 +60,9 @@ enum Command {
     /// Giden webhook'lar (Standard Webhooks imzası) ve teslim geçmişi.
     #[command(subcommand)]
     Webhooks(WebhooksCommand),
+    /// Kullanıcı hesabı işlemleri.
+    #[command(subcommand)]
+    Auth(AuthCommand),
     /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
     #[command(subcommand)]
     Db(DbCommand),
@@ -193,6 +196,13 @@ enum KeysCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Telefonunu ve kurtarma kodlarını kaybeden kullanıcının TOTP faktörünü siler; kullanıcı
+    /// bir sonraki girişte yalnızca parolayla girer. Kimliği doğrulandıktan sonra çalıştırın.
+    MfaReset { project: i64, user: uuid::Uuid },
+}
+
+#[derive(Debug, Subcommand)]
 enum SecretsCommand {
     /// Dizindeki dosyalarda Qala anahtarı arar (`.git`, `target`, `node_modules` atlanır).
     /// Gizli (`sk`) anahtar bulunursa çıkış kodu 1; `pk` yalnızca bildirilir.
@@ -286,6 +296,15 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Keys(cmd) => keys(cmd).await,
         Command::Webhooks(cmd) => webhooks(cmd).await,
+        Command::Auth(AuthCommand::MfaReset { project, user }) => {
+            let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
+            if meta()?.delete_totp(id, user).await? {
+                println!("TOTP kaldırıldı (proje {id}, kullanıcı {user})");
+            } else {
+                println!("kullanıcının TOTP faktörü yok (proje {id}, kullanıcı {user})");
+            }
+            Ok(())
+        }
         Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
         Command::Usage { project, days } => usage(project, days).await,
         Command::MasterKey(cmd) => master_key_command(cmd).await,
@@ -1002,6 +1021,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             }
             if let Err(e) = meta.delete_old_webhook_deliveries(10_000).await {
                 tracing::warn!(error = %e, "eski webhook teslimleri silinemedi");
+            }
+            if let Err(e) = meta.delete_expired_mfa_challenges(10_000).await {
+                tracing::warn!(error = %e, "süresi dolan ikinci adım girişleri silinemedi");
             }
         }
     });

@@ -157,6 +157,13 @@ qala/
   Olaylar: `user.created`, `storage.object.created/deleted`, `webhook.test`. `qala webhooks ...`.
   Test: `tests/src/webhooks.rs`. Kalan: olay ile iş aynı transaction'da değil (meta ayrı veritabanı; çökmede olay
   kaybolabilir), tablo değişikliği olayları (realtime günlüğünden), HTTP yönetim API'si, proje başına teslim kotası
+- [x] TOTP ikinci adımı (2026-12-13, Faz 6): meta 0012 `mfa_totp` (sır zarf şifreli, ana anahtar rotasyonu kapsar;
+  `last_step` ile aynı kod ikinci kez geçmez), `mfa_recovery_codes` (10 kod, yalnızca özet, tek kullanımlık),
+  `mfa_challenges` (parolası doğru giriş: 5 dk, 5 deneme, tek kullanımlık; arada çıkış / parola değişikliği olduysa
+  geçmez). RFC 6238 (HMAC-SHA1, 6 hane, 30 sn, ±1 adım), kullanıcı başına 5 hata / 15 dk. Uçlar `auth/mfa`,
+  `auth/mfa/totp`, `auth/mfa/totp/confirm`, `token?grant_type=mfa`; SDK `signIn` → `isMfaChallenge` → `verifyMfa`.
+  `qala auth mfa-reset`. Test: `tests/src/mfa.rs`. Kalan: access token'da `aal` / `amr` iddiası ve adım adım
+  doğrulama (step-up), WebAuthn / passkey, faktör açılınca diğer oturumları kapatma seçeneği.
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

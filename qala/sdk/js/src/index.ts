@@ -38,6 +38,28 @@ export interface Session {
   expires_at?: number;
 }
 
+/** Parola doğru, ikinci adım (TOTP ya da kurtarma kodu) bekleniyor: `auth.verifyMfa`. */
+export interface MfaChallenge {
+  mfa_required: true;
+  mfa_token: string;
+  expires_in: number;
+}
+
+export function isMfaChallenge(r: Session | MfaChallenge): r is MfaChallenge {
+  return (r as MfaChallenge).mfa_required === true;
+}
+
+export interface MfaStatus {
+  totp: "none" | "pending" | "active";
+  recovery_codes_left: number;
+}
+
+/** Yarım TOTP kaydı: `uri` QR kod olarak gösterilir, `secret` elle girmek için. */
+export interface TotpEnrollment {
+  secret: string;
+  uri: string;
+}
+
 /** Sunucunun hata gövdesi `{error: {code, message, request_id}}`. */
 export class QalaError extends Error {
   readonly status: number;
@@ -198,15 +220,51 @@ export class AuthApi {
     return s;
   }
 
-  async signIn(email: string, password: string): Promise<Session> {
-    const s = (await this.#c.request("/v1/auth/token", {
+  /** Kullanıcının TOTP'si açıksa oturum yerine `MfaChallenge` döner (`isMfaChallenge`). */
+  async signIn(email: string, password: string): Promise<Session | MfaChallenge> {
+    const r = (await this.#c.request("/v1/auth/token", {
       method: "POST",
       query: new URLSearchParams({ grant_type: "password" }),
       json: { email, password },
       anonymous: true,
+    })) as Session | MfaChallenge;
+    if (!isMfaChallenge(r)) this.#c.setSession(r);
+    return r;
+  }
+
+  /** İkinci adım: `signIn`'in döndüğü token + uygulamadaki kod ya da bir kurtarma kodu. */
+  async verifyMfa(mfaToken: string, code: string): Promise<Session> {
+    const s = (await this.#c.request("/v1/auth/token", {
+      method: "POST",
+      query: new URLSearchParams({ grant_type: "mfa" }),
+      json: { mfa_token: mfaToken, code },
+      anonymous: true,
     })) as Session;
     this.#c.setSession(s);
     return s;
+  }
+
+  async mfaStatus(): Promise<MfaStatus> {
+    return (await this.#c.request("/v1/auth/mfa")) as MfaStatus;
+  }
+
+  /** Yeni TOTP sırrı; `confirmTotp` ile onaylanana kadar girişi etkilemez. */
+  async enrollTotp(): Promise<TotpEnrollment> {
+    return (await this.#c.request("/v1/auth/mfa/totp", { method: "POST" })) as TotpEnrollment;
+  }
+
+  /** Kaydı onaylar; kurtarma kodları yalnızca bu yanıtta gelir. */
+  async confirmTotp(code: string): Promise<string[]> {
+    const r = (await this.#c.request("/v1/auth/mfa/totp/confirm", {
+      method: "POST",
+      json: { code },
+    })) as { recovery_codes: string[] };
+    return r.recovery_codes;
+  }
+
+  /** TOTP'yi kapatır; geçerli bir kod ya da kurtarma kodu ister. */
+  async disableTotp(code: string): Promise<void> {
+    await this.#c.request("/v1/auth/mfa/totp", { method: "DELETE", json: { code } });
   }
 
   /** Yenileme token'ı tek kullanımlık; başarısızsa oturum silinir. */

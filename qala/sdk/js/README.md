@@ -24,6 +24,14 @@ const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record
 ```
 
 - Erişim token'ı bitmeden 30 sn önce kendiliğinden yenilenir; 401 gelirse bir kez yenileyip tekrar dener. Yenileme de reddedilirse oturum silinir (`onSession(null)`).
+- Kullanıcının TOTP'si açıksa `signIn` oturum yerine ikinci adım döner:
+
+  ```ts
+  const r = await qala.auth.signIn(email, parola);
+  if (isMfaChallenge(r)) await qala.auth.verifyMfa(r.mfa_token, kod); // uygulamadaki kod ya da kurtarma kodu
+  ```
+
+  Kurulum: `enrollTotp()` (QR için `uri`), `confirmTotp(kod)` (kurtarma kodlarını bir kez döner), `mfaStatus()`, `disableTotp(kod)`.
 - Hatalar `QalaError` olarak gelir: `status`, `code`, `message`, `requestId`, `retryAfter`.
 - `delete()` filtresiz çalışmaz.
 - Gizli (`sk`) anahtar RLS'yi atlar: yalnızca sunucuda, ortam değişkeninden kullanın; kaynak koda yazmayın.

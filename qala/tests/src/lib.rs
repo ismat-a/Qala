@@ -16,6 +16,8 @@ mod master_key;
 #[cfg(test)]
 mod mcp;
 #[cfg(test)]
+mod mfa;
+#[cfg(test)]
 mod pg_version;
 #[cfg(test)]
 mod provision;

@@ -193,6 +193,8 @@ pub enum SecretPurpose {
     SigningKey,
     /// Webhook imza sırrı (HMAC-SHA256 anahtarı).
     WebhookSecret,
+    /// Kullanıcının TOTP sırrı (HMAC-SHA1 anahtarı).
+    TotpSecret,
 }
 
 impl SecretPurpose {
@@ -201,6 +203,7 @@ impl SecretPurpose {
             Self::LoginPassword => "login-password",
             Self::SigningKey => "signing-key",
             Self::WebhookSecret => "webhook-secret",
+            Self::TotpSecret => "totp-secret",
         }
     }
 }

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use qala_db::envelope::{self, SecretPurpose};
-use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken, Service};
+use qala_db::{
+    Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken, Service, TotpFactor,
+};
 use qala_types::secret::{ExposeSecret, SecretString, TokenHash};
 use qala_types::{ApiKeyId, KeyId, ProjectId, UnixTime, UserId};
 use serde::Serialize;
@@ -22,6 +24,13 @@ use crate::limiter::ProjectRate;
 use crate::password::{Hasher, Password};
 use crate::refresh::{self, REFRESH_TTL_SECS};
 use crate::usage::{Metric, Usage};
+
+mod mfa;
+
+pub use mfa::{
+    LoginResult, MFA_CHALLENGE_ATTEMPTS, MFA_CHALLENGE_TTL_SECS, MfaRequired, MfaStatus,
+    TotpEnrollment,
+};
 
 const UNIQUE_VIOLATION: &str = "23505";
 /// `tv` önbelleğinin kayıt tavanı.
@@ -106,6 +115,8 @@ pub struct Auth {
     registry: Arc<PoolRegistry>,
     hasher: Hasher,
     limiter: LoginLimiter,
+    /// İkinci adım denemeleri, kullanıcı başına.
+    mfa_limiter: LoginLimiter,
     ip_limiter: LoginLimiter,
     /// Proje → (CORS listesi, okunduğu an).
     cors: DashMap<ProjectId, (CorsList, Instant)>,
@@ -142,6 +153,7 @@ impl Auth {
             registry,
             hasher: Hasher::new(max_concurrent_hashes)?,
             limiter: LoginLimiter::default(),
+            mfa_limiter: LoginLimiter::default(),
             ip_limiter: LoginLimiter::new(IP_MAX_REQUESTS, IP_WINDOW),
             cors: DashMap::new(),
             signing_keys: DashMap::new(),
@@ -443,7 +455,7 @@ impl Auth {
         project: ProjectId,
         email: &str,
         password: &str,
-    ) -> Result<Session, AuthError> {
+    ) -> Result<LoginResult, AuthError> {
         // Biçimi bozuk girdi sayaca ve Argon2'ye ulaşmaz; sayaç anahtarı en çok 254 bayt.
         let email = parse_email(email).map_err(|_| AuthError::InvalidCredentials)?;
         let password = Password::for_login(password).map_err(|_| AuthError::InvalidCredentials)?;
@@ -466,7 +478,7 @@ impl Auth {
         project: ProjectId,
         email: &str,
         password: Password,
-    ) -> Result<Session, AuthError> {
+    ) -> Result<LoginResult, AuthError> {
         let pool = self.registry.get(project).await?;
         let mut tx = pool.begin(&Ctx::anon(project)).await?;
         let row: Option<(Uuid, String, i32)> = sqlx::query_as(
@@ -486,7 +498,7 @@ impl Auth {
         }
         let id = id.ok_or(AuthError::InvalidCredentials)?;
         let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
-        self.session(project, UserId::from_uuid(id), tv, None).await
+        self.after_password(project, id, tv).await
     }
 
     /// Refresh token'ı döndürür: eski token tükenir, aynı oturumda yeni access + refresh çifti döner.

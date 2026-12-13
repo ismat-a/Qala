@@ -6,6 +6,7 @@ pub mod ctx;
 pub mod envelope;
 pub mod error;
 pub mod meta;
+pub mod mfa;
 pub mod ops;
 pub mod pool;
 pub mod realtime;
@@ -24,6 +25,7 @@ pub use meta::{
     ApiKeyInfo, ApiKeyRecord, Idempotency, MetaDb, ProjectStatus, RefreshToken, SessionInfo,
     TenantCredentials,
 };
+pub use mfa::{MfaChallenge, TotpFactor};
 pub use ops::{LeaderLock, Op, OpInfo, OpKind, ProjectInfo, Reconciled};
 pub use pool::{TenantConnectOptions, TenantPool};
 pub use registry::{PoolRegistry, RegistryConfig};
