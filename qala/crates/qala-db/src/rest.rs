@@ -1,4 +1,4 @@
-//! Veri API'sinin en küçük hali: tek tabloda eşitlik filtreli okuma ve tek satır ekleme.
+//! Veri API'si: tek tabloda filtreli okuma (keyset veya offset sayfalama), ekleme, güncelleme, silme.
 //! Değerler hiçbir zaman SQL metnine girmez: JSON parametresi `json_populate_record` ile
 //! tablonun satır tipine çevrilir, kolon adları yalnızca katalogdan gelen `Ident`'lerdir.
 //! Yanıt PostgreSQL'in ürettiği JSON metnidir; Rust ayrıştırmadan iletir.
@@ -16,19 +16,79 @@ use crate::schema_cache::{Table, exposed_table};
 pub const DEFAULT_LIMIT: u32 = 100;
 pub const MAX_LIMIT: u32 = 1000;
 
-// shortcut: `offset` büyüdükçe yavaşlar (PostgreSQL atlanan satırları yine okur); keyset sayfalama gelince `offset` kalır, büyük tablolarda önerilmez.
-/// `?kolon=eq.değer&order=kolon.desc,diğer&limit=n&offset=m` biçimindeki sorgu parametreleri.
+/// `?kolon=op.değer&order=kolon.desc,diğer&limit=n&offset=m` biçimindeki sorgu parametreleri.
+///
+/// Sayfalama: büyük tablolarda `offset` yerine keyset (`order=id&id=gt.<son id>&limit=n`);
+/// `offset` atlanan satırları yine okur.
 #[derive(Debug, Default)]
 pub struct Select {
-    pub eq: Vec<(String, String)>,
+    pub filters: Vec<Filter>,
     /// `(kolon, azalan mı)`
     pub order: Vec<(String, bool)>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
 
+/// Tek kolon koşulu. Değer metin olarak gelir, kolonun tipine PostgreSQL çevirir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    pub column: String,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Eq(String),
+    Neq(String),
+    Gt(String),
+    Gte(String),
+    Lt(String),
+    Lte(String),
+    IsNull,
+    NotNull,
+}
+
+impl Op {
+    /// PostgREST biçimi: `eq.`, `neq.`, `gt.`, `gte.`, `lt.`, `lte.`, `is.null`, `not.is.null`.
+    fn parse(v: &str) -> Option<Self> {
+        if v == "is.null" {
+            return Some(Self::IsNull);
+        }
+        if v == "not.is.null" {
+            return Some(Self::NotNull);
+        }
+        let (op, value) = v.split_once('.')?;
+        let value = value.to_owned();
+        Some(match op {
+            "eq" => Self::Eq(value),
+            "neq" => Self::Neq(value),
+            "gt" => Self::Gt(value),
+            "gte" => Self::Gte(value),
+            "lt" => Self::Lt(value),
+            "lte" => Self::Lte(value),
+            _ => return None,
+        })
+    }
+
+    /// `(SQL işleci, değer)`; değersiz işleçlerde değer `None`.
+    fn sql(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Eq(v) => ("=", Some(v)),
+            Self::Neq(v) => ("<>", Some(v)),
+            Self::Gt(v) => (">", Some(v)),
+            Self::Gte(v) => (">=", Some(v)),
+            Self::Lt(v) => ("<", Some(v)),
+            Self::Lte(v) => ("<=", Some(v)),
+            Self::IsNull => ("IS NULL", None),
+            Self::NotNull => ("IS NOT NULL", None),
+        }
+    }
+}
+
+/// Bir istekte en çok bu kadar filtre (her biri bir `json_populate_record` çağrısı).
+pub const MAX_FILTERS: usize = 32;
+
 impl Select {
-    /// PostgREST biçimi; şimdilik yalnızca `eq.`.
     pub fn from_query(params: Vec<(String, String)>) -> Result<Self, DbError> {
         let mut s = Self::default();
         for (k, v) in params {
@@ -48,14 +108,13 @@ impl Select {
                 let n: u32 = v.parse().map_err(|_| invalid("limit sayı olmalı"))?;
                 s.limit = Some(n.clamp(1, MAX_LIMIT));
             } else {
-                let v = v
-                    .strip_prefix("eq.")
-                    .ok_or_else(|| invalid("filtre biçimi: kolon=eq.değer"))?;
-                // İki değer tek JSON alanına düşer, son değer kazanırdı.
-                if s.eq.iter().any(|(c, _)| *c == k) {
-                    return Err(invalid(format!("aynı kolona birden çok filtre: {k}")));
+                let op = Op::parse(&v).ok_or_else(|| {
+                    invalid("filtre biçimi: kolon=eq|neq|gt|gte|lt|lte.değer, is.null, not.is.null")
+                })?;
+                if s.filters.len() == MAX_FILTERS {
+                    return Err(invalid("çok fazla filtre"));
                 }
-                s.eq.push((k, v.to_owned()));
+                s.filters.push(Filter { column: k, op });
             }
         }
         Ok(s)
@@ -68,7 +127,7 @@ impl Select {
     fn only_filters(&self) -> Result<(), DbError> {
         if self.limit.is_some() || self.offset.is_some() || !self.order.is_empty() {
             return Err(invalid(
-                "güncelleme ve silme yalnızca kolon=eq.değer filtresi alır",
+                "güncelleme ve silme yalnızca kolon filtresi alır (limit, order, offset yok)",
             ));
         }
         Ok(())
@@ -101,16 +160,30 @@ fn column<'t>(table: &'t Table, name: &str) -> Result<&'t Ident, DbError> {
         .ok_or_else(|| invalid(format!("bilinmeyen kolon: {name}")))
 }
 
-/// `eq` filtresi: JSON parametresi ve `_t.kolon = _f.kolon` koşulları (`_t` tablo, `_f` filtre kaydı).
-fn eq_filter(t: &Table, eq: &[(String, String)]) -> Result<(Value, String), DbError> {
-    let mut filter = Map::new();
+/// Filtreler: JSON dizi parametresi (her filtrenin değeri kendi nesnesinde) ve
+/// `_t.kolon > (json_populate_record(NULL::tablo, $p -> i)).kolon` koşulları. Değer satır tipine
+/// PostgreSQL tarafından çevrilir; ifade sabit olduğu için indeksle eşleşir (keyset sayfalama).
+fn filters_sql(t: &Table, filters: &[Filter], param: u8) -> Result<(Value, String), DbError> {
+    let name = t.name();
+    let mut values = Vec::new();
     let mut conds = String::new();
-    for (name, value) in eq {
-        let c = column(t, name)?;
-        conds.push_str(&format!(" AND _t.{c} = _f.{c}"));
-        filter.insert(c.name().to_owned(), Value::String(value.clone()));
+    for f in filters {
+        let c = column(t, &f.column)?;
+        let (op, value) = f.op.sql();
+        match value {
+            None => conds.push_str(&format!(" AND _t.{c} {op}")),
+            Some(v) => {
+                let i = values.len();
+                conds.push_str(&format!(
+                    " AND _t.{c} {op} (json_populate_record(NULL::public.{name}, ${param}::json -> {i})).{c}"
+                ));
+                let mut obj = Map::new();
+                obj.insert(c.name().to_owned(), Value::String(v.to_owned()));
+                values.push(Value::Object(obj));
+            }
+        }
     }
-    Ok((Value::Object(filter), conds))
+    Ok((Value::Array(values), conds))
 }
 
 /// Satırlar, JSON dizi metni olarak.
@@ -125,11 +198,11 @@ pub async fn select<S: RoleState>(
     let mut tx = pool.begin(ctx).await?;
     let t = exposed_table(&mut tx, table).await?;
     let order = q.order_sql(&t)?;
-    let (filter, conds) = eq_filter(&t, &q.eq)?;
+    let (filter, conds) = filters_sql(&t, &q.filters, 1)?;
     let name = t.name();
     let sql = format!(
         "SELECT coalesce(json_agg(_q), '[]')::text FROM (
-           SELECT _t.* FROM public.{name} _t, json_populate_record(NULL::public.{name}, $1::json) _f
+           SELECT _t.* FROM public.{name} _t
            WHERE true{conds}{order} LIMIT $2 OFFSET $3) _q"
     );
     let rows: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -191,7 +264,7 @@ pub async fn update<S: RoleState>(
         return Err(invalid("gövde en az bir kolon içeren JSON nesnesi olmalı"));
     }
     q.only_filters()?;
-    if q.eq.is_empty() {
+    if q.filters.is_empty() {
         return Err(invalid("güncelleme için en az bir filtre gerekli"));
     }
     let mut tx = pool.begin(ctx).await?;
@@ -201,13 +274,12 @@ pub async fn update<S: RoleState>(
         .map(|k| column(&t, k).map(|c| format!("{c} = _b.{c}")))
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
-    let (filter, conds) = eq_filter(&t, &q.eq)?;
+    let (filter, conds) = filters_sql(&t, &q.filters, 2)?;
     let name = t.name();
     let sql = format!(
         "WITH _r AS (
            UPDATE public.{name} _t SET {sets}
-           FROM json_populate_record(NULL::public.{name}, $1::json) _b,
-                json_populate_record(NULL::public.{name}, $2::json) _f
+           FROM json_populate_record(NULL::public.{name}, $1::json) _b
            WHERE true{conds}
            RETURNING _t.*)
          SELECT coalesce(json_agg(_r), '[]')::text FROM _r"
@@ -229,17 +301,16 @@ pub async fn delete<S: RoleState>(
     q: &Select,
 ) -> Result<String, DbError> {
     q.only_filters()?;
-    if q.eq.is_empty() {
+    if q.filters.is_empty() {
         return Err(invalid("silme için en az bir filtre gerekli"));
     }
     let mut tx = pool.begin(ctx).await?;
     let t = exposed_table(&mut tx, table).await?;
-    let (filter, conds) = eq_filter(&t, &q.eq)?;
+    let (filter, conds) = filters_sql(&t, &q.filters, 1)?;
     let name = t.name();
     let sql = format!(
         "WITH _r AS (
            DELETE FROM public.{name} _t
-           USING json_populate_record(NULL::public.{name}, $1::json) _f
            WHERE true{conds}
            RETURNING _t.*)
          SELECT coalesce(json_agg(_r), '[]')::text FROM _r"
@@ -263,9 +334,43 @@ mod tests {
             ("limit".into(), "5000".into()),
         ])
         .unwrap();
-        assert_eq!(q.eq, vec![("owner".to_owned(), "abc".to_owned())]);
+        assert_eq!(
+            q.filters,
+            vec![Filter {
+                column: "owner".into(),
+                op: Op::Eq("abc".into())
+            }]
+        );
         assert_eq!(q.limit, Some(MAX_LIMIT));
-        assert!(Select::from_query(vec![("a".into(), "gt.1".into())]).is_err());
+        let q = Select::from_query(vec![
+            ("a".into(), "gt.1".into()),
+            ("a".into(), "lte.9".into()),
+            ("b".into(), "is.null".into()),
+            ("c".into(), "not.is.null".into()),
+            ("d".into(), "neq.x.y".into()),
+        ])
+        .unwrap();
+        let ops: Vec<&Op> = q.filters.iter().map(|f| &f.op).collect();
+        assert_eq!(
+            ops,
+            [
+                &Op::Gt("1".into()),
+                &Op::Lte("9".into()),
+                &Op::IsNull,
+                &Op::NotNull,
+                &Op::Neq("x.y".into())
+            ]
+        );
+        for bad in ["like.a", "is.true", "1", "not.eq.1"] {
+            assert!(
+                Select::from_query(vec![("a".into(), bad.into())]).is_err(),
+                "{bad}"
+            );
+        }
+        let many = (0..=MAX_FILTERS)
+            .map(|i| (format!("c{i}"), "eq.1".to_owned()))
+            .collect();
+        assert!(Select::from_query(many).is_err());
         let q = Select::from_query(vec![
             ("order".into(), "a.desc,b".into()),
             ("offset".into(), "20".into()),
@@ -281,7 +386,5 @@ mod tests {
             assert!(Select::from_query(vec![(bad.0.into(), bad.1.into())]).is_err());
         }
         assert!(Select::from_query(vec![("limit".into(), "x".into())]).is_err());
-        let twice = vec![("id".into(), "eq.1".into()), ("id".into(), "eq.2".into())];
-        assert!(Select::from_query(twice).is_err());
     }
 }

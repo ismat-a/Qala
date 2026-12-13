@@ -93,8 +93,13 @@ qala/
   sonra etkili), parola kara listesi (`blocklist.rs`: tekrar, dizi, klavye yürüyüşü, gömülü yaygın kelimeler, e-posta / "qala"),
   JWKS (`GET /p/{id}/.well-known/jwks.json`), oturumlar (`GET auth/sessions`, `DELETE auth/sessions/{id}`; meta 0008
   `family_id`). Test: `tests/src/auth.rs`. Kalan: 100 bin kayıtlık kara liste dosyası ve proje ekleri (ayar modülü)
-- [ ] Veri API'si devamı: keyset sayfalama (`order` + `offset` yapıldı), şema önbelleği, `qala.exposed_tables`
-- [~] CORS izin listesi: `qala project cors` yapıldı; kalan diğer `QALA_ENV=production` denetimleri
+- [x] Veri API'si devamı (2026-12-13): `neq / gt / gte / lt / lte / is.null / not.is.null` filtreleri ve keyset sayfalama
+  (her filtre kendi `json_populate_record` kaydında, ifade sabit olduğu için indeksle eşleşir), `qala.exposed_tables`
+  izin listesi (boşsa eski kural), istek kimliği katmanı (`x-request-id`, hata gövdesi, log span'ı, `application_name`).
+  Kalan: şema önbelleği (event trigger + sayaç; şimdilik istek başına iki katalog sorgusu)
+- [x] Prodüksiyon denetimleri: CORS listesi zorunlu; ağ üzerindeki meta / yönetim bağlantısı `sslmode=verify-full` olmadan
+  `qala serve` başlamaz (loopback ve Unix soketi muaf); ana anahtar ortam değişkenindeyse uyarı. `qala doctor` aynısını gösterir.
+  HTTPS vekilde sonlanır; SMTP denetimi e-posta gelince
 - [x] Parola değiştirme (`PUT auth/user`, `tv` artar) ve IP bazlı rate limit (parola / token uçları)
 - [x] `evict_idle`'ı düzenli çağıran görev (`qala serve`, 60 sn)
 - [x] Ana anahtar halkası (2026-12-13): `MasterKeys` (en yüksek sürüm etkin, eskiler yalnızca çözer), `QALA_MASTER_KEY_FILE`

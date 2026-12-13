@@ -38,10 +38,10 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 | `GET /p/{id}/.well-known/jwks.json` | Kimliksiz; access token'ı harici servislerde doğrulamak için Ed25519 açık anahtar |
 | `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
-| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&limit=n` | `apikey`, Bearer varsa `user` rolü yoksa `anon` → JSON dizi |
+| `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&order=kolon.desc&limit=n` | `apikey`, Bearer varsa `user` rolü yoksa `anon` → JSON dizi. Filtreler: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `is.null`, `not.is.null`. Sayfalama: keyset (`order=id&id=gt.<son id>`) veya `offset` |
 | `POST /p/{id}/v1/rest/{tablo}` | `apikey`, Bearer; JSON nesne → `201` eklenen satır |
 
-API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler.
+API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tabloları açar; erişimi grant'ler ve politikalar belirler. `qala.exposed_tables`'a en az bir tablo yazılırsa yalnızca listedekiler açılır. Her yanıt `x-request-id` başlığı taşır; hata gövdesindeki `request_id` ve log satırı aynı değerdir.
 
 ## Yapı
 

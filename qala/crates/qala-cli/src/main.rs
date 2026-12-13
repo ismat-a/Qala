@@ -10,7 +10,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
 use qala_auth::Auth;
 use qala_db::envelope::KEY_LEN;
-use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, OpKind, PoolRegistry, RegistryConfig};
+use qala_db::{
+    Budget, MasterKey, MasterKeys, MetaDb, OpKind, PgSslMode, PoolRegistry, RegistryConfig,
+};
 use qala_jobs::{Outcome, Worker};
 use qala_tenant::Provisioner;
 use qala_types::ProjectId;
@@ -417,7 +419,13 @@ async fn doctor() -> anyhow::Result<()> {
         }
     }
 
-    let production = std::env::var("QALA_ENV").is_ok_and(|e| e == "production");
+    let production = is_production();
+    for p in production_problems() {
+        r.check(false, "QALA_ENV=production", &p);
+    }
+    for w in production_warnings() {
+        r.note(w);
+    }
     let origins = std::env::var("QALA_CORS_ORIGINS");
     match (&origins, production) {
         (Ok(csv), _) => r.check(qala_server::parse_origins(csv).is_ok(), "QALA_CORS_ORIGINS biçimi", "https://uygulama.com,... (yol, * ve sondaki / yok)"),
@@ -438,6 +446,16 @@ const BUDGET: usize = 40;
 const CONNECTIONS_PER_POOL: u32 = 5;
 
 async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
+    let problems = production_problems();
+    if !problems.is_empty() {
+        bail!(
+            "QALA_ENV=production denetimi:\n  - {}",
+            problems.join("\n  - ")
+        );
+    }
+    for w in production_warnings() {
+        tracing::warn!("{w}");
+    }
     let meta_opts = pg_env("QALA_META_URL")?;
     let meta = MetaDb::connect_lazy(meta_opts.clone(), 4);
     let master = master_key()?;
@@ -519,13 +537,61 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_production() -> bool {
+    std::env::var("QALA_ENV").is_ok_and(|e| e == "production")
+}
+
+/// `QALA_ENV=production` iken sunucunun başlamasını engelleyen eksikler (geliştirmede boş).
+/// CORS listesi `cors_origins`'te denetlenir. HTTPS önündeki vekilde (Caddy) sonlanır, SMTP henüz yok.
+fn production_problems() -> Vec<String> {
+    if !is_production() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in ["QALA_META_URL", "QALA_ADMIN_URL"] {
+        if let Ok(opts) = pg_env(name)
+            && let Some(p) = tls_problem(&opts)
+        {
+            out.push(format!("{name}: {p}"));
+        }
+    }
+    out
+}
+
+/// Prodüksiyonda engellemeyen ama önerilmeyen ayarlar.
+fn production_warnings() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if is_production() && std::env::var("QALA_MASTER_KEY").is_ok() {
+        out.push(
+            "ana anahtar ortam değişkeninde (QALA_MASTER_KEY): süreç ortamı döküm ve hata \
+             raporlarına sızabilir; QALA_MASTER_KEY_FILE (izin 0600) önerilir",
+        );
+    }
+    out
+}
+
+/// Ağ üzerinden bağlantı `sslmode=verify-full` olmalı; aynı makine (loopback, Unix soketi) muaf.
+fn tls_problem(opts: &PgConnectOptions) -> Option<String> {
+    let host = opts.get_host();
+    let local = host.starts_with('/')
+        || host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    (!local && !matches!(opts.get_ssl_mode(), PgSslMode::VerifyFull)).then(|| {
+        format!("{host} ağ üzerinde; sslmode=verify-full gerekli (sertifika ve ana makine adı doğrulanır)")
+    })
+}
+
 /// `QALA_CORS_ORIGINS` yoksa her origin'e açık (geliştirme); `QALA_ENV=production` iken zorunlu.
 fn cors_origins() -> anyhow::Result<Option<Vec<qala_server::HeaderValue>>> {
     match std::env::var("QALA_CORS_ORIGINS") {
         Ok(csv) => Ok(Some(
             qala_server::parse_origins(&csv).map_err(anyhow::Error::msg)?,
         )),
-        Err(_) if std::env::var("QALA_ENV").is_ok_and(|e| e == "production") => {
+        Err(_) if is_production() => {
             anyhow::bail!("QALA_ENV=production iken QALA_CORS_ORIGINS zorunlu")
         }
         Err(_) => {
@@ -814,6 +880,18 @@ fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_needs_verified_tls_over_the_network() {
+        let p = |url: &str| tls_problem(&url.parse().unwrap());
+        assert!(p("postgres://u@db.example.com/x").is_some());
+        assert!(p("postgres://u@10.0.0.5/x?sslmode=require").is_some());
+        assert!(p("postgres://u@db.example.com/x?sslmode=verify-full").is_none());
+        assert!(p("postgres://u@localhost/x").is_none());
+        assert!(p("postgres://u@127.0.0.1/x").is_none());
+        assert!(p("postgres://u@[::1]/x").is_none());
+        assert!(p("postgres://u@%2Fvar%2Frun%2Fpostgresql/x").is_none());
+    }
 
     fn line(id: i16, b: u8) -> String {
         format!("{id} {}", STANDARD.encode([b; 32]))

@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::Request;
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 pub use axum::http::HeaderValue;
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -71,6 +73,31 @@ pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -
         .with_state(auth.clone())
         .layer(timeout(REQUEST_TIMEOUT))
         .layer(cors(auth, origins))
+        .layer(middleware::from_fn(request_id))
+}
+
+tokio::task_local! {
+    static REQUEST_ID: RequestId;
+}
+
+/// Bu isteğin kimliği; istek dışında (testler) yeni bir kimlik.
+fn current_request_id() -> RequestId {
+    REQUEST_ID
+        .try_with(|id| *id)
+        .unwrap_or_else(|_| RequestId::from_uuid(uuid::Uuid::now_v7()))
+}
+
+/// Her isteğe uuidv7 kimlik: yanıtta `x-request-id`, hata gövdesinde `request_id`, log satırında ve
+/// veritabanı oturumunun `application_name`'inde aynı değer. İstemcinin gönderdiği kimlik
+/// kullanılmaz (log'lara uydurma kimlik yazdırılamaz).
+async fn request_id(req: Request, next: Next) -> Response {
+    let id = RequestId::from_uuid(uuid::Uuid::now_v7());
+    let span = tracing::info_span!("request", request_id = %id, method = %req.method());
+    let mut res = tracing::Instrument::instrument(REQUEST_ID.scope(id, next.run(req)), span).await;
+    if let Ok(v) = HeaderValue::from_str(&id.to_string()) {
+        res.headers_mut().insert("x-request-id", v);
+    }
+    res
 }
 
 /// Tarayıcıdan çağrı. Projeye liste atanmışsa (`qala project cors`) yalnızca o; yoksa genel liste,
@@ -183,8 +210,7 @@ impl<E: Into<ApiError>> From<E> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        // shortcut: request_id yalnızca hata yanıtında üretilir; tower-http RequestId katmanı gelince istek başında.
-        let request_id = RequestId::from_uuid(uuid::Uuid::now_v7());
+        let request_id = current_request_id();
         if let ApiError::Internal(detail) = &self.0 {
             tracing::error!(%request_id, %detail, "iç hata");
         }
@@ -432,10 +458,21 @@ async fn rest_select(
     let pool = auth.registry().get(project).await?;
     let rows = match bearer(&headers)? {
         Some(t) => {
-            let ctx = auth.authenticate(project, t).await?;
+            let ctx = auth
+                .authenticate(project, t)
+                .await?
+                .with_request_id(current_request_id());
             rest::select(&pool, &ctx, &table, &q).await?
         }
-        None => rest::select(&pool, &Ctx::anon(project), &table, &q).await?,
+        None => {
+            rest::select(
+                &pool,
+                &Ctx::anon(project).with_request_id(current_request_id()),
+                &table,
+                &q,
+            )
+            .await?
+        }
     };
     Ok(json_text(StatusCode::OK, rows))
 }
@@ -452,10 +489,21 @@ async fn rest_insert(
     let pool = auth.registry().get(project).await?;
     let out = match bearer(&headers)? {
         Some(t) => {
-            let ctx = auth.authenticate(project, t).await?;
+            let ctx = auth
+                .authenticate(project, t)
+                .await?
+                .with_request_id(current_request_id());
             rest::insert(&pool, &ctx, &table, &row).await?
         }
-        None => rest::insert(&pool, &Ctx::anon(project), &table, &row).await?,
+        None => {
+            rest::insert(
+                &pool,
+                &Ctx::anon(project).with_request_id(current_request_id()),
+                &table,
+                &row,
+            )
+            .await?
+        }
     };
     Ok(json_text(StatusCode::CREATED, out))
 }
@@ -474,10 +522,22 @@ async fn rest_update(
     let pool = auth.registry().get(project).await?;
     let out = match bearer(&headers)? {
         Some(t) => {
-            let ctx = auth.authenticate(project, t).await?;
+            let ctx = auth
+                .authenticate(project, t)
+                .await?
+                .with_request_id(current_request_id());
             rest::update(&pool, &ctx, &table, &q, &row).await?
         }
-        None => rest::update(&pool, &Ctx::anon(project), &table, &q, &row).await?,
+        None => {
+            rest::update(
+                &pool,
+                &Ctx::anon(project).with_request_id(current_request_id()),
+                &table,
+                &q,
+                &row,
+            )
+            .await?
+        }
     };
     Ok(json_text(StatusCode::OK, out))
 }
@@ -493,10 +553,21 @@ async fn rest_delete(
     let pool = auth.registry().get(project).await?;
     let out = match bearer(&headers)? {
         Some(t) => {
-            let ctx = auth.authenticate(project, t).await?;
+            let ctx = auth
+                .authenticate(project, t)
+                .await?
+                .with_request_id(current_request_id());
             rest::delete(&pool, &ctx, &table, &q).await?
         }
-        None => rest::delete(&pool, &Ctx::anon(project), &table, &q).await?,
+        None => {
+            rest::delete(
+                &pool,
+                &Ctx::anon(project).with_request_id(current_request_id()),
+                &table,
+                &q,
+            )
+            .await?
+        }
     };
     Ok(json_text(StatusCode::OK, out))
 }
@@ -519,6 +590,29 @@ mod tests {
         assert_eq!(slow.status(), StatusCode::SERVICE_UNAVAILABLE);
         let fast = app.oneshot(get("/fast")).await.unwrap();
         assert_eq!(fast.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_its_request_id() {
+        let app = Router::new()
+            .route("/ok", get(|| async {}))
+            .route(
+                "/err",
+                get(|| async { Err::<(), HttpError>(ApiError::NotFound.into()) }),
+            )
+            .layer(middleware::from_fn(request_id));
+        let get = |p: &str| Request::builder().uri(p).body(Body::empty()).unwrap();
+        let ok = app.clone().oneshot(get("/ok")).await.unwrap();
+        let first = ok.headers()["x-request-id"].to_str().unwrap().to_owned();
+        let err = app.oneshot(get("/err")).await.unwrap();
+        let id = err.headers()["x-request-id"].to_str().unwrap().to_owned();
+        assert_ne!(first, id);
+        let body = axum::body::to_bytes(err.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["request_id"], id.as_str());
+        assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 7);
     }
 
     #[test]
