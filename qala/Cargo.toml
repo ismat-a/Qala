@@ -30,6 +30,7 @@ qala-server = { path = "crates/qala-server" }
 qala-webhooks = { path = "crates/qala-webhooks" }
 qala-forms = { path = "crates/qala-forms" }
 qala-webauthn = { path = "crates/qala-webauthn" }
+qala-plugins = { path = "crates/qala-plugins" }
 
 # çalışma zamanı ve HTTP (axum 0.8 serisi; tower-http eklenince 0.6 serisi, 0.7 değil)
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "fs", "io-util"] }
@@ -62,6 +63,12 @@ argon2 = "0.5"
 unicode-normalization = "0.1"
 # akış yardımcıları (axum/hyper üzerinden zaten ağaçta)
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# WASM eklentileri (deny.toml: <48.0.7 yasak). WASI, bileşen modeli, async, önbellek kapalı;
+# yalnızca çekirdek modül + Cranelift. `wat` yalnızca testlerde.
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+wat = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 # CLI, log
 clap = { version = "4", features = ["derive"] }

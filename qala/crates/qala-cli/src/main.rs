@@ -57,6 +57,9 @@ enum Command {
     /// Storage bucket'ları.
     #[command(subcommand)]
     Storage(StorageCommand),
+    /// WASM eklentileri: hook'lar ve `/v1/fn/{ad}` uç noktaları (`docs/plugins.md`).
+    #[command(subcommand)]
+    Plugin(PluginCommand),
     /// Giden webhook'lar (Standard Webhooks imzası) ve teslim geçmişi.
     #[command(subcommand)]
     Webhooks(WebhooksCommand),
@@ -217,6 +220,28 @@ enum SecretsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// Modülü manifestiyle yükler (aynı adlı eklenti varsa değiştirir). Modül derlenir ve ABI ile
+    /// izinler denetlenir; manifestte izin verilmeyen içe aktarım isteyen modül yüklenmez.
+    Add {
+        project: i64,
+        /// `.wasm` dosyası (`wasm32-unknown-unknown`).
+        wasm: PathBuf,
+        /// Manifest; verilmezse modülün yanındaki `qala-plugin.toml`.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Projenin eklentileri.
+    List { project: i64 },
+    /// Eklentiyi siler.
+    Rm { project: i64, name: String },
+    /// Eklentiyi açar.
+    Enable { project: i64, name: String },
+    /// Eklentiyi kapatır (silmeden).
+    Disable { project: i64, name: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum BackupCommand {
     /// Projeyi tek anlık görüntüden boş bir dizine yedekler (şema, kullanıcılar, Storage,
     /// formlar, `public` tabloları).
@@ -339,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Project(ProjectCommand::Cors { id, origins, .. }) => cors(id, origins).await,
         Command::Project(cmd) => project(cmd).await,
         Command::Backup(cmd) => backup(cmd).await,
+        Command::Plugin(cmd) => plugin(cmd).await,
         Command::Db(DbCommand::Push { project, file }) => {
             let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
             let sql = std::fs::read_to_string(&file)
@@ -1610,6 +1636,98 @@ fn provisioner(meta: &MetaDb) -> anyhow::Result<Provisioner> {
 }
 
 /// Meta veritabanı (`QALA_META_URL`); CLI tek iş yaptığı için iki bağlantı yeter.
+async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
+    let meta = meta()?;
+    let pid = |id: i64| ProjectId::new(id).context("proje kimliği pozitif olmalı");
+    match cmd {
+        PluginCommand::Add {
+            project,
+            wasm,
+            manifest,
+        } => {
+            let id = pid(project)?;
+            let mpath = manifest.unwrap_or_else(|| wasm.with_file_name("qala-plugin.toml"));
+            let text = std::fs::read_to_string(&mpath)
+                .with_context(|| format!("{} okunamadı", mpath.display()))?;
+            let m = qala_plugins::Manifest::parse(&text)?;
+            let bytes =
+                std::fs::read(&wasm).with_context(|| format!("{} okunamadı", wasm.display()))?;
+            qala_plugins::Runtime::new()?.validate(&bytes, &m.limits())?;
+            let digest = qala_plugins::digest(&bytes);
+            let mjson = serde_json::to_value(&m)?;
+            meta.put_plugin(
+                id,
+                &qala_db::plugins::NewPlugin {
+                    name: &m.name,
+                    kind: m.kind.as_str(),
+                    events: &m.events,
+                    version: &m.version,
+                    manifest: &mjson,
+                    wasm: &bytes,
+                    sha256: &digest,
+                },
+            )
+            .await?;
+            let l = m.limits();
+            println!(
+                "eklenti {} {} yüklendi (proje {id}, {}): bellek {} KB, yakıt {}, süre {} ms, log {}",
+                m.name,
+                m.version,
+                m.kind.as_str(),
+                l.memory >> 10,
+                l.fuel,
+                l.timeout_ms,
+                if l.log { "açık" } else { "kapalı" }
+            );
+            Ok(())
+        }
+        PluginCommand::List { project } => {
+            for p in meta.list_plugins(pid(project)?).await? {
+                let hex: String = p
+                    .sha256
+                    .iter()
+                    .take(6)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                println!(
+                    "{}\t{}\t{}\t{}\t{} B\t{hex}\t{}\t{}",
+                    p.name,
+                    p.kind,
+                    p.version,
+                    if p.enabled { "açık" } else { "kapalı" },
+                    p.size,
+                    p.updated_at,
+                    p.events.join(",")
+                );
+            }
+            Ok(())
+        }
+        PluginCommand::Rm { project, name } => {
+            anyhow::ensure!(
+                meta.delete_plugin(pid(project)?, &name).await?,
+                "eklenti yok: {name}"
+            );
+            println!("eklenti {name} silindi");
+            Ok(())
+        }
+        PluginCommand::Enable { project, name } => {
+            set_plugin(&meta, pid(project)?, &name, true).await
+        }
+        PluginCommand::Disable { project, name } => {
+            set_plugin(&meta, pid(project)?, &name, false).await
+        }
+    }
+}
+
+async fn set_plugin(meta: &MetaDb, id: ProjectId, name: &str, on: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        meta.set_plugin_enabled(id, name, on).await?,
+        "eklenti yok: {name}"
+    );
+    println!("eklenti {name} {}", if on { "açıldı" } else { "kapatıldı" });
+    Ok(())
+}
+
 fn meta() -> anyhow::Result<MetaDb> {
     Ok(MetaDb::connect_lazy(pg_env("QALA_META_URL")?, 2))
 }

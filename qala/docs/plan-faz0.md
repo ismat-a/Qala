@@ -212,6 +212,14 @@ qala/
   `service`). Tablo / kullanıcı / form işlemleri var olan uçlarla. Test: `tests/src/admin.rs`. Tasarımdan sapma:
   ayrı yönetici hesabı yerine proje gizli anahtarı; ayar değişiklikleri CLI'da. Kalan: yönetici hesabı + roller,
   ayar düzenleme, SQL düzenleyici, depolama gezgini, grafikler
+- [~] Eklenti sistemi (2026-12-13, Faz 7): yeni crate `qala-plugins` (wasmtime 51, yalnızca çekirdek modül +
+  Cranelift; WASI, bileşen modeli, SIMD kapalı). Manifest `qala-plugin.toml` (endpoint | hook, olaylar, bellek / yakıt
+  / süre / log izni, üst sınırlar), ABI v1 (`qala_alloc`, `qala_handle`, isteğe bağlı `qala.log`), içe aktarım
+  denetimi, özetle derlenmiş modül önbelleği, epoch ile süre. Meta 0016 `plugins`. `POST /v1/fn/{ad}`; Data API
+  `POST` / `PATCH` öncesi `before_insert` / `before_update` hook'ları (değiştir / 422 ile reddet, kapalı
+  başarısızlık). CLI `qala plugin`. Test: `tests/src/plugins.rs`. Tasarımdan sapma: `hooks` Cargo feature'ı yok
+  (wasmtime her zaman derlenir); panel yerine CLI. Kalan: `qala.query()`, `qala.fetch()`, signup / dosya / abuse
+  hook'ları, MCP ve form yazımlarında hook, kopya / yedekte eklentiler, Rust hook SDK crate'i, süreç izolasyonu
 - [x] Vektör arama (2026-12-13, Faz 7): `qala project vector <id>` pgvector'ı `public`'e kurar (superuser değilse
   psql satırını verir). `POST /rest/{tablo}/search` `cosine` / `l2` / `inner_product`, k ≤ 100, Data API filtreleri,
   `max_distance`, kolon türü ve boyutu katalogdan doğrulanır, RLS geçerli. Kopya ve geri yükleme eklentileri önce

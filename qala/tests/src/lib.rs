@@ -30,6 +30,8 @@ mod passkey;
 #[cfg(test)]
 mod pg_version;
 #[cfg(test)]
+mod plugins;
+#[cfg(test)]
 mod privacy;
 #[cfg(test)]
 mod provision;
