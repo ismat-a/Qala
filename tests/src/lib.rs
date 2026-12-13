@@ -50,6 +50,8 @@ mod restricted;
 #[cfg(test)]
 mod scan;
 #[cfg(test)]
+mod select;
+#[cfg(test)]
 mod storage;
 #[cfg(test)]
 mod support;

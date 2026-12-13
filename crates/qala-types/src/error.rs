@@ -161,6 +161,8 @@ impl ApiError {
             "22001" => Self::InvalidInput("value too long".into()),
             "23505" | "23P01" | "23503" => Self::Conflict,
             "42501" => Self::Forbidden,
+            // undefined function / datatype mismatch: e.g. `sum()` of a text column
+            "42883" | "42804" => Self::InvalidInput("operation does not apply to this type".into()),
             "57014" => Self::Timeout,
             // lock_timeout, serialization conflict, deadlock, connection limit: retryable
             "55P03" | "40001" | "40P01" | "53300" => Self::Unavailable {
@@ -187,6 +189,7 @@ mod tests {
             ("23505", 409),
             ("23503", 409),
             ("42501", 403),
+            ("42883", 400),
             ("57014", 504),
             ("55P03", 503),
             ("40001", 503),

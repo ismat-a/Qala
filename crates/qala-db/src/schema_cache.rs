@@ -21,6 +21,8 @@ use crate::scoped_tx::ScopedTx;
 pub struct Table {
     name: Ident,
     columns: Vec<Ident>,
+    /// The table comment contains `qala:aggregates`: `count()`, `sum()`... are allowed.
+    aggregates: bool,
 }
 
 impl Table {
@@ -32,6 +34,66 @@ impl Table {
     pub fn column(&self, name: &str) -> Option<&Ident> {
         self.columns.iter().find(|c| c.name() == name)
     }
+
+    pub fn columns(&self) -> &[Ident] {
+        &self.columns
+    }
+
+    /// Aggregates are off unless the owner turns them on (`COMMENT ON TABLE t IS
+    /// 'qala:aggregates'`).
+    pub fn aggregates(&self) -> bool {
+        self.aggregates
+    }
+}
+
+/// A foreign key between two `public` tables (names from the catalog).
+#[derive(Debug, Clone)]
+pub struct ForeignKey {
+    pub name: String,
+    /// The referencing table and its columns.
+    pub from: String,
+    pub from_columns: Vec<String>,
+    /// The referenced table and its columns.
+    pub to: String,
+    pub to_columns: Vec<String>,
+}
+
+/// constraint, referencing table and columns, referenced table and columns
+type FkRow = (String, String, Vec<String>, String, Vec<String>);
+
+/// Foreign keys between `public` tables that touch `table` (either side).
+pub async fn foreign_keys(tx: &mut ScopedTx, table: &str) -> Result<Vec<ForeignKey>, DbError> {
+    let rows: Vec<FkRow> = sqlx::query_as(
+        "SELECT con.conname::text, cl.relname::text,
+                (SELECT array_agg(a.attname::text ORDER BY k.i)
+                 FROM unnest(con.conkey) WITH ORDINALITY k(n, i)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.n),
+                cf.relname::text,
+                (SELECT array_agg(a.attname::text ORDER BY k.i)
+                 FROM unnest(con.confkey) WITH ORDINALITY k(n, i)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.n)
+         FROM pg_catalog.pg_constraint con
+         JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid
+         JOIN pg_catalog.pg_class cf ON cf.oid = con.confrelid
+         WHERE con.contype = 'f'
+           AND cl.relnamespace = 'public'::regnamespace
+           AND cf.relnamespace = 'public'::regnamespace
+           AND (cl.relname = $1 OR cf.relname = $1)
+         ORDER BY 1",
+    )
+    .bind(table)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, from, from_columns, to, to_columns)| ForeignKey {
+            name,
+            from,
+            from_columns,
+            to,
+            to_columns,
+        })
+        .collect())
 }
 
 /// `TableNotFound` if `name` is not an exposed table (same answer as an existing, unexposed one).
@@ -47,23 +109,25 @@ pub async fn exposed_table(tx: &mut ScopedTx, name: &str) -> Result<Table, DbErr
         ""
     };
     let sql = format!(
-        "SELECT c.relname::text, array_agg(a.attname::text ORDER BY a.attnum)
+        "SELECT c.relname::text, array_agg(a.attname::text ORDER BY a.attnum),
+                coalesce(obj_description(c.oid, 'pg_class'), '') ~ '(^|\\s)qala:aggregates(\\s|$)'
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
          WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind IN ('r', 'p')
            AND c.relrowsecurity AND c.relforcerowsecurity{allowlist}
-         GROUP BY c.relname"
+         GROUP BY c.oid, c.relname"
     );
-    let row: Option<(String, Vec<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Option<(String, Vec<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .fetch_optional(tx.conn())
         .await?;
-    let (name, columns) = row.ok_or(DbError::TableNotFound)?;
+    let (name, columns, aggregates) = row.ok_or(DbError::TableNotFound)?;
     let ident = |s: &str| Ident::from_catalog(s).map_err(|_| DbError::Inconsistent("catalog name"));
     Ok(Table {
         name: ident(&name)?,
         columns: columns.iter().map(|c| ident(c)).collect::<Result<_, _>>()?,
+        aggregates,
     })
 }
 
