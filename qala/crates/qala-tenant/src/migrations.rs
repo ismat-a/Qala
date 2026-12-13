@@ -70,6 +70,11 @@ pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
         name: "admin",
         sql: include_str!("../../../migrations/tenant/0010_admin.sql"),
     },
+    TenantMigration {
+        version: 11,
+        name: "oauth",
+        sql: include_str!("../../../migrations/tenant/0011_oauth.sql"),
+    },
 ];
 
 /// Projelerin ulaşması gereken sürüm (meta `projects.schema_version`).

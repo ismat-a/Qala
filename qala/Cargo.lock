@@ -1528,6 +1528,7 @@ dependencies = [
  "qala-auth",
  "qala-db",
  "qala-jobs",
+ "qala-oauth",
  "qala-plugins",
  "qala-server",
  "qala-tenant",
@@ -1573,11 +1574,13 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "base64",
+ "form_urlencoded",
  "futures-util",
  "qala-auth",
  "qala-db",
  "qala-forms",
  "qala-jobs",
+ "qala-oauth",
  "qala-plugins",
  "qala-server",
  "qala-tenant",
@@ -1605,6 +1608,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "qala-oauth"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "form_urlencoded",
+ "http",
+ "qala-webhooks",
+ "ring",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "qala-plugins"
 version = "0.0.0"
 dependencies = [
@@ -1622,12 +1640,15 @@ name = "qala-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "form_urlencoded",
  "futures-util",
  "qala-auth",
  "qala-db",
  "qala-forms",
+ "qala-oauth",
  "qala-plugins",
  "qala-types",
+ "qala-webhooks",
  "ring",
  "serde",
  "serde_json",

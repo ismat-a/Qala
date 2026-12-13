@@ -28,6 +28,7 @@ use crate::usage::{Metric, Usage};
 
 mod cluster;
 mod mfa;
+mod oauth;
 mod passkey;
 mod privacy;
 
@@ -37,6 +38,7 @@ pub use mfa::{
     LoginResult, MFA_CHALLENGE_ATTEMPTS, MFA_CHALLENGE_TTL_SECS, MfaRequired, MfaStatus,
     TotpEnrollment,
 };
+pub use oauth::OAuthLogin;
 pub use passkey::PasskeyOptions;
 pub use privacy::Forgotten;
 

@@ -225,6 +225,13 @@ qala/
   `qala::audit` günlüğü, tarayıcı hatası `503` (kapalı başarısızlık). `QALA_CLAMAV`, `QALA_SCAN=eicar` (üretimde
   engellenir). Test: birim (sahte `clamd`), `tests/src/scan.rs`. Kalan: imza güncellemesinden sonra var olan
   dosyaları yeniden tarama, form dosya alanı (alan henüz yok)
+- [x] OAuth ile giriş (2026-12-13, Faz 7): `qala-oauth` (GitHub, Google, OIDC; code + PKCE S256, SSRF korumalı
+  `Client::fetch`), meta 0018 `oauth_providers` (istemci sırrı zarf şifreli, rotasyona dahil), `oauth_states`,
+  `oauth_codes`; tenant 0011 `auth.identities` + `auth.oauth_login`. Uçlar `/auth/oauth`, `/oauth/{ad}`,
+  `/oauth/{ad}/callback`, `grant_type=oauth_code`; `QALA_PUBLIC_URL`. CLI `qala auth oauth set|list|rm|enable|disable`.
+  Test: `tests/src/oauth.rs` (yerel sahte OIDC sağlayıcı). Tasarımdan sapma: otomatik hesap bağlama yok (e-posta
+  doğrulaması yok), `id_token` / `nonce` yerine userinfo. Kalan: oturumdayken bağlama, Apple, SDK yardımcısı, DPoP,
+  kimliklerin yedek / kopyaya alınması, OIDC discovery
 - [~] Çok sunuculu çalışma (2026-12-13, Faz 7): meta 0017 `nodes`, `rate_counters` (`UNLOGGED`) ve `qala_cluster`
   kanalına `NOTIFY` atan tetikleyiciler (`api_keys` iptal / süre / silme, `signing_keys`, `projects` durum / CORS);
   `tv` olayı çıkış, parola değişimi ve silmede elle. Her düğüm dinler, ilgili önbelleği siler, kopunca tümünü

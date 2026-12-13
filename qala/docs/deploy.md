@@ -42,6 +42,7 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
 | `QALA_PROJECT_RPS` | Data API'de proje başına saniyede istek, süreç başına (varsayılan 200, patlama payı iki katı; `0`: sınır yok). Aşan istek `429` + `Retry-After` alır |
 | `QALA_STORAGE_DIR` | Storage dosyalarının dizini (`<dizin>/<proje>/<nesne id>`). Verilmezse Storage uçları kapalı (`404`). Tek düğüm içindir: birden çok kopya aynı dizini (paylaşılan disk) görmeli. Yedeğe veritabanıyla birlikte alınmalı |
+| `QALA_PUBLIC_URL` | Sunucunun dışarıdan görünen kökü (`https://api.ornek.com`, yol yok). OAuth dönüş adresi bundan kurulur; verilmezse OAuth uçları kapalı (`404`). Ayrıntı: [oauth.md](oauth.md) |
 | `QALA_WEBHOOK_ALLOW_PRIVATE` | `1`: webhook'lar http'ye ve yerel / özel ağ adreslerine de gider. **Yalnızca geliştirme**: prodüksiyonda (`QALA_ENV=production`) sunucu başlamaz. Webhook işçisi her `qala serve` sürecinde çalışır; giden https trafiğine izin verilmeli |
 | `QALA_STORAGE_MAX_BYTES` | Tek dosyanın üst sınırı (varsayılan 50 MiB); bucket'ın `max_bytes`'ı daha küçükse o geçerli. İstek zaman aşımı 30 sn olduğu için büyük dosyalar yavaş bağlantıda kesilebilir |
 | `QALA_CLAMAV` | `host:port`: yüklemeler ClamAV (`clamd`) ile taranır; zararlı `422`, tarayıcıya ulaşılamazsa `503` ([scan.md](scan.md)). `QALA_CLAMAV_TIMEOUT_SECS` varsayılan 30 |
@@ -80,6 +81,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON privacy_requests TO qala_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON passkeys, webauthn_challenges TO qala_app;
 GRANT SELECT ON plugins TO qala_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nodes, rate_counters TO qala_app;
+GRANT SELECT ON oauth_providers TO qala_app;
+GRANT SELECT, INSERT, DELETE ON oauth_states, oauth_codes TO qala_app;
 ```
 
 `sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya

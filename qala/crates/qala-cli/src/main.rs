@@ -209,6 +209,46 @@ enum AuthCommand {
     /// Telefonunu ve kurtarma kodlarını kaybeden kullanıcının TOTP faktörünü siler; kullanıcı
     /// bir sonraki girişte yalnızca parolayla girer. Kimliği doğrulandıktan sonra çalıştırın.
     MfaReset { project: i64, user: uuid::Uuid },
+    /// Dış kimlik sağlayıcıları (GitHub, Google, OIDC) ile giriş.
+    #[command(subcommand)]
+    Oauth(OauthCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum OauthCommand {
+    /// Sağlayıcıyı ekler ya da günceller (istemci sırrı zarf şifrelemesiyle saklanır). Dönüş adresi
+    /// `{QALA_PUBLIC_URL}/p/{proje}/v1/auth/oauth/{ad}/callback`; sağlayıcı konsoluna bu yazılır.
+    Set {
+        project: i64,
+        /// Uçtaki ad (`github`, `google`, `sirket-sso` …): küçük harfle başlar; harf, rakam, `-`, `_`.
+        name: String,
+        /// `github`, `google` ya da `oidc`.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        client_id: String,
+        /// İstemci sırrının bulunduğu dosya (komut satırında sır yazılmaz); `-` standart girdi.
+        #[arg(long)]
+        client_secret_file: PathBuf,
+        /// `oidc` için zorunlu; `github` / `google` hazır değerlerini değiştirir.
+        #[arg(long)]
+        authorize_url: Option<String>,
+        #[arg(long)]
+        token_url: Option<String>,
+        #[arg(long)]
+        userinfo_url: Option<String>,
+        /// Boşlukla ayrılmış kapsamlar; verilmezse türün varsayılanı.
+        #[arg(long)]
+        scopes: Option<String>,
+    },
+    /// Projenin sağlayıcıları.
+    List { project: i64 },
+    /// Sağlayıcıyı siler (bağlı kimlikler kalır; aynı adla yeniden eklenirse çalışır).
+    Rm { project: i64, name: String },
+    /// Sağlayıcıyı açar.
+    Enable { project: i64, name: String },
+    /// Sağlayıcıyı kapatır (silmeden).
+    Disable { project: i64, name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -423,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Auth(AuthCommand::Oauth(cmd)) => oauth(cmd).await,
         Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
         Command::Usage { project, days } => usage(project, days).await,
         Command::MasterKey(cmd) => master_key_command(cmd).await,
@@ -709,6 +750,32 @@ const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
 const NODE_HEARTBEAT: Duration = Duration::from_secs(10);
 /// Webhook'u olan projelerde bekleyen olayların taranma aralığı.
 const EVENT_SWEEP: Duration = Duration::from_secs(5);
+
+/// `QALA_PUBLIC_URL`: sunucunun dışarıdan görünen kökü; OAuth dönüş adresi bundan kurulur.
+/// Verilmezse OAuth uçları 404 döner.
+fn public_url() -> anyhow::Result<Option<String>> {
+    let Ok(url) = std::env::var("QALA_PUBLIC_URL") else {
+        return Ok(None);
+    };
+    let url = url.trim().trim_end_matches('/').to_owned();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://")
+        && webhook_allow_private()
+    {
+        r
+    } else {
+        bail!("QALA_PUBLIC_URL https olmalı (yerel deneme için QALA_WEBHOOK_ALLOW_PRIVATE=1)");
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
+    {
+        bail!("QALA_PUBLIC_URL yalnızca köktür (ör. https://api.ornek.com), yol içermez");
+    }
+    Ok(Some(url))
+}
 
 fn webhook_allow_private() -> bool {
     std::env::var("QALA_WEBHOOK_ALLOW_PRIVATE").is_ok_and(|v| v == "1" || v == "true")
@@ -1078,6 +1145,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let meta = MetaDb::connect_lazy(meta_opts.clone(), 4);
     let master = master_key()?;
     let master_for_hooks = master.clone();
+    let master_for_oauth = master.clone();
     // Proje veritabanları meta ile aynı kümede.
     // shortcut: yalnızca host / port / sslmode taşınır, sslrootcert gibi TLS ayarları proje
     // havuzlarına geçmez; özel CA ile verify-full gereken kurulumda meta seçeneklerinden türetilir.
@@ -1223,6 +1291,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             if let Err(e) = meta.delete_expired_mfa_challenges(10_000).await {
                 tracing::warn!(error = %e, "süresi dolan ikinci adım girişleri silinemedi");
             }
+            if let Err(e) = meta.delete_expired_oauth().await {
+                tracing::warn!(error = %e, "süresi dolan OAuth durumları silinemedi");
+            }
         }
     });
 
@@ -1231,7 +1302,19 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("{listen} dinlenemedi"))?;
     tracing::info!(%listen, "qala dinliyor");
-    qala_server::serve(listener, auth.clone(), origins, storage_config()?, async {
+    let mut router = qala_server::router_with(auth.clone(), origins, storage_config()?);
+    if let Some(url) = public_url()? {
+        tracing::info!(%url, "OAuth girişi açık");
+        router = qala_server::with_oauth(
+            router,
+            qala_server::OAuthWeb::new(
+                url,
+                qala_webhooks::Client::new(webhook_allow_private()),
+                master_for_oauth,
+            ),
+        );
+    }
+    qala_server::serve_router(listener, router, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
@@ -1718,6 +1801,139 @@ fn provisioner(meta: &MetaDb) -> anyhow::Result<Provisioner> {
 }
 
 /// Meta veritabanı (`QALA_META_URL`); CLI tek iş yaptığı için iki bağlantı yeter.
+async fn oauth(cmd: OauthCommand) -> anyhow::Result<()> {
+    let meta = meta()?;
+    let pid = |id: i64| ProjectId::new(id).context("proje kimliği pozitif olmalı");
+    match cmd {
+        OauthCommand::Set {
+            project,
+            name,
+            kind,
+            client_id,
+            client_secret_file,
+            authorize_url,
+            token_url,
+            userinfo_url,
+            scopes,
+        } => {
+            let project = pid(project)?;
+            anyhow::ensure!(
+                name.len() <= 32
+                    && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    && name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    }),
+                "sağlayıcı adı küçük harfle başlar; küçük harf, rakam, `-`, `_` (en çok 32)"
+            );
+            let kind = qala_oauth::Kind::parse(&kind)
+                .with_context(|| format!("bilinmeyen tür: {kind} (github, google, oidc)"))?;
+            let mut config = match kind {
+                qala_oauth::Kind::Github => qala_oauth::Config::github(client_id),
+                qala_oauth::Kind::Google => qala_oauth::Config::google(client_id),
+                qala_oauth::Kind::Oidc => qala_oauth::Config::oidc(
+                    client_id,
+                    authorize_url
+                        .clone()
+                        .context("oidc için --authorize-url gerekli")?,
+                    token_url.clone().context("oidc için --token-url gerekli")?,
+                    userinfo_url
+                        .clone()
+                        .context("oidc için --userinfo-url gerekli")?,
+                ),
+            };
+            if let Some(u) = authorize_url {
+                config.authorize_url = u;
+            }
+            if let Some(u) = token_url {
+                config.token_url = u;
+            }
+            if let Some(u) = userinfo_url {
+                config.userinfo_url = u;
+            }
+            if let Some(sc) = scopes {
+                config.scopes = sc.split_whitespace().map(str::to_owned).collect();
+            }
+            config
+                .validate(webhook_allow_private())
+                .context("sağlayıcı ayarı geçersiz")?;
+            let secret = if client_secret_file.as_os_str() == "-" {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&client_secret_file)
+                    .with_context(|| format!("{} okunamadı", client_secret_file.display()))?
+            };
+            let secret = secret.trim();
+            anyhow::ensure!(
+                !secret.is_empty() && secret.len() <= 4096,
+                "istemci sırrı boş ya da çok uzun"
+            );
+            let sealed = qala_db::envelope::seal_project_secret(
+                &*master_key()?,
+                project,
+                qala_db::SecretPurpose::OAuthClientSecret,
+                secret.as_bytes(),
+            )?;
+            meta.put_oauth_provider(project, &name, &serde_json::to_value(&config)?, &sealed)
+                .await?;
+            println!("sağlayıcı {name} kaydedildi ({:?})", config.kind);
+            match public_url()? {
+                Some(url) => println!(
+                    "sağlayıcı konsoluna dönüş adresi: {url}/p/{project}/v1/auth/oauth/{name}/callback"
+                ),
+                None => println!(
+                    "dönüş adresi: {{QALA_PUBLIC_URL}}/p/{project}/v1/auth/oauth/{name}/callback \
+                     (QALA_PUBLIC_URL sunucuda da verilmeli)"
+                ),
+            }
+            Ok(())
+        }
+        OauthCommand::List { project } => {
+            for p in meta.oauth_providers(pid(project)?).await? {
+                let kind = p.config.get("kind").and_then(|k| k.as_str()).unwrap_or("?");
+                let client = p
+                    .config
+                    .get("client_id")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or("?");
+                println!(
+                    "{}\t{kind}\t{client}\t{}",
+                    p.name,
+                    if p.enabled { "açık" } else { "kapalı" }
+                );
+            }
+            Ok(())
+        }
+        OauthCommand::Rm { project, name } => {
+            anyhow::ensure!(
+                meta.delete_oauth_provider(pid(project)?, &name).await?,
+                "sağlayıcı yok: {name}"
+            );
+            println!("sağlayıcı {name} silindi");
+            Ok(())
+        }
+        OauthCommand::Enable { project, name } => {
+            set_oauth(&meta, pid(project)?, &name, true).await
+        }
+        OauthCommand::Disable { project, name } => {
+            set_oauth(&meta, pid(project)?, &name, false).await
+        }
+    }
+}
+
+async fn set_oauth(meta: &MetaDb, id: ProjectId, name: &str, on: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        meta.set_oauth_provider_enabled(id, name, on).await?,
+        "sağlayıcı yok: {name}"
+    );
+    println!(
+        "sağlayıcı {name} {}",
+        if on { "açıldı" } else { "kapatıldı" }
+    );
+    Ok(())
+}
+
 async fn plugin(cmd: PluginCommand) -> anyhow::Result<()> {
     let meta = meta()?;
     let pid = |id: i64| ProjectId::new(id).context("proje kimliği pozitif olmalı");

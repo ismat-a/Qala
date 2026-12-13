@@ -30,6 +30,20 @@ pub enum SendError {
     Timeout,
     #[error("bağlantı: {0}")]
     Connect(String),
+    #[error("yanıt gövdesi çok büyük ya da okunamadı")]
+    Body,
+}
+
+/// [`Client::fetch`] isteği.
+#[derive(Debug)]
+pub struct Fetch<'a> {
+    pub method: http::Method,
+    pub url: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    /// (content-type, gövde)
+    pub body: Option<(&'a str, Vec<u8>)>,
+    /// Gövde bu kadar baytı aşarsa hata.
+    pub max_body: usize,
 }
 
 /// Ad çözümlemesi: genel olmayan adresler ayıklanır; hiçbiri kalmazsa hata.
@@ -139,6 +153,48 @@ impl Client {
             // Gövde okunmaz; bağlantı bırakılır.
             Ok(Ok(resp)) => Ok(resp.status().as_u16()),
         }
+    }
+}
+
+impl Client {
+    /// Genel istek: aynı SSRF korumaları ve süre sınırı; yanıt gövdesi `max_body`'ye kadar okunur.
+    /// Yönlendirme izlenmez (OAuth token / userinfo uçları için).
+    pub async fn fetch(&self, f: Fetch<'_>) -> Result<(u16, Bytes), SendError> {
+        use http_body_util::BodyExt;
+        let uri = validate_url(f.url, self.allow_private)?;
+        let mut req = Request::builder()
+            .method(f.method)
+            .uri(uri)
+            .header(header::USER_AGENT, USER_AGENT);
+        for (k, v) in f.headers {
+            req = req.header(*k, *v);
+        }
+        let body = match f.body {
+            Some((ctype, b)) => {
+                req = req.header(header::CONTENT_TYPE, ctype);
+                Bytes::from(b)
+            }
+            None => Bytes::new(),
+        };
+        let req = req.body(Full::new(body)).map_err(|_| SendError::Request)?;
+        let work = async {
+            let resp = self
+                .inner
+                .request(req)
+                .await
+                .map_err(|e| SendError::Connect(error_chain(&e)))?;
+            let status = resp.status().as_u16();
+            let limited = http_body_util::Limited::new(resp.into_body(), f.max_body);
+            let bytes = limited
+                .collect()
+                .await
+                .map_err(|_| SendError::Body)?
+                .to_bytes();
+            Ok((status, bytes))
+        };
+        tokio::time::timeout(TIMEOUT, work)
+            .await
+            .map_err(|_| SendError::Timeout)?
     }
 }
 

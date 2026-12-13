@@ -11,6 +11,7 @@ pub mod forms;
 pub mod mcp;
 pub mod meta;
 pub mod mfa;
+pub mod oauth;
 pub mod ops;
 pub mod passkeys;
 pub mod plugins;
