@@ -1283,10 +1283,13 @@ dependencies = [
  "qala-db",
  "qala-types",
  "ring",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
