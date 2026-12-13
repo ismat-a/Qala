@@ -5,6 +5,7 @@ Açık kaynak PostgreSQL backend platformu (Rust). Tasarım: [docs/design.md](do
 Durum: ilk kullanılabilir dilim.
 - **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token, `pk` API anahtarı), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk).
 - **Veri API'si:** RLS altında tek tabloda okuma, ekleme, güncelleme (`PATCH`) ve silme (`DELETE`). Okumada `order=kolon.desc,diğer`, `limit` (en çok 1000) ve `offset`; güncelleme ve silme yalnızca `kolon=eq.değer` filtresi alır ve en az birini ister. `qala db push` ile tablo ve politika.
+- **Proje yaşam döngüsü:** kurulum ve silme outbox'tan (`pending_ops`) çalışır: `qala serve` işçiyi çalıştırır (`QALA_ADMIN_URL` verilmişse), başarısız iş geri çekilmeyle yeniden denenir, hakkı biten dead-letter'a düşer. `qala project delete <id>` geri dönüşüm kutusuna taşır (7 gün, API 410), `qala project restore <id>` geri alır, `--now` hemen siler.
 - **Sürüm yükseltme:** `qala project upgrade <id>` eski projelere sonradan eklenen tenant nesnelerini uygular.
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
@@ -17,7 +18,9 @@ $env:QALA_ADMIN_URL  = "postgres://qala_mgmt:...@localhost:5432/postgres"  # yö
 $env:QALA_MASTER_KEY = "<32 baytın base64'ü>"                         # kaybı = proje sırlarının kaybı; prodüksiyonda QALA_MASTER_KEY_FILE
 qala doctor                         # eksik ortam değişkeni, rol yetkisi, migration varsa söyler
 qala migrate
-qala project create demo-app        # "proje 1 hazır"
+qala project create demo-app        # "proje 1: provision tamam"
+qala project list                   # durum, geri dönüşüm kutusundakilerin kalan süresi
+qala jobs list                      # kurulum / silme kuyruğu, dead-letter (`qala jobs retry <id>`)
 qala db push 1 schema.sql          # tablo + RLS politikaları, p_1_owner olarak
 qala keys create 1                 # qala_pk_1_... (bir kez gösterilir)
 qala keys revoke qala_pk_1_...      # iptal; çalışan sunucu en geç 60 sn içinde reddeder
@@ -43,6 +46,7 @@ API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tablo
 | `crates/qala-types` | Newtype'lar, `Ident`, `RoleName`, `VerifiedClaims`, `ApiError`; IO yok |
 | `crates/qala-db` | Meta DB, zarf şifreleme, `TenantPool`, bütçe, `ScopedTx`, `PoolRegistry`, açık tablolar, REST sorguları |
 | `crates/qala-tenant` | Rol ve veritabanı provisioning / silme; proje içi `auth` şeması |
+| `crates/qala-jobs` | Outbox işçisi (`SKIP LOCKED`, kira, dead-letter) ve tek liderli uzlaştırıcı |
 | `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` API anahtarı, kayıt / giriş |
 | `crates/qala-server` | axum router: `/health`, `/ready`, auth uçları |
 | `crates/qala-cli` | `qala` binary'si |
@@ -53,7 +57,7 @@ API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tablo
 | `examples/` | Örnek siteler (`notes`: tek HTML dosyası) |
 
 Bağımlılık yönü: `qala-types` ← `qala-db` ← modüller ← `qala-server` ← `qala-cli`.
-Tasarımdaki diğer crate'ler (`qala-query`, `qala-settings`, `qala-jobs`, `qala-doctor` …)
+Tasarımdaki diğer crate'ler (`qala-query`, `qala-settings`, `qala-doctor` …)
 ilk kodlarıyla birlikte eklenir; boş iskelet tutulmaz.
 
 ## Docker ile derleme (Windows'a Rust kurmadan)

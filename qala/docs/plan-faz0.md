@@ -99,9 +99,13 @@ qala/
   Test: `tests/src/master_key.rs`. Kalan: KMS / donanım anahtarı (gerekirse)
 - [x] `qala migrate` (`QALA_META_URL`), `qala project create <slug>`, `qala project provision <id>`
   (`QALA_ADMIN_URL`, `QALA_MASTER_KEY`); yerel PG 19'da superuser olmayan yönetim rolüyle elle denendi
-- [ ] Outbox işçisi (`qala-jobs`, `pending_ops`) provisioning / silmeyi tetiklesin
+- [x] Outbox işçisi (2026-12-13): `qala-jobs`, `pending_ops` (kira + `attempts` sahiplik kanıtı, 2^n sn geri
+  çekilme, dead-letter), proje kaydı ile kurulum işi tek transaction'da; uzlaştırıcı `pg_try_advisory_lock` lideriyle
+  süresi dolan geri dönüşüm kutusunu silmeye devreder, işi kaybolmuş yarım projeleri kuyruğa döndürür.
+  Y2 geri dönüşüm kutusu: `soft_deleted` (410), `qala project delete/restore/list`, `qala jobs list/retry/run`;
+  çalışan sunucular etkin olmayan projelerin havuzunu 60 sn içinde kapatır. Test: `tests/src/jobs.rs`
 - [ ] Tenant migration runner (sistem şemaları, `warming` durumu)
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [~] qala-server: `ApiError` yanıtı ve CORS var; kalan `RequestId` katmanı (istek başında), trace (istek zaman aşımı 30 sn yapıldı)
 - [ ] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor (rate limit aşaması)
-- [ ] Yeni crate'ler (`qala-query`, `qala-settings`, `qala-jobs`, `qala-doctor` …) ilk kodlarıyla birlikte eklenir
+- [ ] Yeni crate'ler (`qala-query`, `qala-settings`, `qala-doctor` …) ilk kodlarıyla birlikte eklenir (`qala-jobs` eklendi)

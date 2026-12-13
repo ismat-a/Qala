@@ -15,6 +15,7 @@ qala-server.workspace = true
 qala-types.workspace = true
 qala-db.workspace = true
 qala-tenant.workspace = true
+qala-jobs.workspace = true
 qala-auth.workspace = true
 sqlx.workspace = true
 base64.workspace = true

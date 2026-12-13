@@ -150,6 +150,22 @@ async fn unknown_or_inactive_projects_leave_no_entry() {
     let pool = reg.get(p.id).await.unwrap();
     assert_eq!(current_user(&pool, &p).await, format!("{}_anon", p.name()));
 
+    // geri dönüşüm kutusu: başka süreçte yapılmış olsa da periyodik denetim havuzu kapatır, 410
+    assert_eq!(reg.evict_inactive().await.unwrap(), 0);
+    assert!(
+        meta.db
+            .soft_delete_project(p.id, Duration::from_secs(3600))
+            .await
+            .unwrap()
+    );
+    assert_eq!(reg.evict_inactive().await.unwrap(), 1);
+    assert!(pool.begin(&Ctx::anon(p.id)).await.is_err());
+    assert!(matches!(reg.get(p.id).await, Err(DbError::ProjectGone(_))));
+    assert!(reg.is_empty());
+    assert!(meta.db.restore_project(p.id).await.unwrap());
+    let pool = reg.get(p.id).await.unwrap();
+    assert_eq!(current_user(&pool, &p).await, format!("{}_anon", p.name()));
+
     // silme: durum değişir, havuz kayıttan çıkar ve kapanır
     meta.set_status(p.id, ProjectStatus::Deleting).await;
     reg.evict(p.id).await;

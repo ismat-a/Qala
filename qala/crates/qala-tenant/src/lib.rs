@@ -1,5 +1,5 @@
 //! Proje yaşam döngüsü: rol ve veritabanı provisioning ve silme.
-//! Sırada (docs/plan-faz0.md): kullanıcı migration'ları, tenant migration runner, geri dönüşüm kutusu (Y2).
+//! Sırada (docs/plan-faz0.md): kullanıcı migration'ları, tenant migration runner.
 
 pub mod error;
 pub mod provision;

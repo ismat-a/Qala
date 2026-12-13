@@ -24,6 +24,9 @@ pub enum ProjectStatus {
     Provisioning,
     Warming,
     Active,
+    /// Geri dönüşüm kutusunda: API 410 döner, `restore` ile geri alınır; süresi dolunca
+    /// uzlaştırıcı silme akışına devreder.
+    SoftDeleted,
     Deleting,
     Deleted,
 }
@@ -34,6 +37,7 @@ impl ProjectStatus {
             Self::Provisioning => "provisioning",
             Self::Warming => "warming",
             Self::Active => "active",
+            Self::SoftDeleted => "soft_deleted",
             Self::Deleting => "deleting",
             Self::Deleted => "deleted",
         }
@@ -44,6 +48,7 @@ impl ProjectStatus {
             "provisioning" => Self::Provisioning,
             "warming" => Self::Warming,
             "active" => Self::Active,
+            "soft_deleted" => Self::SoftDeleted,
             "deleting" => Self::Deleting,
             "deleted" => Self::Deleted,
             _ => return None,
@@ -87,13 +92,18 @@ impl MetaDb {
         Ok(())
     }
 
-    /// Yeni proje kaydı (`provisioning`); kimlik meta'dan gelir.
+    /// Yeni proje kaydı (`provisioning`) ve kurulum işi, tek transaction'da (outbox): kayıt
+    /// varsa iş de vardır. Kimlik meta'dan gelir.
     pub async fn create_project(&self, slug: &str) -> Result<ProjectId, DbError> {
+        let mut tx = self.pool.begin().await?;
         let id: i64 = sqlx::query_scalar("INSERT INTO projects (slug) VALUES ($1) RETURNING id")
             .bind(slug)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
-        ProjectId::new(id).ok_or(DbError::Inconsistent("projects.id pozitif değil"))
+        let id = ProjectId::new(id).ok_or(DbError::Inconsistent("projects.id pozitif değil"))?;
+        crate::ops::enqueue_in(&mut tx, crate::ops::OpKind::Provision, id).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn project_status(&self, id: ProjectId) -> Result<Option<ProjectStatus>, DbError> {
@@ -479,6 +489,10 @@ impl MetaDb {
         Ok(conn)
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn close(&self) {
         self.pool.close().await;
     }
@@ -514,7 +528,7 @@ const SIGNING_KEYS: SealedTable = SealedTable {
     update: "UPDATE signing_keys SET master_key_id = $2, wrapped_dek = $3 WHERE ctid = $1::tid",
 };
 
-fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {
+pub(crate) fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {
     ProjectStatus::parse(s).ok_or(DbError::Inconsistent("projects.status bilinmeyen değer"))
 }
 
@@ -528,6 +542,7 @@ mod tests {
             ProjectStatus::Provisioning,
             ProjectStatus::Warming,
             ProjectStatus::Active,
+            ProjectStatus::SoftDeleted,
             ProjectStatus::Deleting,
             ProjectStatus::Deleted,
         ] {

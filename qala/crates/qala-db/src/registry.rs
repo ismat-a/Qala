@@ -121,6 +121,17 @@ impl PoolRegistry {
         }
     }
 
+    /// Meta'da artık etkin olmayan projelerin havuzlarını kapatır (geri dönüşüm kutusu, silme;
+    /// başka düğümde veya CLI'da yapılmış olabilir). Periyodik çağrılır; kapatılan sayıyı döner.
+    pub async fn evict_inactive(&self) -> Result<usize, DbError> {
+        let open: Vec<ProjectId> = self.pools.iter().map(|e| *e.key()).collect();
+        let inactive = self.meta.inactive_projects(&open).await?;
+        for project in &inactive {
+            self.evict(*project).await;
+        }
+        Ok(inactive.len())
+    }
+
     /// `idle_after` süresince istenmemiş ve kimsenin tutmadığı havuzları kapatır.
     /// Periyodik olarak çağrılır; kapatılan havuz sayısını döner.
     pub async fn evict_idle(&self) -> usize {
@@ -191,6 +202,7 @@ impl PoolRegistry {
                     status: creds.status,
                 });
             }
+            ProjectStatus::SoftDeleted => return Err(DbError::ProjectGone(project)),
             ProjectStatus::Deleting | ProjectStatus::Deleted => {
                 return Err(DbError::ProjectNotFound(project));
             }

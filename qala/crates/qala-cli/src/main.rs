@@ -10,7 +10,8 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
 use qala_auth::Auth;
 use qala_db::envelope::KEY_LEN;
-use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, PoolRegistry, RegistryConfig};
+use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, OpKind, PoolRegistry, RegistryConfig};
+use qala_jobs::{Outcome, Worker};
 use qala_tenant::Provisioner;
 use qala_types::ProjectId;
 use qala_types::secret::{ExposeSecret, SecretString};
@@ -50,8 +51,21 @@ enum Command {
     /// Ana anahtar halkası: durum, yeni anahtar, rotasyon.
     #[command(subcommand)]
     MasterKey(MasterKeyCommand),
+    /// Arka plan işleri (outbox): kurulum ve silme kuyruğu.
+    #[command(subcommand)]
+    Jobs(JobsCommand),
     /// Kurulum ve küme sağlığını denetler.
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCommand {
+    /// Kuyruktaki işler (dead-letter dahil).
+    List,
+    /// Dead-letter'daki işi kuyruğa döndürür.
+    Retry { id: i64 },
+    /// Kuyruk boşalana kadar işleri bu süreçte çalıştırır (sunucu çalışmıyorken).
+    Run,
 }
 
 #[derive(Debug, Subcommand)]
@@ -91,11 +105,26 @@ enum KeysCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
-    /// Proje kaydı açar ve veritabanını, rollerini kurar.
+    /// Proje kaydı açar ve veritabanını, rollerini kurar. Kurulum işi kuyruğa yazılır ve bu
+    /// süreçte çalıştırılır; başarısız olursa sunucunun işçisi yeniden dener.
     Create {
         /// Küçük harf, rakam ve `-`; 3-40 karakter.
         slug: String,
     },
+    /// Projeler (silinmişler hariç).
+    List,
+    /// Projeyi geri dönüşüm kutusuna taşır: API 410 döner, süre dolunca kalıcı silinir.
+    Delete {
+        id: i64,
+        /// Geri dönüşüm kutusunda kalacağı gün (en az 1).
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+        /// Geri dönüşüm kutusunu atlar; veritabanı hemen silinir (geri alınamaz).
+        #[arg(long)]
+        now: bool,
+    },
+    /// Geri dönüşüm kutusundaki projeyi geri alır.
+    Restore { id: i64 },
     /// Yarım kalmış kurulumu tamamlar (tekrar çalıştırılabilir).
     Provision { id: i64 },
     /// Etkin projeye Qala'nın sonradan eklediği tenant nesnelerini uygular (tekrar çalıştırılabilir).
@@ -157,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::MasterKey(cmd) => master_key_command(cmd).await,
+        Command::Jobs(cmd) => jobs(cmd).await,
         Command::Doctor => doctor().await,
     }
 }
@@ -427,7 +457,28 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         },
     ));
     let hashes = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let auth = Arc::new(Auth::new(meta.clone(), master, registry.clone(), hashes)?);
+    let auth = Arc::new(Auth::new(
+        meta.clone(),
+        master.clone(),
+        registry.clone(),
+        hashes,
+    )?);
+
+    // Outbox işçisi: yönetim rolü (`QALA_ADMIN_URL`) verilmişse bu süreçte çalışır.
+    let (stop_jobs, jobs_stopped) = tokio::sync::watch::channel(false);
+    let jobs = match std::env::var("QALA_ADMIN_URL") {
+        Ok(_) => {
+            let prov = Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta.clone(), master);
+            let worker = Worker::new(meta.clone(), prov).with_registry(registry.clone());
+            Some(tokio::spawn(worker.run(jobs_stopped)))
+        }
+        Err(_) => {
+            tracing::warn!(
+                "QALA_ADMIN_URL yok: bu süreç arka plan işlerini (kurulum, silme) çalıştırmaz"
+            );
+            None
+        }
+    };
 
     // Boştaki havuzlar kapanır; aksi halde tavan dolunca yeni projeler beklemeye girer.
     // Süresi dolan refresh token'lar da silinir (geri dönmeyen kullanıcılarınki dahil).
@@ -438,6 +489,12 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             let closed = registry.evict_idle().await;
             if closed > 0 {
                 tracing::debug!(closed, "boştaki proje havuzları kapatıldı");
+            }
+            // Başka süreçte silinmiş / geri dönüşüm kutusuna alınmış projeler.
+            match registry.evict_inactive().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(closed = n, "etkin olmayan projelerin havuzları kapatıldı"),
+                Err(e) => tracing::warn!(error = %e, "proje durumları okunamadı"),
             }
             if let Err(e) = meta.delete_expired_refresh_tokens(10_000).await {
                 tracing::warn!(error = %e, "süresi dolan refresh token'lar silinemedi");
@@ -454,6 +511,10 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    let _ = stop_jobs.send(true);
+    if let Some(jobs) = jobs {
+        let _ = jobs.await;
+    }
     Ok(())
 }
 
@@ -497,19 +558,57 @@ async fn cors(id: i64, origins: Option<String>) -> anyhow::Result<()> {
 
 async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
     let meta = meta()?;
-    let provisioner = Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta.clone(), master_key()?);
     let id = match cmd {
         ProjectCommand::Create { slug } => meta
             .create_project(&slug)
             .await
             .context("proje kaydı açılamadı (slug geçersiz veya kullanılıyor olabilir)")?,
         ProjectCommand::Provision { id } => {
-            ProjectId::new(id).context("proje kimliği pozitif olmalı")?
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            meta.enqueue_op(OpKind::Provision, id).await?;
+            id
         }
         ProjectCommand::Cors { .. } => unreachable!("main ayrı işler"),
+        ProjectCommand::List => {
+            for p in meta.list_projects().await? {
+                let note = p
+                    .deletes_in_secs
+                    .map(|s| format!("  ({} sonra kalıcı silinir)", human_secs(s)))
+                    .unwrap_or_default();
+                println!("{:>6}  {:<40}  {}{note}", p.id, p.slug, p.status);
+            }
+            return Ok(());
+        }
+        ProjectCommand::Delete { id, days, now } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            if now {
+                if !meta.delete_project_now(id).await? {
+                    bail!("proje {id} yok veya zaten siliniyor");
+                }
+                id
+            } else {
+                let retention = Duration::from_secs(u64::from(days) * 24 * 3600);
+                if !meta.soft_delete_project(id, retention).await? {
+                    bail!("proje {id} yok veya etkin değil");
+                }
+                println!(
+                    "proje {id} geri dönüşüm kutusunda; {days} gün sonra kalıcı silinir \
+                     (`qala project restore {id}` ile geri alınır)"
+                );
+                return Ok(());
+            }
+        }
+        ProjectCommand::Restore { id } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            if !meta.restore_project(id).await? {
+                bail!("proje {id} geri dönüşüm kutusunda değil");
+            }
+            println!("proje {id} geri alındı");
+            return Ok(());
+        }
         ProjectCommand::Upgrade { id } => {
             let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
-            provisioner
+            provisioner(&meta)?
                 .upgrade(id)
                 .await
                 .with_context(|| format!("proje {id} güncellenemedi"))?;
@@ -517,11 +616,91 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    provisioner.provision(id).await.with_context(|| {
-        format!("proje {id} kurulamadı; düzeltip `qala project provision {id}` ile tekrar deneyin")
-    })?;
-    println!("proje {id} hazır");
+    let worker = Worker::new(meta.clone(), provisioner(&meta)?);
+    let outcomes = worker.drain_project(id).await?;
+    for o in &outcomes {
+        match o {
+            Outcome::Done(op) | Outcome::Obsolete(op) => println!("proje {id}: {} tamam", op.kind),
+            Outcome::Retry { op, error } | Outcome::Dead { op, error } => bail!(
+                "proje {id}: {} başarısız: {error}\nİş kuyrukta; sunucunun işçisi yeniden dener \
+                 (`qala jobs list`, `qala jobs run`)",
+                op.kind
+            ),
+            Outcome::Lost(op) => println!("proje {id}: {} başka işçide sürüyor", op.kind),
+        }
+    }
+    if outcomes.is_empty() {
+        println!(
+            "proje {id}: çalıştırılacak iş yok (kuyrukta bekliyor olabilir: `qala jobs list`)"
+        );
+    }
     Ok(())
+}
+
+async fn jobs(cmd: JobsCommand) -> anyhow::Result<()> {
+    let meta = meta()?;
+    match cmd {
+        JobsCommand::List => {
+            for op in meta.list_ops().await? {
+                let state = if op.dead {
+                    "dead-letter".to_owned()
+                } else if op.due_in_secs > 0 {
+                    format!("{} sonra", human_secs(op.due_in_secs))
+                } else {
+                    "sırada".to_owned()
+                };
+                println!(
+                    "{:>6}  {:<11}  proje {:<6}  deneme {}/{}  {state}",
+                    op.id, op.kind, op.project, op.attempts, op.max_attempts
+                );
+                if let Some(e) = op.last_error {
+                    println!("        son hata: {e}");
+                }
+            }
+        }
+        JobsCommand::Retry { id } => {
+            if !meta.retry_op(id).await? {
+                bail!("iş {id} dead-letter'da değil veya aynı türden canlı iş var");
+            }
+            println!("iş {id} kuyruğa döndü");
+        }
+        JobsCommand::Run => {
+            let worker = Worker::new(meta.clone(), provisioner(&meta)?);
+            worker.reconcile_once().await?;
+            let mut n = 0;
+            while let Some(o) = worker.run_one(None).await? {
+                n += 1;
+                let op = o.op();
+                let state = match &o {
+                    Outcome::Done(_) => "tamam".to_owned(),
+                    Outcome::Obsolete(_) => "geçersiz, çıkarıldı".to_owned(),
+                    Outcome::Retry { error, .. } => format!("yeniden denenecek: {error}"),
+                    Outcome::Dead { error, .. } => format!("dead-letter: {error}"),
+                    Outcome::Lost(_) => "başka işçiye geçti".to_owned(),
+                };
+                println!("iş {} ({} proje {}): {state}", op.id, op.kind, op.project);
+            }
+            println!("{n} iş çalıştı");
+        }
+    }
+    Ok(())
+}
+
+fn human_secs(s: i64) -> String {
+    match s {
+        s if s >= 86_400 => format!("{} gün", s / 86_400),
+        s if s >= 3_600 => format!("{} saat", s / 3_600),
+        s if s >= 60 => format!("{} dk", s / 60),
+        s => format!("{s} sn"),
+    }
+}
+
+fn provisioner(meta: &MetaDb) -> anyhow::Result<Provisioner> {
+    Ok(Provisioner::new(
+        pg_env("QALA_ADMIN_URL")?,
+        meta.clone(),
+        master_key()?,
+    ))
 }
 
 /// Meta veritabanı (`QALA_META_URL`); CLI tek iş yaptığı için iki bağlantı yeter.
