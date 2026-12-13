@@ -54,6 +54,18 @@ The JS SDK: `cd sdk/js && npm test`, type check with `npx -p typescript@6.0.2 ts
 PostgreSQL 19 + pgvector, `qala secrets scan .` (no secret keys in the repository), a check that `aws-lc-rs` is not in the
 dependency tree, `cargo-deny`, and the SDK tests and type check.
 
+## Releases
+
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`), run `cargo update -w`, and add a section with
+   the same version to `CHANGELOG.md` (`## <version> (<date>)`).
+2. Merge that change to `main` with CI green.
+3. Tag the merge commit and push the tag: `git tag -a v<version> -m "Qala <version>" && git push origin v<version>`.
+
+`.github/workflows/release.yml` then builds the static binary, checks that `qala --version` matches the tag, and
+creates the GitHub release with `qala-x86_64-linux-musl`, its `.sha256` file and the CHANGELOG section as notes. A tag
+with a `-` (for example `v0.1.0-alpha`) is marked as a pre-release. To rebuild the files of an existing release, run
+the workflow by hand with the tag.
+
 ## Building with Docker (without installing Rust on Windows)
 
 ```powershell

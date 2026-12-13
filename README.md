@@ -12,6 +12,9 @@ its own database with auth, a REST Data API under row-level security, Storage, R
 
 Status: first usable slice. Full list: [docs/features.md](docs/features.md).
 
+Download: a static Linux binary is attached to each [GitHub release](https://github.com/ismat-a/Qala/releases);
+changes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Quick start
 
 ```sh

@@ -1,0 +1,81 @@
+name: release
+
+# Pushing a tag such as v0.1.0-alpha builds the static Linux binary, checks that its version matches the tag, and
+# attaches the binary and its SHA-256 checksum to the GitHub release for that tag. The release is created from the
+# matching CHANGELOG.md section when it does not exist yet; a tag with a "-" (alpha, beta, rc) is marked as a pre-release.
+# Run it by hand on an existing tag to rebuild and replace the files.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.1.0-alpha"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  linux-musl:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "Tag $TAG does not match workspace version $version"
+            exit 1
+          fi
+          if ! grep -q "^## $version " CHANGELOG.md; then
+            echo "CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+      - name: Toolchain and musl target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p qala-cli
+      - name: Check it is static, runs and reports the version
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/qala
+          file "$bin" | grep -q 'static' || { file "$bin"; exit 1; }
+          "$bin" --version | grep -qF "${TAG#v}" || { "$bin" --version; exit 1; }
+          strip "$bin"
+          mkdir -p dist && cp "$bin" dist/qala-x86_64-linux-musl
+          (cd dist && sha256sum qala-x86_64-linux-musl > qala-x86_64-linux-musl.sha256 && cat qala-x86_64-linux-musl.sha256)
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version=${TAG#v}
+          awk -v v="$version" '
+            index($0, "## " v " ") == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > dist/notes.md
+          test -s dist/notes.md
+      - name: Create the release or replace its files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files="dist/qala-x86_64-linux-musl dist/qala-x86_64-linux-musl.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
+          else
+            pre=""
+            case "$TAG" in *-*) pre="--prerelease" ;; esac
+            gh release create "$TAG" $files --verify-tag --title "Qala ${TAG#v}" --notes-file dist/notes.md $pre
+          fi
