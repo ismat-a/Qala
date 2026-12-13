@@ -1,0 +1,144 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createClient, QalaError, type Session } from "../src/index.ts";
+
+interface Call {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+/** Sıradaki yanıtları dönen sahte `fetch`; gelen istekleri kaydeder. */
+function fake(...responses: Response[]) {
+  const calls: Call[] = [];
+  const fn = async (url: string | URL | Request, init: RequestInit = {}) => {
+    calls.push({
+      url: String(url),
+      method: init.method ?? "GET",
+      headers: init.headers as Record<string, string>,
+      body: init.body,
+    });
+    const r = responses.shift();
+    assert.ok(r, `beklenmeyen istek: ${url}`);
+    return r;
+  };
+  return { calls, fetch: fn as typeof fetch };
+}
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+const session = (n: number, expiresIn = 900): Session => ({
+  access_token: `a${n}`,
+  refresh_token: `r${n}`,
+  token_type: "Bearer",
+  expires_in: expiresIn,
+  session_id: "s",
+  user: { id: "u1", email: "ali@ornek.com" },
+});
+
+test("giriş oturumu saklar ve sonraki isteklere Bearer ekler", async () => {
+  const f = fake(json(200, session(1)), json(200, { id: "u1", email: "ali@ornek.com" }));
+  const saved: (Session | null)[] = [];
+  const c = createClient({ url: "https://api.test/", project: 7, key: "pk", fetch: f.fetch, onSession: (s) => saved.push(s) });
+  await c.auth.signIn("ali@ornek.com", "parola");
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/auth/token?grant_type=password");
+  assert.equal(f.calls[0].headers.authorization, undefined);
+  assert.equal(f.calls[0].headers.apikey, "pk");
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { email: "ali@ornek.com", password: "parola" });
+  assert.equal(saved.length, 1);
+  assert.ok(saved[0]?.expires_at);
+  const u = await c.auth.user();
+  assert.equal(u.email, "ali@ornek.com");
+  assert.equal(f.calls[1].headers.authorization, "Bearer a1");
+});
+
+test("süresi dolmak üzere olan token istekten önce yenilenir", async () => {
+  const f = fake(json(200, session(2)), json(200, []));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: { ...session(1), expires_at: Date.now() + 1000 } });
+  await c.from("notes").select();
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/auth/token?grant_type=refresh_token");
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { refresh_token: "r1" });
+  assert.equal(f.calls[1].headers.authorization, "Bearer a2");
+  assert.equal(c.session?.refresh_token, "r2");
+});
+
+test("401 alınca bir kez yenileyip tekrar dener; yenileme de 401 ise oturum silinir", async () => {
+  const err = () => json(401, { error: { code: "unauthorized", message: "yetkisiz", request_id: "rid" } });
+  const f = fake(err(), json(200, session(2)), json(200, [{ id: 1 }]));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
+  assert.deepEqual(await c.from("notes").select(), [{ id: 1 }]);
+  assert.equal(f.calls[2].headers.authorization, "Bearer a2");
+
+  const g = fake(err(), err());
+  const d = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: g.fetch, session: session(1) });
+  await assert.rejects(async () => await d.from("notes").select(), (e: unknown) => e instanceof QalaError && e.status === 401);
+  assert.equal(d.session, null);
+});
+
+test("sorgu kurucusu filtre, sıra ve sayfalamayı Data API biçiminde yazar", async () => {
+  const f = fake(json(200, []), json(200, [{ id: 3 }]), json(201, { id: 9 }), json(200, []));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  type Note = { id: number; body: string; done: boolean | null };
+  await c.from<Note>("notes").select().gt("id", 10).eq("body", "a b").isNull("done").order("id", { desc: true }).limit(5).offset(10);
+  const u = new URL(f.calls[0].url);
+  assert.equal(u.pathname, "/p/7/v1/rest/notes");
+  assert.deepEqual([...u.searchParams], [
+    ["id", "gt.10"],
+    ["body", "eq.a b"],
+    ["done", "is.null"],
+    ["order", "id.desc"],
+    ["limit", "5"],
+    ["offset", "10"],
+  ]);
+  await c.from<Note>("notes").update({ done: true }, { idempotencyKey: "k1" }).eq("id", 3);
+  assert.equal(f.calls[1].method, "PATCH");
+  assert.equal(f.calls[1].headers["idempotency-key"], "k1");
+  assert.deepEqual(JSON.parse(f.calls[1].body as string), { done: true });
+  assert.deepEqual(await c.from<Note>("notes").insert({ body: "x" }), { id: 9 });
+  assert.equal(f.calls[2].method, "POST");
+  await c.from<Note>("notes").delete().eq("id", 3);
+  assert.equal(f.calls[3].method, "DELETE");
+  await assert.rejects(async () => await c.from<Note>("notes").delete().limit(1), TypeError);
+});
+
+test("hata gövdesi QalaError olur; Retry-After okunur", async () => {
+  const f = fake(json(429, { error: { code: "rate_limited", message: "yavaş", request_id: "r9" } }, { "retry-after": "2" }));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await assert.rejects(async () => await c.from("notes"), (e: unknown) => {
+    assert.ok(e instanceof QalaError);
+    assert.equal(e.code, "rate_limited");
+    assert.equal(e.requestId, "r9");
+    assert.equal(e.retryAfter, 2);
+    return true;
+  });
+});
+
+test("storage: ad parçaları kodlanır, içerik türü gönderilir", async () => {
+  const f = fake(
+    json(201, { id: "o", name: "u1/ç ay.txt", owner: "u1", size: 5, content_type: "text/plain", created_at: "" }),
+    new Response("selam", { status: 200 }),
+    json(200, []),
+    new Response(null, { status: 204 }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await c.storage.upload("docs", "u1/ç ay.txt", "selam", { contentType: "text/plain" });
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/storage/docs/u1/%C3%A7%20ay.txt");
+  assert.equal(f.calls[0].method, "PUT");
+  assert.equal(f.calls[0].headers["content-type"], "text/plain");
+  assert.equal(await (await c.storage.download("docs", "u1/ç ay.txt")).text(), "selam");
+  await c.storage.list("docs", { prefix: "u1/", limit: 10 });
+  assert.equal(f.calls[2].url, "https://api.test/p/7/v1/storage/docs?prefix=u1%2F&limit=10");
+  await c.storage.remove("docs", "u1/ç ay.txt");
+  assert.equal(f.calls[3].method, "DELETE");
+});
+
+test("çıkış oturumu siler ve yenileme token'ını sunucuya bildirir", async () => {
+  const f = fake(new Response(null, { status: 204 }));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
+  await c.auth.signOut();
+  assert.equal(c.session, null);
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { refresh_token: "r1" });
+  assert.throws(() => createClient({ url: "x", project: 0, key: "pk" }), TypeError);
+});

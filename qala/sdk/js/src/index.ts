@@ -1,0 +1,422 @@
+// Qala istemcisi (Faz 4, ilk dilim). Bağımlılık yok: yalnızca `fetch`.
+// Node'da derleme adımı olmadan çalışır (tür silme, Node 22.18+); bu yüzden yalnızca silinebilir
+// TypeScript sözdizimi kullanılır (enum, namespace, parametre özelliği yok).
+//
+// Anahtar: tarayıcıda yalnızca yayımlanabilir (`qala_pk_...`) anahtar. Gizli (`qala_sk_...`)
+// anahtar RLS'yi atlar; yalnızca sunucuda, ortam değişkeninden okunur.
+
+export type Fetch = typeof fetch;
+
+export interface ClientOptions {
+  /** Qala sunucusu, ör. `https://api.ornek.com`. */
+  url: string;
+  /** Proje kimliği. */
+  project: number;
+  /** API anahtarı. */
+  key: string;
+  /** Test ve özel ortamlar için. */
+  fetch?: Fetch;
+  /** Oturum değişince çağrılır (kaydetmek için); çıkışta `null`. */
+  onSession?: (session: Session | null) => void;
+  /** Önceden kaydedilmiş oturum. */
+  session?: Session | null;
+}
+
+export interface User {
+  id: string;
+  email: string;
+}
+
+export interface Session {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
+  session_id: string;
+  user: User;
+  /** İstemcinin hesapladığı bitiş (unix ms). */
+  expires_at?: number;
+}
+
+/** Sunucunun hata gövdesi `{error: {code, message, request_id}}`. */
+export class QalaError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId: string | undefined;
+  readonly retryAfter: number | undefined;
+
+  constructor(status: number, code: string, message: string, requestId?: string, retryAfter?: number) {
+    super(message);
+    this.name = "QalaError";
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+    this.retryAfter = retryAfter;
+  }
+}
+
+/** Erişim token'ı bitmeden bu kadar önce yenilenir. */
+const REFRESH_MARGIN_MS = 30_000;
+
+type Body = BodyInit | null | undefined;
+
+interface RequestOptions {
+  method?: string;
+  query?: URLSearchParams;
+  json?: unknown;
+  body?: Body;
+  headers?: Record<string, string>;
+  /** Oturum token'ı eklenmez (auth uçları). */
+  anonymous?: boolean;
+  /** Yanıt gövdesi ham döner. */
+  raw?: boolean;
+}
+
+export class QalaClient {
+  readonly auth: AuthApi;
+  readonly storage: StorageApi;
+  readonly #url: string;
+  readonly #key: string;
+  readonly #fetch: Fetch;
+  readonly #onSession: ((s: Session | null) => void) | undefined;
+  #session: Session | null;
+  #refreshing: Promise<Session> | null = null;
+
+  constructor(opts: ClientOptions) {
+    if (!Number.isInteger(opts.project) || opts.project <= 0) {
+      throw new TypeError("project pozitif bir tam sayı olmalı");
+    }
+    this.#url = `${opts.url.replace(/\/+$/, "")}/p/${opts.project}`;
+    this.#key = opts.key;
+    this.#fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#onSession = opts.onSession;
+    this.#session = opts.session ?? null;
+    this.auth = new AuthApi(this);
+    this.storage = new StorageApi(this);
+  }
+
+  /** Data API sorgusu: `client.from("notes").select().eq("id", 1)`. */
+  from<T = Record<string, unknown>>(table: string): Table<T> {
+    return new Table<T>(this, table);
+  }
+
+  get session(): Session | null {
+    return this.#session;
+  }
+
+  /** @internal */
+  setSession(s: Session | null): void {
+    if (s && s.expires_at === undefined) {
+      s = { ...s, expires_at: Date.now() + s.expires_in * 1000 };
+    }
+    this.#session = s;
+    this.#onSession?.(s);
+  }
+
+  /** @internal Süresi dolmak üzereyse yeniler; aynı anda tek yenileme. */
+  async accessToken(force = false): Promise<string | null> {
+    const s = this.#session;
+    if (!s) return null;
+    const due = s.expires_at !== undefined && s.expires_at - Date.now() < REFRESH_MARGIN_MS;
+    if (!force && !due) return s.access_token;
+    this.#refreshing ??= this.auth.refresh().finally(() => {
+      this.#refreshing = null;
+    });
+    return (await this.#refreshing).access_token;
+  }
+
+  /** @internal */
+  async request(path: string, opts: RequestOptions = {}): Promise<unknown> {
+    const send = async (token: string | null) => {
+      const headers: Record<string, string> = { apikey: this.#key, ...opts.headers };
+      if (token) headers.authorization = `Bearer ${token}`;
+      let body: Body = opts.body;
+      if (opts.json !== undefined) {
+        headers["content-type"] = "application/json";
+        body = JSON.stringify(opts.json);
+      }
+      const q = opts.query && [...opts.query].length ? `?${opts.query}` : "";
+      return this.#fetch(`${this.#url}${path}${q}`, { method: opts.method ?? "GET", headers, body });
+    };
+    let token = opts.anonymous ? null : await this.accessToken();
+    let res = await send(token);
+    // Token sunucuda geçersiz sayıldıysa (ör. saat farkı) bir kez yenileyip tekrar dener.
+    if (res.status === 401 && token) {
+      token = await this.accessToken(true);
+      res = await send(token);
+    }
+    if (!res.ok) throw await toError(res);
+    if (opts.raw) return res;
+    if (res.status === 204) return null;
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  }
+}
+
+async function toError(res: Response): Promise<QalaError> {
+  let code = "http_error";
+  let message = `HTTP ${res.status}`;
+  let requestId = res.headers.get("x-request-id") ?? undefined;
+  try {
+    const b = (await res.json()) as { error?: { code?: string; message?: string; request_id?: string } };
+    code = b.error?.code ?? code;
+    message = b.error?.message ?? message;
+    requestId = b.error?.request_id ?? requestId;
+  } catch {
+    // Gövde JSON değil (ör. zaman aşımı); durum kodu yeter.
+  }
+  const ra = res.headers.get("retry-after");
+  return new QalaError(res.status, code, message, requestId, ra ? Number(ra) : undefined);
+}
+
+export function createClient(opts: ClientOptions): QalaClient {
+  return new QalaClient(opts);
+}
+
+export class AuthApi {
+  readonly #c: QalaClient;
+
+  constructor(c: QalaClient) {
+    this.#c = c;
+  }
+
+  async signUp(email: string, password: string): Promise<Session> {
+    const s = (await this.#c.request("/v1/auth/signup", {
+      method: "POST",
+      json: { email, password },
+      anonymous: true,
+    })) as Session;
+    this.#c.setSession(s);
+    return s;
+  }
+
+  async signIn(email: string, password: string): Promise<Session> {
+    const s = (await this.#c.request("/v1/auth/token", {
+      method: "POST",
+      query: new URLSearchParams({ grant_type: "password" }),
+      json: { email, password },
+      anonymous: true,
+    })) as Session;
+    this.#c.setSession(s);
+    return s;
+  }
+
+  /** Yenileme token'ı tek kullanımlık; başarısızsa oturum silinir. */
+  async refresh(): Promise<Session> {
+    const cur = this.#c.session;
+    if (!cur) throw new QalaError(401, "unauthorized", "oturum yok");
+    try {
+      const s = (await this.#c.request("/v1/auth/token", {
+        method: "POST",
+        query: new URLSearchParams({ grant_type: "refresh_token" }),
+        json: { refresh_token: cur.refresh_token },
+        anonymous: true,
+      })) as Session;
+      this.#c.setSession(s);
+      return s;
+    } catch (e) {
+      if (e instanceof QalaError && e.status === 401) this.#c.setSession(null);
+      throw e;
+    }
+  }
+
+  async signOut(): Promise<void> {
+    const cur = this.#c.session;
+    this.#c.setSession(null);
+    if (!cur) return;
+    await this.#c.request("/v1/auth/logout", {
+      method: "POST",
+      json: { refresh_token: cur.refresh_token },
+      anonymous: true,
+    });
+  }
+
+  async user(): Promise<User> {
+    return (await this.#c.request("/v1/auth/user")) as User;
+  }
+}
+
+type Op = "eq" | "neq" | "gt" | "gte" | "lt" | "lte";
+
+export interface WriteOptions {
+  /** Ağ hatasında güvenle tekrar denemek için; aynı anahtarla gelen tekrar aynı yanıtı alır. */
+  idempotencyKey?: string;
+}
+
+/** Bir tablo üzerindeki sorgu. Filtreler zincirlenir, `await` ile çalışır. */
+export class Table<T> implements PromiseLike<T[]> {
+  readonly #c: QalaClient;
+  readonly #table: string;
+  readonly #query = new URLSearchParams();
+  #method = "GET";
+  #body: unknown = undefined;
+  #headers: Record<string, string> = {};
+
+  constructor(c: QalaClient, table: string) {
+    this.#c = c;
+    this.#table = table;
+  }
+
+  select(): this {
+    this.#method = "GET";
+    return this;
+  }
+
+  /** Tek satır ekler; eklenen satırı döndürür. */
+  insert(row: Partial<T>, opts: WriteOptions = {}): Promise<T> {
+    return this.#c.request(this.#path(), {
+      method: "POST",
+      json: row,
+      headers: idem(opts),
+    }) as Promise<T>;
+  }
+
+  /** Filtreye uyan satırları değiştirir; filtreleri ardından ekleyin. */
+  update(patch: Partial<T>, opts: WriteOptions = {}): this {
+    this.#method = "PATCH";
+    this.#body = patch;
+    this.#headers = idem(opts);
+    return this;
+  }
+
+  /** Filtreye uyan satırları siler; filtre zorunludur. */
+  delete(opts: WriteOptions = {}): this {
+    this.#method = "DELETE";
+    this.#headers = idem(opts);
+    return this;
+  }
+
+  eq(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "eq", v);
+  }
+  neq(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "neq", v);
+  }
+  gt(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "gt", v);
+  }
+  gte(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "gte", v);
+  }
+  lt(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "lt", v);
+  }
+  lte(col: keyof T & string, v: Scalar): this {
+    return this.#filter(col, "lte", v);
+  }
+  /** `null` ise `is.null`, değilse `not.is.null`. */
+  isNull(col: keyof T & string, yes = true): this {
+    this.#query.append(col, yes ? "is.null" : "not.is.null");
+    return this;
+  }
+  order(col: keyof T & string, opts: { desc?: boolean } = {}): this {
+    this.#query.append("order", `${col}.${opts.desc ? "desc" : "asc"}`);
+    return this;
+  }
+  limit(n: number): this {
+    this.#query.set("limit", String(n));
+    return this;
+  }
+  offset(n: number): this {
+    this.#query.set("offset", String(n));
+    return this;
+  }
+
+  then<A = T[], B = never>(
+    ok?: ((v: T[]) => A | PromiseLike<A>) | null,
+    fail?: ((e: unknown) => B | PromiseLike<B>) | null,
+  ): Promise<A | B> {
+    return this.#run().then(ok, fail);
+  }
+
+  async #run(): Promise<T[]> {
+    if (this.#method === "DELETE" && ![...this.#query.keys()].some(isFilterKey)) {
+      throw new TypeError("delete() filtre olmadan çalışmaz");
+    }
+    const out = await this.#c.request(this.#path(), {
+      method: this.#method,
+      query: this.#query,
+      json: this.#body,
+      headers: this.#headers,
+    });
+    return (out ?? []) as T[];
+  }
+
+  #filter(col: string, op: Op, v: Scalar): this {
+    this.#query.append(col, `${op}.${v}`);
+    return this;
+  }
+
+  #path(): string {
+    return `/v1/rest/${encodeURIComponent(this.#table)}`;
+  }
+}
+
+export type Scalar = string | number | boolean;
+
+function isFilterKey(k: string): boolean {
+  return k !== "order" && k !== "limit" && k !== "offset";
+}
+
+function idem(opts: WriteOptions): Record<string, string> {
+  return opts.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {};
+}
+
+export interface StoredObject {
+  id: string;
+  name: string;
+  owner: string | null;
+  size: number;
+  content_type: string;
+  created_at: string;
+}
+
+export class StorageApi {
+  readonly #c: QalaClient;
+
+  constructor(c: QalaClient) {
+    this.#c = c;
+  }
+
+  /** Nesneyi yükler; aynı ad varsa `QalaError` (409). */
+  async upload(
+    bucket: string,
+    name: string,
+    body: Blob | ArrayBuffer | Uint8Array | string,
+    opts: { contentType?: string } = {},
+  ): Promise<StoredObject> {
+    const type =
+      opts.contentType ?? (body instanceof Blob && body.type ? body.type : "application/octet-stream");
+    return (await this.#c.request(objectPath(bucket, name), {
+      method: "PUT",
+      body: body as BodyInit,
+      headers: { "content-type": type },
+    })) as StoredObject;
+  }
+
+  /** Nesnenin içeriği. */
+  async download(bucket: string, name: string): Promise<Blob> {
+    const res = (await this.#c.request(objectPath(bucket, name), { raw: true })) as Response;
+    return res.blob();
+  }
+
+  async remove(bucket: string, name: string): Promise<void> {
+    await this.#c.request(objectPath(bucket, name), { method: "DELETE" });
+  }
+
+  async list(
+    bucket: string,
+    opts: { prefix?: string; limit?: number; offset?: number } = {},
+  ): Promise<StoredObject[]> {
+    const q = new URLSearchParams();
+    if (opts.prefix) q.set("prefix", opts.prefix);
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) q.set("offset", String(opts.offset));
+    return (await this.#c.request(`/v1/storage/${encodeURIComponent(bucket)}`, { query: q })) as StoredObject[];
+  }
+}
+
+function objectPath(bucket: string, name: string): string {
+  const parts = name.split("/").map(encodeURIComponent).join("/");
+  return `/v1/storage/${encodeURIComponent(bucket)}/${parts}`;
+}

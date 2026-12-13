@@ -1,5 +1,5 @@
 # Kalite kapıları: biçim, clippy (-D warnings), PostgreSQL 19 ile testler, gizli anahtar taraması, cargo-deny,
-# ağaçta aws-lc-rs olmaması. Proje `qala/` klasöründe.
+# ağaçta aws-lc-rs olmaması; TypeScript SDK testleri ve tür denetimi. Proje `qala/` klasöründe.
 name: ci
 
 on:
@@ -54,3 +54,17 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: qala/Cargo.toml
+
+  sdk-js:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: qala/sdk/js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - name: tür denetimi
+        run: npx --yes -p typescript@6.0.2 tsc -p .
