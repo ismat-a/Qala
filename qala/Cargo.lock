@@ -1188,12 +1188,14 @@ name = "qala-it"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
  "qala-auth",
  "qala-db",
  "qala-jobs",
  "qala-server",
  "qala-tenant",
  "qala-types",
+ "ring",
  "serde_json",
  "sqlx",
  "tokio",

@@ -30,8 +30,12 @@ qala master-key status             # hangi ana anahtar sürümü kaç sırrı sa
 
 | Uç | Gövde / başlık |
 | --- | --- |
-| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (en az 15 karakter) → `201 {access_token, expires_in, user}` |
+| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (en az 15 karakter, yaygın / tahmin edilebilir parola ve e-postanın kendisi reddedilir) → `201 {access_token, refresh_token, session_id, expires_in, user}` |
 | `POST /p/{id}/v1/auth/token?grant_type=password` | `apikey`; `{"email", "password"}` → `200 {access_token, ...}` |
+| `POST /p/{id}/v1/auth/token?grant_type=refresh_token` | `apikey`; `{"refresh_token"}` → yeni çift. Kullanılmış token 30 sn içinde tekrar gelirse (yanıt kaybolmuş) yeni çift; sonra gelirse tüm oturumlar kapanır |
+| `GET /p/{id}/v1/auth/sessions` | `apikey`, Bearer → açık oturumlar `[{id, started_at, last_refreshed_at, expires_at}]` |
+| `DELETE /p/{id}/v1/auth/sessions/{oturum}` | `apikey`, Bearer → `204`; o oturum artık yenilenemez (access token'ı en çok 15 dk yaşar) |
+| `GET /p/{id}/.well-known/jwks.json` | Kimliksiz; access token'ı harici servislerde doğrulamak için Ed25519 açık anahtar |
 | `GET /p/{id}/v1/auth/user` | `apikey`, `Authorization: Bearer <token>` → `{id, email}` |
 | `PUT /p/{id}/v1/auth/user` | `apikey`, Bearer; `{"current_password", "password"}` → yeni oturum; diğer oturumlar kapanır |
 | `GET /p/{id}/v1/rest/{tablo}?kolon=eq.değer&limit=n` | `apikey`, Bearer varsa `user` rolü yoksa `anon` → JSON dizi |

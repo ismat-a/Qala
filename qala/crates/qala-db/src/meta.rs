@@ -279,7 +279,10 @@ impl MetaDb {
             .transpose()
     }
 
-    /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler).
+    /// Yeni refresh token'ın özetini kaydeder (süresi dolanları periyodik bakım siler). `family`:
+    /// oturum kimliği; döndürmede eski token'ınki, yeni girişte yeni bir kimlik. `started_at`:
+    /// oturumun başladığı an (unix sn), yeni oturumda `None`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_refresh_token(
         &self,
         project: ProjectId,
@@ -287,58 +290,134 @@ impl MetaDb {
         token_version: i32,
         hash: &TokenHash,
         ttl_secs: i64,
+        family: Uuid,
+        started_at: Option<i64>,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, project_id, user_id, token_version, expires_at)
-             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+            "INSERT INTO refresh_tokens
+                 (token_hash, project_id, user_id, token_version, expires_at, family_id, started_at)
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6,
+                     COALESCE(to_timestamp($7), now()))",
         )
         .bind(hash.as_bytes().as_slice())
         .bind(project.get())
         .bind(user)
         .bind(token_version)
         .bind(ttl_secs as f64)
+        .bind(family)
+        .bind(started_at.map(|s| s as f64))
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Token'ı tek seferlik kullanır: `(kullanıcı, token_version)`. Yok, süresi dolmuş veya
-    /// daha önce kullanılmışsa `None`.
+    /// Token'ı tek seferlik kullanır. Yok, süresi dolmuş veya daha önce kullanılmışsa `None`.
     pub async fn consume_refresh_token(
         &self,
         project: ProjectId,
         hash: &TokenHash,
-    ) -> Result<Option<(Uuid, i32)>, DbError> {
-        Ok(sqlx::query_as(
+    ) -> Result<Option<RefreshToken>, DbError> {
+        let row: Option<RefreshRow> = sqlx::query_as(
             "UPDATE refresh_tokens SET used_at = now()
              WHERE token_hash = $1 AND project_id = $2 AND used_at IS NULL AND expires_at > now()
-             RETURNING user_id, token_version",
+             RETURNING user_id, token_version, family_id,
+                       EXTRACT(EPOCH FROM started_at)::int8, NULL::float8",
         )
         .bind(hash.as_bytes().as_slice())
         .bind(project.get())
         .fetch_optional(&self.pool)
-        .await?)
+        .await?;
+        Ok(row.map(RefreshToken::from))
     }
 
-    /// Süresi dolmamış token'ın `(sahibi, token_version)`; `only_used`: yalnızca 10 sn'den önce
-    /// kullanılmışsa (yeniden kullanım tespiti; daha yakın tekrar, istemcinin hata sonrası yeniden
-    /// denemesi sayılır). Süresi dolmuş token kimsenin oturumunu kapatamaz.
-    pub async fn refresh_token_owner(
+    /// Süresi dolmamış token (kullanılmış olsa da). Süresi dolmuş token kimsenin oturumunu kapatamaz.
+    pub async fn refresh_token(
         &self,
         project: ProjectId,
         hash: &TokenHash,
-        only_used: bool,
-    ) -> Result<Option<(Uuid, i32)>, DbError> {
-        Ok(sqlx::query_as(
-            "SELECT user_id, token_version FROM refresh_tokens
-             WHERE token_hash = $1 AND project_id = $2 AND expires_at > now()
-               AND (NOT $3 OR used_at < now() - interval '10 seconds')",
+    ) -> Result<Option<RefreshToken>, DbError> {
+        let row: Option<RefreshRow> = sqlx::query_as(
+            "SELECT user_id, token_version, family_id, EXTRACT(EPOCH FROM started_at)::int8,
+                    EXTRACT(EPOCH FROM now() - used_at)::float8
+             FROM refresh_tokens
+             WHERE token_hash = $1 AND project_id = $2 AND expires_at > now()",
         )
         .bind(hash.as_bytes().as_slice())
         .bind(project.get())
-        .bind(only_used)
         .fetch_optional(&self.pool)
-        .await?)
+        .await?;
+        Ok(row.map(RefreshToken::from))
+    }
+
+    /// Ailenin henüz kullanılmamış token'larını siler (tolerans penceresinde yeniden deneme: önceki
+    /// yanıtın taşıdığı halef geçersizleşir, ailede tek canlı token kalır). Silinen sayısı.
+    pub async fn drop_unused_in_family(
+        &self,
+        project: ProjectId,
+        family: Uuid,
+    ) -> Result<u64, DbError> {
+        Ok(sqlx::query(
+            "DELETE FROM refresh_tokens
+             WHERE project_id = $1 AND family_id = $2 AND used_at IS NULL",
+        )
+        .bind(project.get())
+        .bind(family)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Kullanıcının bir oturumunu (ailenin tüm token'larını) siler; oturum yoksa `false`.
+    pub async fn revoke_session(
+        &self,
+        project: ProjectId,
+        user: Uuid,
+        family: Uuid,
+    ) -> Result<bool, DbError> {
+        let n = sqlx::query(
+            "DELETE FROM refresh_tokens
+             WHERE project_id = $1 AND user_id = $2 AND family_id = $3",
+        )
+        .bind(project.get())
+        .bind(user)
+        .bind(family)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    /// Kullanıcının açık oturumları (verilen nesilde, en yeni önce).
+    pub async fn list_sessions(
+        &self,
+        project: ProjectId,
+        user: Uuid,
+        token_version: i32,
+    ) -> Result<Vec<SessionInfo>, DbError> {
+        let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
+            "SELECT family_id, EXTRACT(EPOCH FROM started_at)::int8,
+                    EXTRACT(EPOCH FROM created_at)::int8, EXTRACT(EPOCH FROM expires_at)::int8
+             FROM refresh_tokens
+             WHERE project_id = $1 AND user_id = $2 AND token_version = $3
+               AND used_at IS NULL AND expires_at > now()
+             ORDER BY created_at DESC",
+        )
+        .bind(project.get())
+        .bind(user)
+        .bind(token_version)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, started_at, last_refreshed_at, expires_at)| SessionInfo {
+                    id,
+                    started_at,
+                    last_refreshed_at,
+                    expires_at,
+                },
+            )
+            .collect())
     }
 
     /// Kullanıcının `below_version`'dan eski nesildeki refresh token'larını siler; arada açılmış
@@ -569,4 +648,40 @@ mod tests {
         }
         assert_eq!(ProjectStatus::parse("Active"), None);
     }
+}
+
+type RefreshRow = (Uuid, i32, Uuid, i64, Option<f64>);
+
+/// Refresh token satırı.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshToken {
+    pub user: Uuid,
+    pub token_version: i32,
+    /// Oturum kimliği.
+    pub family: Uuid,
+    /// Oturumun başladığı an (unix sn).
+    pub started_at: i64,
+    /// Kullanıldıysa kaç saniye önce.
+    pub used_secs_ago: Option<f64>,
+}
+
+impl From<RefreshRow> for RefreshToken {
+    fn from((user, token_version, family, started_at, used_secs_ago): RefreshRow) -> Self {
+        Self {
+            user,
+            token_version,
+            family,
+            started_at,
+            used_secs_ago,
+        }
+    }
+}
+
+/// Açık oturum (zamanlar unix sn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: Uuid,
+    pub started_at: i64,
+    pub last_refreshed_at: i64,
+    pub expires_at: i64,
 }

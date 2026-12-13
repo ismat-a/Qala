@@ -17,7 +17,7 @@ pub use budget::{Budget, BudgetPermit};
 pub use ctx::{Anon, Authed, Ctx, RoleState, Service};
 pub use envelope::{CryptoError, KeyRingError, MasterKey, MasterKeys, SealedSecret, SecretPurpose};
 pub use error::DbError;
-pub use meta::{MetaDb, ProjectStatus, TenantCredentials};
+pub use meta::{MetaDb, ProjectStatus, RefreshToken, SessionInfo, TenantCredentials};
 pub use ops::{LeaderLock, Op, OpInfo, OpKind, ProjectInfo, Reconciled};
 pub use pool::{TenantConnectOptions, TenantPool};
 pub use registry::{PoolRegistry, RegistryConfig};

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use qala_db::envelope::{self, SecretPurpose};
-use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry};
+use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry, RefreshToken};
 use qala_types::secret::{ExposeSecret, SecretString, TokenHash};
 use qala_types::{KeyId, ProjectId, UnixTime, UserId};
 use serde::Serialize;
@@ -24,6 +24,14 @@ use crate::refresh::{self, REFRESH_TTL_SECS};
 const UNIQUE_VIOLATION: &str = "23505";
 /// `tv` önbelleğinin kayıt tavanı.
 const TV_CACHE_CAP: usize = 100_000;
+/// Önbellekteki `tv` bu süreden eskiyse DB'den yeniden okunur: çok kopyalı çalışmada başka
+/// kopyada yapılan çıkış en geç bu kadar sonra burada da etkili olur.
+pub const TV_CACHE_TTL: Duration = Duration::from_secs(15);
+/// Kullanılmış refresh token bu süre içinde yeniden sunulursa istemcinin yanıtı kaybettiği
+/// varsayılır: aynı oturumda yeni bir çift verilir. Sonrasında yeniden kullanım çalınma sayılır.
+pub const REFRESH_GRACE: Duration = Duration::from_secs(30);
+/// Tolerans penceresinin üst sınırı (uzun pencere çalınmış token'a zaman tanır).
+pub const REFRESH_GRACE_MAX: Duration = Duration::from_secs(60);
 /// Geçerli anahtar bu süre önbellekte kalır; iptal en geç bu kadar sonra etkili olur
 /// (iptal başka süreçten, CLI'dan gelir).
 pub const API_KEY_TTL: Duration = Duration::from_secs(60);
@@ -43,7 +51,24 @@ pub struct Session {
     pub refresh_token: String,
     pub token_type: &'static str,
     pub expires_in: i64,
+    /// Oturum kimliği (`GET /auth/sessions` listesindeki `id`).
+    pub session_id: Uuid,
     pub user: UserRef,
+}
+
+/// Açık oturum; zamanlar unix saniye.
+#[derive(Debug, Serialize)]
+pub struct SessionView {
+    pub id: Uuid,
+    pub started_at: i64,
+    pub last_refreshed_at: i64,
+    pub expires_at: i64,
+}
+
+/// JSON Web Key Set (RFC 7517): projenin imza doğrulama anahtarları.
+#[derive(Debug, Serialize)]
+pub struct Jwks {
+    pub keys: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,8 +97,11 @@ pub struct Auth {
     /// Geçerli anahtar → (proje, doğrulandığı an).
     api_keys: DashMap<TokenHash, (ProjectId, Instant)>,
     api_key_ttl: Duration,
-    // shortcut: güncel `tv` süreç içinde önbellekte; tek kopya çalışırken çıkış anında etkilidir, çok kopyada diğer kopyalar yeniden başlayana kadar eski sürümü görür (o zaman kısa TTL veya paylaşılan depo).
-    token_versions: DashMap<(ProjectId, Uuid), u32>,
+    /// Güncel `tv` → (sürüm, okunduğu an). Bu kopyadaki çıkış anında etkilidir; başka kopyadaki
+    /// çıkış en geç `tv_ttl` sonra.
+    token_versions: DashMap<(ProjectId, Uuid), (u32, Instant)>,
+    tv_ttl: Duration,
+    refresh_grace: Duration,
 }
 
 impl Auth {
@@ -96,7 +124,21 @@ impl Auth {
             api_keys: DashMap::new(),
             api_key_ttl: API_KEY_TTL,
             token_versions: DashMap::new(),
+            tv_ttl: TV_CACHE_TTL,
+            refresh_grace: REFRESH_GRACE,
         })
+    }
+
+    /// Refresh tolerans penceresi; `REFRESH_GRACE_MAX` ile sınırlanır.
+    pub fn with_refresh_grace(mut self, grace: Duration) -> Self {
+        self.refresh_grace = grace.min(REFRESH_GRACE_MAX);
+        self
+    }
+
+    /// `tv` önbelleğinin süresi (testler başka kopyadaki çıkışı beklemeden görmek için kısaltır).
+    pub fn with_tv_ttl(mut self, ttl: Duration) -> Self {
+        self.tv_ttl = ttl;
+        self
     }
 
     /// Anahtar önbelleğinin süresi (testler iptali beklemeden görmek için kısaltır).
@@ -182,7 +224,10 @@ impl Auth {
         let project = ctx.project();
         let user = self.user(ctx).await?;
         let current = Password::for_login(current).map_err(|_| AuthError::InvalidCredentials)?;
-        let new_hash = self.hasher.hash(Password::parse(new)?).await?;
+        let new_hash = self
+            .hasher
+            .hash(Password::parse_with(new, &[user.email.as_str()])?)
+            .await?;
         // Girişle aynı sayaç: çalınmış access token parola denemesine sınırsız kapı açmaz.
         if let Err(retry_after_secs) = self.limiter.attempt(project, &user.email) {
             return Err(AuthError::TooManyAttempts { retry_after_secs });
@@ -199,7 +244,7 @@ impl Auth {
         let id = *user.id.as_uuid();
         let below = i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?;
         self.meta.revoke_refresh_tokens(project, id, below).await?;
-        self.session(project, user.id, tv).await
+        self.session(project, user.id, tv, None).await
     }
 
     /// Yeni `token_version`.
@@ -253,7 +298,10 @@ impl Auth {
     ) -> Result<Session, AuthError> {
         let email = parse_email(email)?;
         // Ağır iş bağlantı tutulmadan önce.
-        let hash = self.hasher.hash(Password::parse(password)?).await?;
+        let hash = self
+            .hasher
+            .hash(Password::parse_with(password, &[email])?)
+            .await?;
         let pool = self.registry.get(project).await?;
         let mut tx = pool.begin(&Ctx::anon(project)).await?;
         let created = sqlx::query_scalar("SELECT auth.create_user($1, $2)")
@@ -269,7 +317,7 @@ impl Auth {
             Err(e) => return Err(e.into()),
         };
         tx.commit().await?;
-        self.session(project, UserId::from_uuid(id), 0).await
+        self.session(project, UserId::from_uuid(id), 0, None).await
     }
 
     /// Aynı (proje, e-posta) için art arda başarısız denemeler sınırlanır; kilitliyken doğru parola da reddedilir.
@@ -321,38 +369,113 @@ impl Auth {
         }
         let id = id.ok_or(AuthError::InvalidCredentials)?;
         let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
-        self.session(project, UserId::from_uuid(id), tv).await
+        self.session(project, UserId::from_uuid(id), tv, None).await
     }
 
-    /// Refresh token'ı döndürür: eski token tükenir, yeni access + refresh çifti döner.
+    /// Refresh token'ı döndürür: eski token tükenir, aynı oturumda yeni access + refresh çifti döner.
+    /// Kullanılmış token tolerans penceresi içinde yeniden sunulursa (yanıt yolda kaybolmuş) önceki
+    /// halef silinir ve yeni çift verilir; pencereden sonra sunulursa çalınma varsayılır ve
+    /// kullanıcının tüm oturumları kapanır.
     pub async fn refresh(&self, project: ProjectId, token: &str) -> Result<Session, AuthError> {
         let hash = TokenHash::of(&SecretString::from(token.to_owned()));
-        let Some((id, tv)) = self.meta.consume_refresh_token(project, &hash).await? else {
-            // Kullanılmış token tekrar sunuldu (çalınma varsayımı): kullanıcının tüm oturumları kapanır.
-            if let Some((user, tv)) = self.meta.refresh_token_owner(project, &hash, true).await? {
-                self.end_sessions(project, user, tv).await?;
+        let rt = match self.meta.consume_refresh_token(project, &hash).await? {
+            Some(rt) => rt,
+            None => {
+                let Some(rt) = self.meta.refresh_token(project, &hash).await? else {
+                    return Err(AuthError::InvalidToken);
+                };
+                match rt.used_secs_ago {
+                    Some(ago) if ago <= self.refresh_grace.as_secs_f64() => {
+                        self.current_generation(project, &rt).await?;
+                        self.meta.drop_unused_in_family(project, rt.family).await?;
+                        rt
+                    }
+                    Some(_) => {
+                        self.end_sessions(project, rt.user, rt.token_version)
+                            .await?;
+                        return Err(AuthError::InvalidToken);
+                    }
+                    None => return Err(AuthError::InvalidToken),
+                }
             }
-            return Err(AuthError::InvalidToken);
         };
-        let tv = u32::try_from(tv).map_err(|_| AuthError::Internal("token_version negatif"))?;
-        // Tüketimle yarışan bir çıkış / yeniden kullanım sürümü artırdıysa eski nesil sürmez.
-        // Önbellek değil veritabanı: sürüm başka yoldan da artmış olabilir.
+        let tv = self.current_generation(project, &rt).await?;
+        self.session(
+            project,
+            UserId::from_uuid(rt.user),
+            tv,
+            Some((rt.family, rt.started_at)),
+        )
+        .await
+    }
+
+    /// Token'ın nesli hâlâ güncel mi: tüketimle yarışan bir çıkış / yeniden kullanım sürümü
+    /// artırdıysa eski nesil sürmez. Önbellek değil veritabanı: sürüm başka yoldan da artmış olabilir.
+    async fn current_generation(
+        &self,
+        project: ProjectId,
+        rt: &RefreshToken,
+    ) -> Result<u32, AuthError> {
+        let tv = u32::try_from(rt.token_version)
+            .map_err(|_| AuthError::Internal("token_version negatif"))?;
         let current = self
-            .token_version_call(project, id, "auth.current_token_version")
+            .token_version_call(project, rt.user, "auth.current_token_version")
             .await?;
         if current != Some(tv) {
             return Err(AuthError::InvalidToken);
         }
-        self.session(project, UserId::from_uuid(id), tv).await
+        Ok(tv)
     }
 
     /// Token'ın sahibinin tüm oturumlarını kapatır. Bilinmeyen veya süresi dolmuş token sessizce geçer.
     pub async fn logout(&self, project: ProjectId, token: &str) -> Result<(), AuthError> {
         let hash = TokenHash::of(&SecretString::from(token.to_owned()));
-        if let Some((user, tv)) = self.meta.refresh_token_owner(project, &hash, false).await? {
-            self.end_sessions(project, user, tv).await?;
+        if let Some(rt) = self.meta.refresh_token(project, &hash).await? {
+            self.end_sessions(project, rt.user, rt.token_version)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Kullanıcının açık oturumları (en son yenilenen önce).
+    pub async fn sessions(&self, ctx: &Ctx<Authed>) -> Result<Vec<SessionView>, AuthError> {
+        let tv = i32::try_from(ctx.claims().tv())
+            .map_err(|_| AuthError::Internal("token_version taştı"))?;
+        let list = self
+            .meta
+            .list_sessions(ctx.project(), *ctx.user().as_uuid(), tv)
+            .await?;
+        Ok(list
+            .into_iter()
+            .map(|s| SessionView {
+                id: s.id,
+                started_at: s.started_at,
+                last_refreshed_at: s.last_refreshed_at,
+                expires_at: s.expires_at,
+            })
+            .collect())
+    }
+
+    /// Kullanıcının tek bir oturumunu kapatır: o oturumun refresh token'ı artık yenilenemez. O
+    /// oturumdan verilmiş access token süresi (en çok 15 dk) dolana kadar geçerlidir; hepsini hemen
+    /// düşürmek için `logout`. Oturum bu kullanıcının değilse veya yoksa `false`.
+    pub async fn revoke_session(&self, ctx: &Ctx<Authed>, id: Uuid) -> Result<bool, AuthError> {
+        Ok(self
+            .meta
+            .revoke_session(ctx.project(), *ctx.user().as_uuid(), id)
+            .await?)
+    }
+
+    /// Projenin JWKS'si. Proje etkin değilse (yok, silinmiş) hata; anahtar yoksa üretilir.
+    pub async fn jwks(&self, project: ProjectId) -> Result<Jwks, AuthError> {
+        if !self.signing_keys.contains_key(&project) {
+            // Anahtarı olmayan bir proje kimliği için anahtar üretmeden önce proje etkin mi.
+            self.registry.get(project).await?;
+        }
+        let key = self.signing_key(project).await?;
+        Ok(Jwks {
+            keys: vec![key.public_jwk()],
+        })
     }
 
     /// Token'ın nesli (`token_tv`) güncelse kullanıcının oturumlarını kapatır: eski nesilden kalmış
@@ -403,8 +526,10 @@ impl Auth {
         project: ProjectId,
         user: Uuid,
     ) -> Result<Option<u32>, AuthError> {
-        if let Some(v) = self.token_versions.get(&(project, user)) {
-            return Ok(Some(*v));
+        if let Some(v) = self.token_versions.get(&(project, user))
+            && v.1.elapsed() < self.tv_ttl
+        {
+            return Ok(Some(v.0));
         }
         self.token_version_call(project, user, "auth.current_token_version")
             .await
@@ -455,11 +580,12 @@ impl Auth {
         if self.token_versions.len() >= TV_CACHE_CAP && !self.token_versions.contains_key(&key) {
             return tv;
         }
-        *self
-            .token_versions
+        let now = Instant::now();
+        self.token_versions
             .entry(key)
-            .and_modify(|v| *v = (*v).max(tv))
-            .or_insert(tv)
+            .and_modify(|v| *v = (v.0.max(tv), now))
+            .or_insert((tv, now))
+            .0
     }
 
     /// Oturumdaki kullanıcı; RLS kendi satırı dışında bir şey göstermez.
@@ -478,14 +604,21 @@ impl Auth {
         })
     }
 
+    /// Yeni access + refresh çifti. `family`: döndürülen oturumun `(kimlik, başlangıç)`'ı; `None`
+    /// ise yeni oturum.
     async fn session(
         &self,
         project: ProjectId,
         user: UserId,
         tv: u32,
+        family: Option<(Uuid, i64)>,
     ) -> Result<Session, AuthError> {
         let key = self.signing_key(project).await?;
         let refresh_token = refresh::generate()?;
+        let (session_id, started_at) = match family {
+            Some((id, started)) => (id, Some(started)),
+            None => (Uuid::now_v7(), None),
+        };
         self.meta
             .insert_refresh_token(
                 project,
@@ -493,6 +626,8 @@ impl Auth {
                 i32::try_from(tv).map_err(|_| AuthError::Internal("token_version taştı"))?,
                 &TokenHash::of(&refresh_token),
                 REFRESH_TTL_SECS,
+                session_id,
+                started_at,
             )
             .await?;
         Ok(Session {
@@ -500,6 +635,7 @@ impl Auth {
             refresh_token: refresh_token.expose_secret().to_owned(),
             token_type: "bearer",
             expires_in: ACCESS_TTL_SECS,
+            session_id,
             user: UserRef { id: user },
         })
     }

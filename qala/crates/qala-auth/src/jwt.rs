@@ -69,6 +69,18 @@ impl SigningKey {
         &self.kid
     }
 
+    /// Açık anahtar, JWK (RFC 8037) biçiminde: harici servisler token'ı bununla doğrular.
+    pub fn public_jwk(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref()),
+            "kid": self.kid.as_str(),
+            "alg": "EdDSA",
+            "use": "sig",
+        })
+    }
+
     pub fn issue(&self, project: ProjectId, user: UserId, tv: u32, now: UnixTime) -> String {
         let header = Header {
             alg: "EdDSA",
@@ -185,5 +197,27 @@ mod tests {
         assert!(k.verify(&format!("{none}.{p}."), pid(1), NOW).is_err());
         assert!(k.verify(&format!("{h}.{p}"), pid(1), NOW).is_err());
         assert!(k.verify(&format!("{t}.x"), pid(1), NOW).is_err());
+    }
+
+    #[test]
+    fn public_jwk_verifies_issued_tokens() {
+        let k = key();
+        let jwk = k.public_jwk();
+        assert_eq!(jwk["kty"], "OKP");
+        assert_eq!(jwk["crv"], "Ed25519");
+        assert_eq!(jwk["kid"], k.kid().as_str());
+        let x = URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap();
+        assert_eq!(x.len(), 32);
+        let project = ProjectId::new(7).unwrap();
+        let t = k.issue(
+            project,
+            UserId::from_uuid(Uuid::nil()),
+            0,
+            UnixTime::from_secs(1),
+        );
+        let (input, sig) = t.rsplit_once('.').unwrap();
+        UnparsedPublicKey::new(&ED25519, &x)
+            .verify(input.as_bytes(), &URL_SAFE_NO_PAD.decode(sig).unwrap())
+            .unwrap();
     }
 }

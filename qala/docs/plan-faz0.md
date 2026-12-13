@@ -88,7 +88,11 @@ qala/
 
 - [x] `qala project upgrade <id>`: etkin projede `init_database`'i yeniden çalıştırır (sürümlü tenant migration'ları gelene kadar)
 - [x] `qala doctor`: ortam değişkenleri, bağlantılar, meta migration'ları, yönetim rolü yetkileri, CORS ayarı
-- [ ] Auth tamamlama: refresh tolerans penceresi, `tv` kopyalar arası paylaşımı (şimdilik süreç içi önbellek), parola kara listesi, JWKS
+- [x] Auth tamamlama (2026-12-13): refresh tolerans penceresi (30 sn, `with_refresh_grace` en çok 60 sn; pencere içindeki
+  tekrar aynı oturumda yeni çift alır, önceki halef silinir), `tv` önbelleği 15 sn TTL (başka kopyadaki çıkış en geç 15 sn
+  sonra etkili), parola kara listesi (`blocklist.rs`: tekrar, dizi, klavye yürüyüşü, gömülü yaygın kelimeler, e-posta / "qala"),
+  JWKS (`GET /p/{id}/.well-known/jwks.json`), oturumlar (`GET auth/sessions`, `DELETE auth/sessions/{id}`; meta 0008
+  `family_id`). Test: `tests/src/auth.rs`. Kalan: 100 bin kayıtlık kara liste dosyası ve proje ekleri (ayar modülü)
 - [ ] Veri API'si devamı: keyset sayfalama (`order` + `offset` yapıldı), şema önbelleği, `qala.exposed_tables`
 - [~] CORS izin listesi: `qala project cors` yapıldı; kalan diğer `QALA_ENV=production` denetimleri
 - [x] Parola değiştirme (`PUT auth/user`, `tv` artar) ve IP bazlı rate limit (parola / token uçları)
