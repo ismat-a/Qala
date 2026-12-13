@@ -13,6 +13,3 @@ workspace = true
 [dependencies]
 qala-settings.workspace = true
 sqlx.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true

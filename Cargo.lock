@@ -1567,7 +1567,6 @@ version = "0.0.0"
 dependencies = [
  "qala-settings",
  "sqlx",
- "tokio",
 ]
 
 [[package]]
