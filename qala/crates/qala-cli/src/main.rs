@@ -57,6 +57,9 @@ enum Command {
     /// Storage bucket'ları.
     #[command(subcommand)]
     Storage(StorageCommand),
+    /// Giden webhook'lar (Standard Webhooks imzası) ve teslim geçmişi.
+    #[command(subcommand)]
+    Webhooks(WebhooksCommand),
     /// Projenin veritabanına SQL uygular (tablo, RLS politikası, grant), `p_<id>_owner` olarak.
     #[command(subcommand)]
     Db(DbCommand),
@@ -124,6 +127,38 @@ enum StorageCommand {
         #[arg(long)]
         max_bytes: Option<u64>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebhooksCommand {
+    /// Uç nokta ekler; imza sırrı (`whsec_...`) yalnızca bir kez yazdırılır.
+    Create {
+        project: i64,
+        /// `https://...`; yerel / özel ağ adresleri reddedilir.
+        url: String,
+        /// Virgülle: user.created, storage.object.created, storage.object.deleted,
+        /// webhook.test ya da `*`.
+        #[arg(long, default_value = "*")]
+        events: String,
+    },
+    /// Projenin uç noktaları.
+    List { project: i64 },
+    /// Uç noktayı ve teslim geçmişini siler.
+    Delete { project: i64, id: uuid::Uuid },
+    /// Art arda başarısızlıkla askıya alınmış uç noktayı yeniden açar.
+    Enable { project: i64, id: uuid::Uuid },
+    /// Son teslimler (14 gün saklanır).
+    Deliveries {
+        project: i64,
+        #[arg(long)]
+        webhook: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Teslimi aynı kimlik ve gövdeyle yeniden gönderir.
+    Replay { project: i64, delivery: String },
+    /// Uç noktaya `webhook.test` olayı gönderir (çalışan sunucunun işçisi teslim eder).
+    Test { project: i64, id: uuid::Uuid },
 }
 
 #[derive(Debug, Subcommand)]
@@ -250,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Keys(cmd) => keys(cmd).await,
+        Command::Webhooks(cmd) => webhooks(cmd).await,
         Command::Secrets(SecretsCommand::Scan { dir }) => secrets_scan(&dir),
         Command::Usage { project, days } => usage(project, days).await,
         Command::MasterKey(cmd) => master_key_command(cmd).await,
@@ -533,6 +569,125 @@ const CONNECTIONS_PER_POOL: u32 = 5;
 /// API anahtarı `last_used_at` toplu yazım aralığı.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
 
+fn webhook_allow_private() -> bool {
+    std::env::var("QALA_WEBHOOK_ALLOW_PRIVATE").is_ok_and(|v| v == "1" || v == "true")
+}
+
+fn parse_events(s: &str) -> anyhow::Result<Vec<String>> {
+    let events: Vec<String> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if events.is_empty() || events.len() > 32 {
+        bail!("en az bir, en çok 32 olay");
+    }
+    if let Some(bad) = events.iter().find(|e| !qala_webhooks::known_event(e)) {
+        bail!(
+            "bilinmeyen olay {bad:?}; geçerli: {} ya da *",
+            qala_webhooks::EVENTS.join(", ")
+        );
+    }
+    Ok(events)
+}
+
+async fn webhooks(cmd: WebhooksCommand) -> anyhow::Result<()> {
+    let pid = |p: i64| ProjectId::new(p).context("proje kimliği pozitif olmalı");
+    let meta = meta()?;
+    match cmd {
+        WebhooksCommand::Create {
+            project,
+            url,
+            events,
+        } => {
+            let project = pid(project)?;
+            qala_webhooks::validate_url(&url, webhook_allow_private())
+                .with_context(|| format!("{url} kabul edilmedi"))?;
+            let events = parse_events(&events)?;
+            let secret = qala_webhooks::WebhookSecret::generate()?;
+            let sealed = qala_db::envelope::seal_project_secret(
+                &*master_key()?,
+                project,
+                qala_db::SecretPurpose::WebhookSecret,
+                secret.as_bytes(),
+            )?;
+            let id = meta.create_webhook(project, &url, &events, &sealed).await?;
+            println!("webhook {id} eklendi ({})", events.join(","));
+            println!(
+                "imza sırrı (yalnızca şimdi gösterilir): {}",
+                secret.reveal()
+            );
+        }
+        WebhooksCommand::List { project } => {
+            for w in meta.list_webhooks(pid(project)?).await? {
+                let state = match w.disabled_at {
+                    Some(_) => format!("askıda ({} ardışık hata)", w.failures),
+                    None if w.failures > 0 => format!("etkin ({} ardışık hata)", w.failures),
+                    None => "etkin".into(),
+                };
+                println!("{}  {}  [{}]  {state}", w.id, w.url, w.events.join(","));
+            }
+        }
+        WebhooksCommand::Delete { project, id } => {
+            if !meta.delete_webhook(pid(project)?, id).await? {
+                bail!("webhook {id} bu projede yok");
+            }
+            println!("webhook {id} silindi");
+        }
+        WebhooksCommand::Enable { project, id } => {
+            if !meta.enable_webhook(pid(project)?, id).await? {
+                bail!("webhook {id} bu projede yok");
+            }
+            println!("webhook {id} etkin");
+        }
+        WebhooksCommand::Deliveries {
+            project,
+            webhook,
+            limit,
+        } => {
+            for d in meta
+                .list_webhook_deliveries(pid(project)?, webhook, limit.clamp(1, 1000))
+                .await?
+            {
+                let last = match (d.last_status, &d.last_error) {
+                    (Some(s), _) => format!("HTTP {s}"),
+                    (None, Some(e)) => e.clone(),
+                    (None, None) => "-".into(),
+                };
+                println!(
+                    "{}  {}  {}  deneme {}  {last}",
+                    d.id, d.event, d.status, d.attempts
+                );
+            }
+        }
+        WebhooksCommand::Replay { project, delivery } => {
+            if !meta
+                .replay_webhook_delivery(pid(project)?, &delivery)
+                .await?
+            {
+                bail!("teslim {delivery} bu projede yok");
+            }
+            println!("teslim {delivery} yeniden kuyrukta");
+        }
+        WebhooksCommand::Test { project, id } => {
+            let n = meta
+                .enqueue_webhook_event(
+                    pid(project)?,
+                    "webhook.test",
+                    &serde_json::json!({ "webhook_id": id }),
+                    Some(id),
+                )
+                .await?;
+            if n == 0 {
+                bail!("webhook {id} bu projede yok ya da askıda");
+            }
+            println!("webhook.test kuyrukta; `qala webhooks deliveries {project}` ile izleyin");
+        }
+    }
+    Ok(())
+}
+
 async fn keys(cmd: KeysCommand) -> anyhow::Result<()> {
     use qala_auth::apikey::{self, KeyKind};
     let meta = meta()?;
@@ -750,6 +905,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     let meta_opts = pg_env("QALA_META_URL")?;
     let meta = MetaDb::connect_lazy(meta_opts.clone(), 4);
     let master = master_key()?;
+    let master_for_hooks = master.clone();
     // Proje veritabanları meta ile aynı kümede.
     // shortcut: yalnızca host / port / sslmode taşınır, sslrootcert gibi TLS ayarları proje
     // havuzlarına geçmez; özel CA ile verify-full gereken kurulumda meta seçeneklerinden türetilir.
@@ -812,6 +968,16 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         }
     };
 
+    // Webhook teslim işçisi: her süreçte çalışır (teslimler `SKIP LOCKED` ile paylaşılır).
+    let hooks = tokio::spawn(
+        qala_webhooks::Dispatcher::new(
+            meta.clone(),
+            master_for_hooks,
+            qala_webhooks::Client::new(webhook_allow_private()),
+        )
+        .run(stop_jobs.subscribe()),
+    );
+
     // Boştaki havuzlar kapanır; aksi halde tavan dolunca yeni projeler beklemeye girer.
     // Süresi dolan refresh token'lar da silinir (geri dönmeyen kullanıcılarınki dahil).
     tokio::spawn(async move {
@@ -833,6 +999,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             }
             if let Err(e) = meta.delete_expired_idempotency(10_000).await {
                 tracing::warn!(error = %e, "eski idempotency kayıtları silinemedi");
+            }
+            if let Err(e) = meta.delete_old_webhook_deliveries(10_000).await {
+                tracing::warn!(error = %e, "eski webhook teslimleri silinemedi");
             }
         }
     });
@@ -857,6 +1026,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     if let Some(jobs) = jobs {
         let _ = jobs.await;
     }
+    let _ = hooks.await;
     Ok(())
 }
 
@@ -877,6 +1047,13 @@ fn production_problems() -> Vec<String> {
         {
             out.push(format!("{name}: {p}"));
         }
+    }
+    if webhook_allow_private() {
+        out.push(
+            "QALA_WEBHOOK_ALLOW_PRIVATE: webhook'lar yerel ağa gönderilebilir (SSRF); \
+             yalnızca geliştirme içindir"
+                .into(),
+        );
     }
     out
 }

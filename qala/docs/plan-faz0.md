@@ -150,6 +150,13 @@ qala/
   (sınır + sha256), kayıt çağıranın rolüyle eklenir, dosya taşınır, commit. İndirmede `nosniff`, `sandbox` CSP, betik
   türleri `attachment`. `qala storage bucket`. Test: `tests/src/storage.rs`. Kalan: S3 uyumlu depo, imzalı URL,
   yetim dosya temizliği (çökme arası, proje silinince dosyalar), büyük dosya için parçalı yükleme, görsel dönüştürme
+- [x] Webhook'lar, ilk dilim (2026-12-13, Faz 6 / Y29): meta 0011 `webhooks` (sır zarf şifreli, ana anahtar
+  rotasyonu kapsar) ve `webhook_deliveries` kuyruğu (`SKIP LOCKED` + kira, 8 deneme 5 sn → 3 sa geri çekilme, 20 ardışık
+  hatada devre kesici, aynı kimlikle tekrar oynatma, 14 gün saklama). `qala-webhooks`: Standard Webhooks imzası
+  (belirtim örneğiyle test), yalnızca https, çözülen ve verilen adres genel değilse bağlanmaz, yönlendirme yok, 10 sn.
+  Olaylar: `user.created`, `storage.object.created/deleted`, `webhook.test`. `qala webhooks ...`.
+  Test: `tests/src/webhooks.rs`. Kalan: olay ile iş aynı transaction'da değil (meta ayrı veritabanı; çökmede olay
+  kaybolabilir), tablo değişikliği olayları (realtime günlüğünden), HTTP yönetim API'si, proje başına teslim kotası
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

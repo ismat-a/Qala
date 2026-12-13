@@ -191,6 +191,8 @@ pub enum SecretPurpose {
     LoginPassword,
     /// JWT imza anahtarı (Ed25519 PKCS#8).
     SigningKey,
+    /// Webhook imza sırrı (HMAC-SHA256 anahtarı).
+    WebhookSecret,
 }
 
 impl SecretPurpose {
@@ -198,6 +200,7 @@ impl SecretPurpose {
         match self {
             Self::LoginPassword => "login-password",
             Self::SigningKey => "signing-key",
+            Self::WebhookSecret => "webhook-secret",
         }
     }
 }

@@ -747,13 +747,15 @@ impl MetaDb {
     }
 
     /// Ana anahtar sürümü başına şifreli sır sayısı (`project_secrets` + `signing_keys`,
-    /// emekli imza anahtarları dahil), artan sürüm sırasıyla.
+    /// emekli imza anahtarları dahil, + `webhooks`), artan sürüm sırasıyla.
     pub async fn master_key_usage(&self) -> Result<Vec<(i16, i64)>, DbError> {
         Ok(sqlx::query_as(
             "SELECT master_key_id, count(*) FROM (
                  SELECT master_key_id FROM project_secrets
                  UNION ALL
                  SELECT master_key_id FROM signing_keys
+                 UNION ALL
+                 SELECT master_key_id FROM webhooks
              ) s
              GROUP BY master_key_id ORDER BY master_key_id",
         )
@@ -771,7 +773,7 @@ impl MetaDb {
     /// o partinin yazdıkları geri alınır, önceki partiler kalır.
     pub async fn rewrap_master_keys(&self, keys: &MasterKeys, batch: i64) -> Result<u64, DbError> {
         let mut total = 0;
-        for table in [&PROJECT_SECRETS, &SIGNING_KEYS] {
+        for table in [&PROJECT_SECRETS, &SIGNING_KEYS, &WEBHOOK_SECRETS] {
             loop {
                 let n = self.rewrap_batch(keys, batch, table).await?;
                 total += n;
@@ -872,6 +874,14 @@ const SIGNING_KEYS: SealedTable = SealedTable {
              FROM signing_keys WHERE master_key_id = ANY($1)
              LIMIT $2 FOR UPDATE",
     update: "UPDATE signing_keys SET master_key_id = $2, wrapped_dek = $3 WHERE ctid = $1::tid",
+};
+
+const WEBHOOK_SECRETS: SealedTable = SealedTable {
+    name: "webhooks",
+    select: "SELECT ctid::text, project_id, master_key_id, wrapped_dek, secret
+             FROM webhooks WHERE master_key_id = ANY($1)
+             LIMIT $2 FOR UPDATE",
+    update: "UPDATE webhooks SET master_key_id = $2, wrapped_dek = $3 WHERE ctid = $1::tid",
 };
 
 pub(crate) fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {

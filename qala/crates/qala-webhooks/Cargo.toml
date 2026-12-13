@@ -1,0 +1,30 @@
+[package]
+name = "qala-webhooks"
+description = "Giden webhook'lar: Standard Webhooks imzası, SSRF korumalı istemci, teslim işçisi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qala-types.workspace = true
+qala-db.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ring.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+futures-util.workspace = true
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+tower-service = "0.3"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# TLS: rustls + ring (aws-lc-rs yasak, deny.toml); kök sertifikalar webpki-roots (sqlx ile aynı).
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"

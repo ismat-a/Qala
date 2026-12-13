@@ -14,6 +14,7 @@ Durum: ilk kullanılabilir dilim.
 - **TypeScript SDK:** `sdk/js` (`@qala/client`, bağımlılıksız): auth (token'ı kendiliğinden yeniler), Data API sorgu kurucusu, Storage. Bkz. [sdk/js/README.md](sdk/js/README.md).
 - **Realtime:** `GET /p/{id}/v1/realtime/{tablo}` (Server-Sent Events). Tabloya `qala.capture_change()` tetikleyicisi bağlanır; olaylar dinleyicinin rolüyle, RLS altında okunur. Kopan istemci `Last-Event-ID` ile kaldığı yerden devam eder.
 - **Storage:** bucket'larda dosya yükleme / indirme / listeleme / silme (`/p/{id}/v1/storage/...`), yerel diskte (`QALA_STORAGE_DIR`). Erişim `storage.objects` üzerindeki RLS politikalarıyla; `--public` bucket herkesçe okunur. Bucket açmak: `qala storage bucket <id> <ad> [--public] [--max-bytes N]`.
+- **Webhook'lar:** `user.created`, `storage.object.created`, `storage.object.deleted` olayları projenin uç noktalarına [Standard Webhooks](https://www.standardwebhooks.com/) biçiminde, imzalı (`webhook-id`, `webhook-timestamp`, `webhook-signature`) gider. En az bir kez teslim, 8 denemeye kadar artan beklemeyle; 20 ardışık hatada uç nokta askıya alınır. Yalnızca https ve genel internet adresleri (SSRF koruması). `qala webhooks create <id> <url> [--events ...]`, `list`, `deliveries`, `replay`, `test`, `enable`, `delete`.
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 
@@ -70,6 +71,7 @@ API yalnızca `public` şemasındaki `ENABLE` + `FORCE ROW LEVEL SECURITY` tablo
 | `crates/qala-tenant` | Rol ve veritabanı provisioning / silme; proje içi `auth` şeması |
 | `crates/qala-jobs` | Outbox işçisi (`SKIP LOCKED`, kira, dead-letter) ve tek liderli uzlaştırıcı |
 | `crates/qala-auth` | Argon2id parola, EdDSA JWT (ring), `pk` / `sk` API anahtarları ve tarayıcı, kayıt / giriş |
+| `crates/qala-webhooks` | Webhook imzası, SSRF korumalı https istemcisi, teslim işçisi |
 | `crates/qala-server` | axum router: `/health`, `/ready`, auth uçları |
 | `crates/qala-cli` | `qala` binary'si |
 | `tests/` (`qala-it`) | PostgreSQL 19 entegrasyon testleri |

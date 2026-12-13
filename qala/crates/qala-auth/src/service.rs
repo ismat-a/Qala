@@ -166,6 +166,19 @@ impl Auth {
         &self.meta
     }
 
+    /// Olayı projenin webhook kuyruğuna yazar. İşlem zaten bittiği için hata isteği bozmaz,
+    /// yalnızca günlüğe yazılır (shortcut: proje ve meta veritabanları ayrı; olay ile iş aynı
+    /// transaction'da değil, bu arada süreç çökerse olay kaybolabilir).
+    pub async fn emit_event(&self, project: ProjectId, event: &str, data: serde_json::Value) {
+        if let Err(e) = self
+            .meta
+            .enqueue_webhook_event(project, event, &data, None)
+            .await
+        {
+            tracing::warn!(%project, event, error = %e, "webhook olayı kuyruğa yazılamadı");
+        }
+    }
+
     /// Bir Data API isteği: hız sınırı ve sayaç. Sınıra takılan istek ayrıca sayılır.
     pub fn admit_rest(&self, project: ProjectId) -> Result<(), AuthError> {
         if let Err(retry_after_secs) = self.project_rate.take(project) {
@@ -415,6 +428,12 @@ impl Auth {
             Err(e) => return Err(e.into()),
         };
         tx.commit().await?;
+        self.emit_event(
+            project,
+            "user.created",
+            serde_json::json!({ "id": id, "email": email }),
+        )
+        .await;
         self.session(project, UserId::from_uuid(id), 0, None).await
     }
 
