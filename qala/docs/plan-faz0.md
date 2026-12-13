@@ -129,6 +129,11 @@ qala/
   veya anahtar + anahtar; parmak izi yöntem + yol + sorgu + gövde SHA-256; tekrar `Idempotent-Replay`, farklı istek 422,
   süren 409, 60 sn kira, 24 saat sonra süpürülür, hatalar saklanmaz). Data API çağıranı tek yerde (`Caller`).
   Test: `tests/src/usage.rs`. Kalan: çok kopyada paylaşılan hız sınırı (şimdilik süreç başına), plan / kota
+- [x] MCP sunucusu, ilk dilim (2026-12-13, Faz 4 / Y17): `POST /p/{id}/mcp` durumsuz Streamable HTTP (oturum kimliği
+  yok, iki kopya arkasında yapışkan oturumsuz çalışır), sürüm pazarlığı (2026-07-28, 2025-11-25, 2025-06-18),
+  `list_tables` / `select_rows` (`readOnlyHint`, en çok 100 satır, satırlar "veri" uyarısıyla), `qala://schema/<tablo>`
+  kaynakları; yalnızca bu kimliğin yetkisi olan tablolar görünür. `Origin` başlıklı istek 403 (DNS rebinding).
+  Test: `tests/src/mcp.rs`. Kalan: yazma araçları (onay + elicitation), RFC 9728 metadata ve OAuth, prompt şablonları
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [x] qala-server: `ApiError` yanıtı, CORS (`Idempotency-Key` izinli; `x-request-id`, `Idempotent-Replay`, `Retry-After` açık), `RequestId` katmanı, istek zaman aşımı 30 sn
 - [~] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor; biçimi / CRC'si bozuk anahtar artık veritabanına gitmiyor, geçerli biçimli uydurma anahtar hâlâ bir meta sorgusu

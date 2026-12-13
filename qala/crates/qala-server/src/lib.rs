@@ -63,6 +63,7 @@ pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -
             axum::routing::delete(revoke_session),
         )
         .route("/p/{project}/.well-known/jwks.json", get(jwks))
+        .route("/p/{project}/mcp", post(mcp::handle))
         .route(
             "/p/{project}/v1/rest/{table}",
             get(rest_select)
@@ -301,6 +302,8 @@ macro_rules! with_caller {
         }
     };
 }
+
+mod mcp;
 
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
 const IDEMPOTENT_REPLAY: &str = "idempotent-replay";

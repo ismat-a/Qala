@@ -1,0 +1,247 @@
+//! MCP sunucusu uçtan uca: el sıkışma, araçlar, kaynaklar; RLS ve anahtar kuralları Data API ile aynı.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use qala_auth::apikey::KeyKind;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::auth::{PW, Stack, call};
+use crate::support::admin_or_skip;
+
+fn rpc(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+}
+
+#[tokio::test]
+async fn mcp_tools_and_resources_follow_rls() {
+    let st = Stack::new(admin_or_skip!(), 1).await;
+    let p = st.projects[0];
+    let n = p.get();
+    let pk = st.key(p).await;
+    let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
+    let app = &st.app;
+    st.prov
+        .run_user_sql(
+            p,
+            &format!(
+                "CREATE TABLE notes (
+                     id bigserial PRIMARY KEY,
+                     owner uuid DEFAULT auth.uid(),
+                     body text NOT NULL
+                 );
+                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE notes FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON notes TO p_{n}_user
+                     USING (owner = (SELECT auth.uid())) WITH CHECK (owner = (SELECT auth.uid()));
+                 GRANT SELECT, INSERT ON notes TO p_{n}_user;
+                 GRANT USAGE ON SEQUENCE notes_id_seq TO p_{n}_user;
+                 CREATE TABLE secret_stuff (id int);
+                 ALTER TABLE secret_stuff ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE secret_stuff FORCE ROW LEVEL SECURITY;"
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, ali) = call(
+        app,
+        "POST",
+        &format!("/p/{n}/v1/auth/signup"),
+        &pk,
+        None,
+        json!({"email": "ali@ornek.com", "password": PW}),
+    )
+    .await;
+    let t = ali["access_token"].as_str().unwrap();
+    let rest = format!("/p/{n}/v1/rest/notes");
+    for body in ["ali notu", "ikinci"] {
+        call(app, "POST", &rest, &pk, Some(t), json!({"body": body})).await;
+    }
+    call(app, "POST", &rest, &sk, None, json!({"body": "sistem"})).await;
+    let mcp = format!("/p/{n}/mcp");
+
+    // El sıkışma ve bildirim
+    let (s, v) = call(app, "POST", &mcp, &pk, None, rpc("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
+    let (s, _) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        None,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (_, v) = call(app, "POST", &mcp, &pk, None, rpc("tools/list", json!({}))).await;
+    let names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["list_tables", "select_rows"]);
+
+    // anon: yetkisi olan tablo yok; kullanıcı: notes görünür, yetkisiz tablo görünmez
+    let list = |key: &str, bearer: Option<&str>| {
+        let (app, key, mcp) = (app.clone(), key.to_owned(), mcp.clone());
+        let bearer = bearer.map(str::to_owned);
+        async move {
+            let (_, v) = call(
+                &app,
+                "POST",
+                &mcp,
+                &key,
+                bearer.as_deref(),
+                rpc(
+                    "tools/call",
+                    json!({"name": "list_tables", "arguments": {}}),
+                ),
+            )
+            .await;
+            assert_eq!(v["result"]["isError"], false, "{v}");
+            serde_json::from_str::<Value>(v["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+    };
+    assert_eq!(list(&pk, None).await, json!([]));
+    let tables = list(&pk, Some(t)).await;
+    assert_eq!(tables.as_array().unwrap().len(), 1);
+    assert_eq!(tables[0]["name"], "notes");
+    assert_eq!(tables[0]["privileges"], json!(["select", "insert"]));
+    assert_eq!(tables[0]["columns"][2]["type"], "text");
+    assert_eq!(list(&sk, None).await.as_array().unwrap().len(), 2);
+
+    // select_rows: RLS uygulanır, sk hepsini görür; hatalı argüman isError döner
+    let select = |key: &str, bearer: Option<&str>, args: Value| {
+        let (app, key, mcp) = (app.clone(), key.to_owned(), mcp.clone());
+        let bearer = bearer.map(str::to_owned);
+        async move {
+            let (_, v) = call(
+                &app,
+                "POST",
+                &mcp,
+                &key,
+                bearer.as_deref(),
+                rpc(
+                    "tools/call",
+                    json!({"name": "select_rows", "arguments": args}),
+                ),
+            )
+            .await;
+            v["result"].clone()
+        }
+    };
+    let r = select(
+        &pk,
+        Some(t),
+        json!({"table": "notes", "order": "id.desc", "limit": 1}),
+    )
+    .await;
+    let rows: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["body"], "ikinci");
+    let r = select(
+        &sk,
+        None,
+        json!({"table": "notes", "filters": {"owner": "is.null"}}),
+    )
+    .await;
+    let rows: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rows[0]["body"], "sistem");
+    assert_eq!(
+        select(&pk, Some(t), json!({"table": "notes", "limit": 500})).await["isError"],
+        true
+    );
+    assert_eq!(
+        select(&pk, Some(t), json!({"table": "yok"})).await["isError"],
+        true
+    );
+    assert_eq!(
+        select(&pk, None, json!({"table": "notes"})).await["isError"],
+        true
+    );
+
+    // Kaynaklar
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        Some(t),
+        rpc("resources/list", json!({})),
+    )
+    .await;
+    assert_eq!(v["result"]["resources"][0]["uri"], "qala://schema/notes");
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        Some(t),
+        rpc("resources/read", json!({"uri": "qala://schema/notes"})),
+    )
+    .await;
+    assert!(
+        v["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"body\"")
+    );
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        Some(t),
+        rpc(
+            "resources/read",
+            json!({"uri": "qala://schema/secret_stuff"}),
+        ),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32002);
+
+    // Protokol hataları
+    let (_, v) = call(app, "POST", &mcp, &pk, None, rpc("yok/yöntem", json!({}))).await;
+    assert_eq!(v["error"]["code"], -32601);
+    let (_, v) = call(
+        app,
+        "POST",
+        &mcp,
+        &pk,
+        None,
+        json!([rpc("ping", json!({}))]),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32600);
+    // Anahtarsız 401; tarayıcıdan (Origin) 403; desteklenmeyen sürüm 400
+    let (s, _) = call(
+        app,
+        "POST",
+        &mcp,
+        "qala_pk_v1_1_x_y",
+        None,
+        rpc("ping", json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    for (h, v, want) in [
+        ("origin", "https://kotu.example", StatusCode::FORBIDDEN),
+        (
+            "mcp-protocol-version",
+            "2020-01-01",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let req = Request::post(&mcp)
+            .header("apikey", &pk)
+            .header("content-type", "application/json")
+            .header(h, v)
+            .body(Body::from(rpc("ping", json!({})).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want);
+    }
+    st.cleanup().await;
+}

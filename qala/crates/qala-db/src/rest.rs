@@ -186,6 +186,18 @@ fn filters_sql(t: &Table, filters: &[Filter], param: u8) -> Result<(Value, Strin
     Ok((Value::Array(values), conds))
 }
 
+/// Bağlamın rolünün erişebildiği açık tablolar ve kolonları (MCP `list_tables`, şema kaynağı).
+pub async fn tables<S: RoleState>(
+    pool: &TenantPool,
+    ctx: &Ctx<S>,
+    only: Option<&str>,
+) -> Result<String, DbError> {
+    let mut tx = pool.begin(ctx).await?;
+    let out = crate::schema_cache::describe(&mut tx, only).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
 /// Satırlar, JSON dizi metni olarak.
 // shortcut: satır sınırı var, yanıt bayt sınırı yok (büyük kolonlu 1000 satır tek JSON değeri olur);
 // büyük satırlı tablolar görülünce bayt bütçesi. PATCH / DELETE de eşleşen tüm satırları döndürür.
