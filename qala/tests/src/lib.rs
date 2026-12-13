@@ -20,6 +20,8 @@ mod pg_version;
 #[cfg(test)]
 mod provision;
 #[cfg(test)]
+mod realtime;
+#[cfg(test)]
 mod registry;
 #[cfg(test)]
 mod rest;

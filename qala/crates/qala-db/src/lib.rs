@@ -8,6 +8,7 @@ pub mod error;
 pub mod meta;
 pub mod ops;
 pub mod pool;
+pub mod realtime;
 pub mod registry;
 pub mod rest;
 pub mod schema_cache;

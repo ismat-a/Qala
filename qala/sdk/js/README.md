@@ -18,6 +18,9 @@ const notes = await qala.from("notes").select().gt("id", 10).order("id", { desc:
 await qala.from("notes").insert({ body: "selam" }, { idempotencyKey: crypto.randomUUID() });
 await qala.from("notes").update({ done: true }).eq("id", 3);
 await qala.storage.upload("docs", `${qala.session!.user.id}/not.txt`, "selam", { contentType: "text/plain" });
+
+const sub = qala.realtime.subscribe("notes", (e) => console.log(e.type, e.record), { after: 0 });
+// sub.close();
 ```
 
 - Erişim token'ı bitmeden 30 sn önce kendiliğinden yenilenir; 401 gelirse bir kez yenileyip tekrar dener. Yenileme de reddedilirse oturum silinir (`onSession(null)`).
@@ -27,4 +30,6 @@ await qala.storage.upload("docs", `${qala.session!.user.id}/not.txt`, "selam", {
 
 Geliştirme: `npm test` (Node'un kendi test koşucusu), tür denetimi `npx -p typescript@6.0.2 tsc -p .`.
 
-Henüz yok: npm'e yayın, realtime aboneliği, MCP yardımcıları.
+- Realtime aboneliği `fetch` akışıyla çalışır (başlık gönderebilmek için `EventSource` değil); kopunca son olayın kimliğiyle devam eder, 4xx hatada durur.
+
+Henüz yok: npm'e yayın, MCP yardımcıları.

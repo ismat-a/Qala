@@ -81,6 +81,7 @@ pub fn router_with(
                 .patch(rest_update)
                 .delete(rest_delete),
         )
+        .route("/p/{project}/v1/realtime/{table}", get(realtime::subscribe))
         .route("/p/{project}/v1/storage/{bucket}", get(storage::list))
         .route(
             "/p/{project}/v1/storage/{bucket}/{*name}",
@@ -156,6 +157,7 @@ fn cors(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -> CorsLayer {
             header::CONTENT_TYPE,
             HeaderName::from_static("apikey"),
             HeaderName::from_static(IDEMPOTENCY_KEY),
+            HeaderName::from_static("last-event-id"),
         ])
         .expose_headers([
             HeaderName::from_static("x-request-id"),
@@ -322,6 +324,7 @@ macro_rules! with_caller {
 }
 
 mod mcp;
+mod realtime;
 mod storage;
 pub use storage::{DEFAULT_MAX_BYTES as DEFAULT_STORAGE_MAX_BYTES, Storage};
 

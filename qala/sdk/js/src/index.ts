@@ -70,11 +70,13 @@ interface RequestOptions {
   anonymous?: boolean;
   /** Yanıt gövdesi ham döner. */
   raw?: boolean;
+  signal?: AbortSignal;
 }
 
 export class QalaClient {
   readonly auth: AuthApi;
   readonly storage: StorageApi;
+  readonly realtime: RealtimeApi;
   readonly #url: string;
   readonly #key: string;
   readonly #fetch: Fetch;
@@ -93,6 +95,7 @@ export class QalaClient {
     this.#session = opts.session ?? null;
     this.auth = new AuthApi(this);
     this.storage = new StorageApi(this);
+    this.realtime = new RealtimeApi(this);
   }
 
   /** Data API sorgusu: `client.from("notes").select().eq("id", 1)`. */
@@ -136,7 +139,12 @@ export class QalaClient {
         body = JSON.stringify(opts.json);
       }
       const q = opts.query && [...opts.query].length ? `?${opts.query}` : "";
-      return this.#fetch(`${this.#url}${path}${q}`, { method: opts.method ?? "GET", headers, body });
+      return this.#fetch(`${this.#url}${path}${q}`, {
+        method: opts.method ?? "GET",
+        headers,
+        body,
+        signal: opts.signal,
+      });
     };
     let token = opts.anonymous ? null : await this.accessToken();
     let res = await send(token);
@@ -419,4 +427,102 @@ export class StorageApi {
 function objectPath(bucket: string, name: string): string {
   const parts = name.split("/").map(encodeURIComponent).join("/");
   return `/v1/storage/${encodeURIComponent(bucket)}/${parts}`;
+}
+
+export interface ChangeEvent<T = Record<string, unknown>> {
+  /** Günlük kimliği; yeniden bağlanırken kaldığı yer. */
+  id: number;
+  type: "insert" | "update" | "delete";
+  /** Birincil anahtarın metin hâli. */
+  pk: string;
+  /** Satırın şimdiki hâli (RLS'in gösterdiği); silmede `null`. */
+  record: T | null;
+}
+
+export interface SubscribeOptions {
+  /** Bu kimlikten sonraki değişikliklerden başlar; yoksa yalnızca yeniler. */
+  after?: number;
+  /** Bağlantı koparsa yeniden denemeden önce bekleme (ms). */
+  retryMs?: number;
+  onError?: (e: unknown) => void;
+}
+
+export interface Subscription {
+  close(): void;
+}
+
+/** Tablo değişikliklerini Server-Sent Events ile dinler (`fetch` akışı; başlıklar gönderilebilsin diye
+ * `EventSource` kullanılmaz). Kopunca son olayın kimliğiyle kaldığı yerden devam eder. */
+export class RealtimeApi {
+  readonly #c: QalaClient;
+
+  constructor(c: QalaClient) {
+    this.#c = c;
+  }
+
+  subscribe<T = Record<string, unknown>>(
+    table: string,
+    onChange: (e: ChangeEvent<T>) => void,
+    opts: SubscribeOptions = {},
+  ): Subscription {
+    const abort = new AbortController();
+    let last = opts.after;
+    const run = async () => {
+      while (!abort.signal.aborted) {
+        try {
+          const headers: Record<string, string> = { accept: "text/event-stream" };
+          if (last !== undefined) headers["last-event-id"] = String(last);
+          const res = (await this.#c.request(`/v1/realtime/${encodeURIComponent(table)}`, {
+            headers,
+            raw: true,
+            signal: abort.signal,
+          })) as Response;
+          for await (const ev of parseSse(res)) {
+            const data = JSON.parse(ev.data) as { pk: string; record: T | null };
+            last = Number(ev.id);
+            onChange({ id: last, type: ev.event as ChangeEvent["type"], pk: data.pk, record: data.record });
+          }
+        } catch (e) {
+          if (abort.signal.aborted) return;
+          opts.onError?.(e);
+          // Yetki ve tablo hataları kalıcıdır; yeniden denemek sonuç vermez.
+          if (e instanceof QalaError && e.status >= 400 && e.status < 500 && e.status !== 429) return;
+        }
+        if (!abort.signal.aborted) await sleep(opts.retryMs ?? 1000);
+      }
+    };
+    void run();
+    return { close: () => abort.abort() };
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** `text/event-stream` gövdesini olaylara böler; yorum ve id'siz bloklar atlanır. */
+async function* parseSse(res: Response): AsyncGenerator<{ id: string; event: string; data: string }> {
+  if (!res.body) return;
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += value.replace(/\r\n/g, "\n");
+    let end: number;
+    while ((end = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, end);
+      buf = buf.slice(end + 2);
+      let id = "";
+      let event = "message";
+      const data: string[] = [];
+      for (const line of block.split("\n")) {
+        const i = line.indexOf(":");
+        if (i === 0) continue;
+        const [k, v] = i < 0 ? [line, ""] : [line.slice(0, i), line.slice(i + 1).replace(/^ /, "")];
+        if (k === "id") id = v;
+        else if (k === "event") event = v;
+        else if (k === "data") data.push(v);
+      }
+      if (id && data.length) yield { id, event, data: data.join("\n") };
+    }
+  }
 }

@@ -1189,6 +1189,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "base64",
+ "futures-util",
  "qala-auth",
  "qala-db",
  "qala-jobs",
