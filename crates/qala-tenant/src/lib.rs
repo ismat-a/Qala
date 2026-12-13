@@ -1,0 +1,15 @@
+//! Project lifecycle: role and database provisioning and deletion.
+//! Next up (docs/roadmap.md): user migrations (versioned files, linter).
+
+pub mod backup;
+pub mod branch;
+pub mod error;
+pub mod migrations;
+pub mod provision;
+pub mod scram;
+pub mod vector;
+
+pub use branch::{BranchOptions, CopiedTable};
+pub use error::TenantError;
+pub use migrations::{TENANT_MIGRATIONS, latest_version};
+pub use provision::Provisioner;

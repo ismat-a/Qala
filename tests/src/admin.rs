@@ -1,0 +1,179 @@
+//! Admin panel: the page holds no secrets and is served with strict headers; panel endpoints
+//! only work with the secret key (without a Bearer) and show tables' Data API status and users.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use qala_auth::apikey::KeyKind;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::auth::{PW, Stack, call};
+use crate::support::admin_or_skip;
+
+#[tokio::test]
+async fn admin_panel_and_endpoints() {
+    let st = Stack::new(admin_or_skip!(), 1).await;
+    let p = st.projects[0];
+    let n = p.get();
+    let pk = st.key(p).await;
+    let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
+    let app = &st.app;
+
+    // The page and its files: no key, no secrets, CSP + framing ban.
+    for (path, ty) in [
+        ("admin", "text/html"),
+        ("admin/app.js", "text/javascript"),
+        ("admin/app.css", "text/css"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/p/{n}/{path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let h = res.headers();
+        assert!(h["content-type"].to_str().unwrap().starts_with(ty));
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'none'") && csp.contains("script-src 'self'"));
+        assert_eq!(h["x-frame-options"], "DENY");
+        assert_eq!(h["cache-control"], "no-store");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !text.contains("innerHTML"),
+            "{path}: data is only written via textContent"
+        );
+    }
+
+    st.prov
+        .run_user_sql(
+            p,
+            &format!(
+                "CREATE TABLE notes (id bigserial PRIMARY KEY, body text NOT NULL);
+                 INSERT INTO notes (body) VALUES ('a'), ('b');
+                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE notes FORCE ROW LEVEL SECURITY;
+                 GRANT SELECT ON notes TO p_{n}_service;
+                 CREATE TABLE secret_stuff (id int PRIMARY KEY);"
+            ),
+        )
+        .await
+        .unwrap();
+    for email in ["alice@example.com", "bob@example.com", "carol@other.net"] {
+        let (s, _) = call(
+            app,
+            "POST",
+            &format!("/p/{n}/v1/auth/signup"),
+            &pk,
+            None,
+            json!({"email": email, "password": PW}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+
+    let overview = format!("/p/{n}/v1/admin/overview");
+    // The publishable key and a request without a key are rejected.
+    let (s, _) = call(app, "GET", &overview, &pk, None, Value::Null).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(app, "GET", &overview, "", None, Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Secret key + Bearer (on behalf of a user) is rejected too.
+    let (_, v) = call(
+        app,
+        "POST",
+        &format!("/p/{n}/v1/auth/token?grant_type=password"),
+        &pk,
+        None,
+        json!({"email": "alice@example.com", "password": PW}),
+    )
+    .await;
+    let at = v["access_token"].as_str().unwrap().to_owned();
+    let (s, _) = call(app, "GET", &overview, &sk, Some(&at), Value::Null).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, v) = call(app, "GET", &overview, &sk, None, Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["users"], 3);
+    assert_eq!(v["project"]["id"], n);
+    assert_eq!(v["project"]["mcp_writes"], false);
+    assert!(v["project"]["passkeys"].is_null());
+    let tables = v["tables"].as_array().unwrap();
+    let find = |name: &str| tables.iter().find(|t| t["name"] == name).unwrap().clone();
+    assert_eq!(find("notes")["api_exposed"], true);
+    assert_eq!(find("secret_stuff")["api_exposed"], false);
+    assert!(v["usage"].is_array() && v["webhooks"].is_array());
+
+    // The panel's table view uses the Data API.
+    let (s, rows) = call(
+        app,
+        "GET",
+        &format!("/p/{n}/v1/rest/notes?limit=50&offset=0"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+
+    // Users: search, paging, no password hash.
+    let users = format!("/p/{n}/v1/admin/users");
+    let (s, v) = call(app, "GET", &users, &sk, None, Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 3);
+    let first = &v["users"][0];
+    assert!(first.get("password_hash").is_none());
+    assert_eq!(first.as_object().unwrap().len(), 3);
+    let (_, v) = call(
+        app,
+        "GET",
+        &format!("{users}?search=EXAMPLE.com"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(v["total"], 2);
+    let (_, v) = call(
+        app,
+        "GET",
+        &format!("{users}?search=example&limit=1&offset=1"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["users"].as_array().unwrap().len(), 1);
+    let (_, v) = call(
+        app,
+        "GET",
+        &format!("{users}?search=nobody"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(v["total"], 0);
+    let (s, _) = call(
+        app,
+        "GET",
+        &format!("{users}?unknown=1"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(app, "GET", &users, &pk, None, Value::Null).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    st.cleanup().await;
+}

@@ -1,0 +1,41 @@
+# cargo-deny policy. Required in CI: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+# Every security advisory is an error; any exception goes here with its justification.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # C dependency: breaks the static musl binary target. The TLS provider must be ring.
+    { crate = "aws-lc-rs", reason = "ring is used instead (D4)" },
+    { crate = "aws-lc-sys", reason = "ring is used instead (D4)" },
+    { crate = "openssl-sys", reason = "rustls is used instead" },
+    # Known sandbox escapes and a header leak (v2.3 version pinning table).
+    { crate = "wasmtime:<48.0.7", reason = "CVE-2026-115889 / 115893" },
+    { crate = "rmcp:<2.1.0", reason = "CVE-2026-64684" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

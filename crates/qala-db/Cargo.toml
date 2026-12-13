@@ -1,0 +1,26 @@
+[package]
+name = "qala-db"
+description = "Meta DB, TenantPool + global connection budget, ScopedTx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Integration tests only: reads the state of an idle pooled connection (connection hygiene).
+test-probe = []
+
+[dependencies]
+qala-types.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+dashmap.workspace = true
+uuid.workspace = true
+ring.workspace = true

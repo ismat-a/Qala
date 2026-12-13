@@ -1,0 +1,71 @@
+# Development
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `crates/qala-types` | Newtypes, `Ident`, `RoleName`, `VerifiedClaims`, secret wrappers, `ApiError`; no IO |
+| `crates/qala-db` | Meta DB, envelope encryption, `TenantPool`, connection budget, `ScopedTx`, `PoolRegistry`, exposed tables, REST queries |
+| `crates/qala-tenant` | Role and database provisioning / deletion, tenant migrations, backup, project copies, vector setup |
+| `crates/qala-jobs` | Outbox worker (`SKIP LOCKED`, leases, dead-letter) and single-leader reconciler |
+| `crates/qala-auth` | Argon2id passwords, EdDSA JWT (ring), `pk` / `sk` API keys and scanner, sign-up / sign-in, TOTP, sessions |
+| `crates/qala-oauth` | OAuth 2.0 / OIDC providers (GitHub, Google, generic OIDC) with PKCE |
+| `crates/qala-webauthn` | Passkey (WebAuthn) registration and sign-in verification |
+| `crates/qala-forms` | Public forms: field validation, proof of work, content checks |
+| `crates/qala-plugins` | WASM plugins: manifest, sandbox, hook and endpoint protocol |
+| `crates/qala-webhooks` | Standard Webhooks signing, SSRF-protected https client, delivery worker |
+| `crates/qala-server` | axum router and handlers (auth, Data API, Storage, realtime, MCP, admin panel in `admin/`) |
+| `crates/qala-cli` | The `qala` binary |
+| `tests/` (`qala-it`) | PostgreSQL 19 integration tests |
+| `migrations/meta`, `migrations/tenant` | Meta and tenant SQL migrations |
+| `sdk/js` | TypeScript client `@qala/client` |
+| `examples/` | Example sites (`notes`: a single HTML file) |
+| `deploy/`, `scripts/` | Docker development environment, `cargo.ps1` |
+| `docs/` | Design (`design.md`, the single source of truth), roadmap and feature documents |
+
+Dependency direction: `qala-types` ← `qala-db` ← feature crates ← `qala-server` ← `qala-cli`.
+The other crates in the design (`qala-query`, `qala-settings`, `qala-doctor` …)
+are added together with their first code; no empty skeletons are kept.
+
+Files under `migrations/meta` are checked by sqlx with a checksum: never edit a migration that has been released; add a new
+one instead. Tenant migrations are tracked by version and must stay re-runnable (`IF NOT EXISTS`).
+
+## Building natively
+
+Requirements: the Rust toolchain from `rust-toolchain.toml` and PostgreSQL 19 with pgvector for the integration tests.
+
+```sh
+cargo build --workspace
+cargo lint                     # clippy -D warnings (alias in .cargo/config.toml)
+cargo fmt --all -- --check
+export DATABASE_URL=postgres://postgres:<password>@localhost:5432/postgres
+cargo test --workspace
+```
+
+The JS SDK: `cd sdk/js && npm test`, type check with `npx -p typescript@6.0.2 tsc -p .`.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request: formatting, clippy, all tests against
+PostgreSQL 19 + pgvector, `qala secrets scan .` (no secret keys in the repository), a check that `aws-lc-rs` is not in the
+dependency tree, `cargo-deny`, and the SDK tests and type check.
+
+## Building with Docker (without installing Rust on Windows)
+
+```powershell
+docker build -t qala-dev -f deploy/dev.Dockerfile deploy
+./scripts/cargo.ps1 check --workspace
+./scripts/cargo.ps1 lint          # clippy -D warnings (.cargo/config.toml)
+./scripts/cargo.ps1 deny check
+```
+
+Database tests:
+
+```powershell
+docker compose -f deploy/compose.yaml up -d --wait db
+$env:DATABASE_URL = "postgres://postgres:qala@host.docker.internal:55432/postgres"
+./scripts/cargo.ps1 test --workspace
+docker compose -f deploy/compose.yaml down -v
+```
+
+Cache volumes: `qala-cargo-registry`, `qala-cargo-git`, `qala-target`.

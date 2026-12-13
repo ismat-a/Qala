@@ -1,0 +1,36 @@
+[package]
+name = "qala-cli"
+description = "qala command line: serve, migrate, project, keys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qala-server.workspace = true
+qala-types.workspace = true
+qala-db.workspace = true
+qala-plugins.workspace = true
+qala-webauthn.workspace = true
+qala-tenant.workspace = true
+qala-jobs.workspace = true
+qala-auth.workspace = true
+qala-webhooks.workspace = true
+qala-oauth.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+base64.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "qala"
+path = "src/main.rs"

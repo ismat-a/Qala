@@ -1,0 +1,13 @@
+{
+  "name": "@qala/client",
+  "version": "0.1.0",
+  "description": "Qala client: auth, Data API and Storage. No dependencies; browser and Node 22.18+.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "exports": "./src/index.ts",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\""
+  }
+}

@@ -1,3 +1,0 @@
-# PowerShell `--`'yi yuttuğu için `--` gerektiren komutlar takma adla çalıştırılır.
-[alias]
-lint = "clippy --workspace --all-targets --locked -- -D warnings"
