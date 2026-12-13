@@ -60,6 +60,8 @@ enum Command {
     /// WASM eklentileri: hook'lar ve `/v1/fn/{ad}` uç noktaları (`docs/plugins.md`).
     #[command(subcommand)]
     Plugin(PluginCommand),
+    /// Çalışan sunucu düğümleri (son bir saatte kalp atışı yazanlar; `docs/cluster.md`).
+    Nodes,
     /// Giden webhook'lar (Standard Webhooks imzası) ve teslim geçmişi.
     #[command(subcommand)]
     Webhooks(WebhooksCommand),
@@ -365,6 +367,24 @@ async fn main() -> anyhow::Result<()> {
         Command::Project(cmd) => project(cmd).await,
         Command::Backup(cmd) => backup(cmd).await,
         Command::Plugin(cmd) => plugin(cmd).await,
+        Command::Nodes => {
+            let nodes = meta()?.nodes().await?;
+            if nodes.is_empty() {
+                println!("kayıtlı düğüm yok");
+            }
+            for n in nodes {
+                println!(
+                    "{}  {:<24} {:<10} {} başladı: {}  son: {} sn önce",
+                    n.id,
+                    n.name,
+                    n.version,
+                    if n.alive { "canlı " } else { "sessiz" },
+                    n.started_at,
+                    n.last_seen_secs
+                );
+            }
+            Ok(())
+        }
         Command::Db(DbCommand::Push { project, file }) => {
             let id = ProjectId::new(project).context("proje kimliği pozitif olmalı")?;
             let sql = std::fs::read_to_string(&file)
@@ -685,6 +705,8 @@ const BUDGET: usize = 40;
 const CONNECTIONS_PER_POOL: u32 = 5;
 /// API anahtarı `last_used_at` toplu yazım aralığı.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
+/// Düğüm kalp atışı aralığı (`qala_db::cluster::ALIVE_SECS` içinde birkaç kez).
+const NODE_HEARTBEAT: Duration = Duration::from_secs(10);
 /// Webhook'u olan projelerde bekleyen olayların taranma aralığı.
 const EVENT_SWEEP: Duration = Duration::from_secs(5);
 
@@ -1081,7 +1103,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     };
     let auth = Arc::new(
         Auth::new(meta.clone(), master.clone(), registry.clone(), hashes)?
-            .with_project_rate(rps, rps.saturating_mul(2)),
+            .with_project_rate(rps, rps.saturating_mul(2))
+            // Giriş / ikinci adım deneme sayaçları meta'da: birden çok düğüm aynı sınırı görür.
+            .with_shared_limits(true),
     );
 
     // API anahtarı kullanım zamanları ve proje kullanım sayaçları bellekte toplanır,
@@ -1101,6 +1125,19 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             }
         });
     }
+
+    // Çok düğüm: önbellek geçersizleştirme kanalı ve düğüm kalp atışı (docs/cluster.md).
+    let (stop_cluster, cluster_stopped) = tokio::sync::watch::channel(false);
+    let node = uuid::Uuid::now_v7();
+    let node_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "qala".into());
+    let cluster = tokio::spawn(auth.clone().run_cluster(cluster_stopped.clone()));
+    let heartbeat = tokio::spawn(auth.clone().run_heartbeat(
+        node,
+        node_name,
+        env!("CARGO_PKG_VERSION").into(),
+        NODE_HEARTBEAT,
+        cluster_stopped,
+    ));
 
     // Outbox işçisi: yönetim rolü (`QALA_ADMIN_URL`) verilmişse bu süreçte çalışır.
     let (stop_jobs, jobs_stopped) = tokio::sync::watch::channel(false);
@@ -1180,6 +1217,9 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             if let Err(e) = meta.delete_old_webhook_deliveries(10_000).await {
                 tracing::warn!(error = %e, "eski webhook teslimleri silinemedi");
             }
+            if let Err(e) = meta.delete_expired_rate_counters(10_000).await {
+                tracing::warn!(error = %e, "süresi dolan deneme sayaçları silinemedi");
+            }
             if let Err(e) = meta.delete_expired_mfa_challenges(10_000).await {
                 tracing::warn!(error = %e, "süresi dolan ikinci adım girişleri silinemedi");
             }
@@ -1203,6 +1243,10 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         tracing::warn!(error = %e, "anahtar kullanım zamanları yazılamadı");
     }
     let _ = stop_jobs.send(true);
+    // Kalp atışı döngüsü düğüm kaydını siler.
+    let _ = stop_cluster.send(true);
+    let _ = cluster.await;
+    let _ = heartbeat.await;
     if let Some(jobs) = jobs {
         let _ = jobs.await;
     }

@@ -220,15 +220,14 @@ impl Auth {
         code: &str,
     ) -> Result<(), AuthError> {
         let key = user.to_string();
-        if let Err(retry_after_secs) = self.mfa_limiter.attempt(project, &key) {
-            return Err(AuthError::TooManyAttempts { retry_after_secs });
-        }
+        self.limit_attempt(Limit::Mfa, project, &key).await?;
         let r = self.check_second_factor(project, user, factor, code).await;
-        match &r {
-            Ok(()) => self.mfa_limiter.succeed(project, &key),
-            Err(AuthError::InvalidMfaCode) => {}
-            Err(_) => self.mfa_limiter.refund(project, &key),
-        }
+        let settle = match &r {
+            Ok(_) => Settle::Success,
+            Err(AuthError::InvalidMfaCode) => Settle::Counted,
+            Err(_) => Settle::Refund,
+        };
+        self.limit_settle(Limit::Mfa, project, &key, settle).await;
         r
     }
 

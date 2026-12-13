@@ -14,6 +14,8 @@ mod backup;
 #[cfg(test)]
 mod branch;
 #[cfg(test)]
+mod cluster;
+#[cfg(test)]
 mod forms;
 #[cfg(test)]
 mod jobs;

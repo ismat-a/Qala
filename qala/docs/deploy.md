@@ -79,6 +79,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON mfa_totp, mfa_recovery_codes, mfa_challe
 GRANT SELECT, INSERT, UPDATE, DELETE ON privacy_requests TO qala_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON passkeys, webauthn_challenges TO qala_app;
 GRANT SELECT ON plugins TO qala_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON nodes, rate_counters TO qala_app;
 ```
 
 `sk` anahtarı sızarsa: `qala keys rotate <anahtar> --overlap-hours 0` (veya `revoke`), sonra yeni anahtarı sunucuya
