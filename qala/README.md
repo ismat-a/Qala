@@ -6,7 +6,7 @@ Durum: ilk kullanılabilir dilim.
 - **Auth:** e-posta + parola ile kayıt / giriş (EdDSA access token, `pk` API anahtarı), dönen refresh token (30 gün), çıkış (`/auth/logout`; çıkıştan önce verilmiş access token'lar da hemen geçersiz olur), e-posta başına giriş sınırı (5 hata / 15 dk).
 - **Veri API'si:** RLS altında tek tabloda okuma, ekleme, güncelleme (`PATCH`) ve silme (`DELETE`). Okumada `order=kolon.desc,diğer`, `limit` (en çok 1000) ve `offset`; güncelleme ve silme yalnızca `kolon=eq.değer` filtresi alır ve en az birini ister. `qala db push` ile tablo ve politika.
 - **Proje yaşam döngüsü:** kurulum ve silme outbox'tan (`pending_ops`) çalışır: `qala serve` işçiyi çalıştırır (`QALA_ADMIN_URL` verilmişse), başarısız iş geri çekilmeyle yeniden denenir, hakkı biten dead-letter'a düşer. `qala project delete <id>` geri dönüşüm kutusuna taşır (7 gün, API 410), `qala project restore <id>` geri alır, `--now` hemen siler.
-- **Sürüm yükseltme:** `qala project upgrade <id>` eski projelere sonradan eklenen tenant nesnelerini uygular.
+- **Sürüm yükseltme:** sürümlü tenant migration'ları (`migrations/tenant`) sunucunun işçisi tarafından geride kalan projelere arka planda uygulanır (proje bu sırada kısa süre `warming`, 503); `qala project upgrade <id>` elle çalıştırır.
 - **Sınırlar ve ayarlar:** parola / token uçlarında IP başına proje başına dakikada 30 istek; `qala project cors <id> <origins>` ile proje başına CORS listesi.
 - **Henüz yok:** keyset sayfalama (şimdilik `offset`), TLS (ters vekille: [docs/deploy.md](docs/deploy.md)).
 

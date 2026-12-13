@@ -138,10 +138,13 @@ impl Worker {
         let r = match op.kind {
             OpKind::Provision => self.provisioner.provision(op.project).await,
             OpKind::Deprovision => {
-                if let Some(registry) = &self.registry {
-                    registry.evict(op.project).await;
-                }
+                self.evict(op.project).await;
                 self.provisioner.deprovision(op.project).await
+            }
+            OpKind::Migrate => {
+                // `warming` sırasında bu süreç havuzu açık tutmasın (diğerleri 60 sn içinde kapatır).
+                self.evict(op.project).await;
+                self.provisioner.migrate(op.project).await.map(|_| ())
             }
         };
         match r {
@@ -157,18 +160,28 @@ impl Worker {
         }
     }
 
+    async fn evict(&self, project: ProjectId) {
+        if let Some(registry) = &self.registry {
+            registry.evict(project).await;
+        }
+    }
+
     /// Lider ise bir uzlaştırıcı turu çalıştırır; değilse `None`.
     pub async fn reconcile_once(&self) -> Result<Option<Reconciled>, DbError> {
         let Some(lock) = self.meta.try_leader_lock().await? else {
             return Ok(None);
         };
-        let r = self.meta.reconcile(RECONCILE_GRACE).await;
+        let r = self
+            .meta
+            .reconcile(RECONCILE_GRACE, qala_tenant::latest_version())
+            .await;
         drop(lock);
         let r = r?;
-        if r.expired > 0 || r.requeued > 0 {
+        if r.expired > 0 || r.requeued > 0 || r.outdated > 0 {
             tracing::info!(
                 expired = r.expired,
                 requeued = r.requeued,
+                outdated = r.outdated,
                 "uzlaştırıcı işleri kuyruğa ekledi"
             );
         }
@@ -215,6 +228,14 @@ fn obsolete(kind: OpKind, status: ProjectStatus) -> bool {
         OpKind::Deprovision => matches!(
             status,
             ProjectStatus::Active | ProjectStatus::SoftDeleted | ProjectStatus::Provisioning
+        ),
+        // Kurulum zaten son sürümü uygular; silinen projenin şeması güncellenmez.
+        OpKind::Migrate => matches!(
+            status,
+            ProjectStatus::Provisioning
+                | ProjectStatus::SoftDeleted
+                | ProjectStatus::Deleting
+                | ProjectStatus::Deleted
         ),
     }
 }

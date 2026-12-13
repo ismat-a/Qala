@@ -25,6 +25,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::error::TenantError;
+use crate::migrations::{Placeholders, TENANT_MIGRATIONS, TenantMigration, latest_version};
 use crate::scram;
 
 const DUPLICATE_OBJECT: &str = "42710";
@@ -147,7 +148,9 @@ impl Provisioner {
 
         let mut db = PgConnection::connect_with(&self.admin.clone().database(&db_name(id))).await?;
         init_database(&mut db, &roles).await?;
+        apply_tenant_migrations(&mut db, &roles).await?;
         db.close().await?;
+        self.meta.set_schema_version(id, latest_version()).await?;
 
         self.finish(id, ProjectStatus::Provisioning, ProjectStatus::Active)
             .await?;
@@ -155,12 +158,17 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Etkin projede `p_<id>` içindeki Qala nesnelerini (şema, `auth.*`, fonksiyonlar, grant'ler)
-    /// geçerli sürüme getirir; sonradan eklenen nesneler eski projelere böyle ulaşır. Kullanıcı
-    /// tablolarına dokunmaz, tekrar çalıştırılabilir; `db push` ile aynı kilidi alır.
-    pub async fn upgrade(&self, id: ProjectId) -> Result<(), TenantError> {
+    /// Projeyi tenant migration'larının son sürümüne getirir (tasarım, "Tenant migration runner"):
+    /// temel nesneleri (`init_database`) yeniler, eksik sürümleri sırayla uygular, meta'daki
+    /// `schema_version`'ı yazar. Proje bu sırada `warming`'dir (yeni havuz açılmaz, API 503 +
+    /// Retry-After); hata olsa da `active`'e döner, çünkü eski şema çalışmaya devam eder (N-1).
+    /// `db push` ile aynı kilidi alır, tekrar çalıştırılabilir. Uygulanan sürüm sayısını döner.
+    ///
+    /// Arka planda outbox işçisi çalıştırır (`migrate` işi; uzlaştırıcı geride kalan projeler
+    /// için ekler); ilk istekte satır içi migration yapılmaz.
+    pub async fn migrate(&self, id: ProjectId) -> Result<usize, TenantError> {
         let status = self.status(id).await?;
-        if status != ProjectStatus::Active {
+        if !matches!(status, ProjectStatus::Active | ProjectStatus::Warming) {
             return Err(TenantError::WrongState {
                 project: id,
                 status,
@@ -168,18 +176,36 @@ impl Provisioner {
         }
         let lock = self.meta.migration_lock(id).await?;
         let result = async {
-            let mut db =
-                PgConnection::connect_with(&self.admin.clone().database(&db_name(id))).await?;
-            init_database(&mut db, &Roles::new(id)).await?;
-            db.close().await?;
-            Ok(())
+            self.meta
+                .transition_status(id, &[ProjectStatus::Active], ProjectStatus::Warming)
+                .await?;
+            let applied = self.apply_system(id).await;
+            self.meta
+                .transition_status(id, &[ProjectStatus::Warming], ProjectStatus::Active)
+                .await?;
+            applied
         }
         .await;
         lock.close().await?;
-        if result.is_ok() {
-            tracing::info!(project = %id, "proje güncellendi");
+        if let Ok(n) = result {
+            tracing::info!(project = %id, applied = n, version = latest_version(), "proje güncel");
         }
         result
+    }
+
+    /// `migrate` ile aynı; eski adı (`qala project upgrade`).
+    pub async fn upgrade(&self, id: ProjectId) -> Result<(), TenantError> {
+        self.migrate(id).await.map(|_| ())
+    }
+
+    async fn apply_system(&self, id: ProjectId) -> Result<usize, TenantError> {
+        let roles = Roles::new(id);
+        let mut db = PgConnection::connect_with(&self.admin.clone().database(&db_name(id))).await?;
+        init_database(&mut db, &roles).await?;
+        let n = apply_tenant_migrations(&mut db, &roles).await?;
+        db.close().await?;
+        self.meta.set_schema_version(id, latest_version()).await?;
+        Ok(n)
     }
 
     /// `deleting` durumundaki projenin veritabanını ve rollerini siler, durumu `deleted` yapar.
@@ -489,6 +515,79 @@ async fn ensure_database(
 }
 
 /// `p_<id>` içinde, tek transaction.
+/// Kilit beklerken `lock_timeout` doldu.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// Kilit zaman aşımında bir sürümün en çok deneme sayısı.
+const LOCK_RETRIES: u32 = 3;
+
+/// `qala.schema_migrations`'ta olmayan sürümleri sırayla uygular; uygulanan sayıyı döner.
+async fn apply_tenant_migrations(
+    db: &mut PgConnection,
+    roles: &Roles,
+) -> Result<usize, TenantError> {
+    let applied: Vec<i32> = sqlx::query_scalar("SELECT version FROM qala.schema_migrations")
+        .fetch_all(&mut *db)
+        .await?;
+    let (p, a) = (&roles.p, &roles.a);
+    let names = [a.owner(), a.system(), p.anon(), p.user(), p.service()].map(|r| r.to_string());
+    let ph = Placeholders {
+        owner: &names[0],
+        system: &names[1],
+        anon: &names[2],
+        user: &names[3],
+        service: &names[4],
+    };
+    let mut n = 0;
+    for m in TENANT_MIGRATIONS {
+        if applied.contains(&m.version) {
+            continue;
+        }
+        let sql = m.render(&ph);
+        let mut attempt = 0;
+        loop {
+            match apply_one(db, a.system(), m, &sql).await {
+                Err(e) if is_code(&e, LOCK_NOT_AVAILABLE) && attempt < LOCK_RETRIES => {
+                    attempt += 1;
+                    tracing::warn!(
+                        version = m.version,
+                        attempt,
+                        "tenant migration kilit bekledi, yeniden"
+                    );
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                }
+                r => break r?,
+            }
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+async fn apply_one(
+    db: &mut PgConnection,
+    system: &RoleName,
+    m: &TenantMigration,
+    sql: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    // Uzun kilit beklemesi tablodaki tüm istekleri arkasında bekletir: kısa bekle, sonra yeniden dene.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5min';
+         SET LOCAL ROLE {system}; SET LOCAL search_path = pg_catalog, pg_temp;"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO qala.schema_migrations (version, name) VALUES ($1, $2)")
+        .bind(m.version)
+        .bind(m.name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), TenantError> {
     let (p, a) = (&roles.p, &roles.a);
     let (owner, system) = (a.owner(), a.system());
@@ -505,6 +604,12 @@ async fn init_database(db: &mut PgConnection, roles: &Roles) -> Result<(), Tenan
          CREATE SCHEMA IF NOT EXISTS qala AUTHORIZATION {system};
          GRANT USAGE ON SCHEMA auth TO {readers};
          SET LOCAL ROLE {system};
+         -- Uygulanmış tenant migration sürümleri (crates/qala-tenant/src/migrations.rs).
+         CREATE TABLE IF NOT EXISTS qala.schema_migrations (
+             version    integer PRIMARY KEY CHECK (version > 0),
+             name       text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now()
+         );
          -- fail-closed: claim yoksa NULL, politika reddeder.
          -- anon/service claim'i '' yazılır: nullif cast'ten önce olmalı, ''::jsonb hata verir.
          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid

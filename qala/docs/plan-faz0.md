@@ -104,7 +104,10 @@ qala/
   süresi dolan geri dönüşüm kutusunu silmeye devreder, işi kaybolmuş yarım projeleri kuyruğa döndürür.
   Y2 geri dönüşüm kutusu: `soft_deleted` (410), `qala project delete/restore/list`, `qala jobs list/retry/run`;
   çalışan sunucular etkin olmayan projelerin havuzunu 60 sn içinde kapatır. Test: `tests/src/jobs.rs`
-- [ ] Tenant migration runner (sistem şemaları, `warming` durumu)
+- [x] Tenant migration runner (2026-12-13): `migrations/tenant/NNNN_*.sql` (yer tutuculu rol adları), sürümler
+  `qala.schema_migrations`'ta, meta `schema_version`; her sürüm kendi transaction'ında `SET LOCAL ROLE p_<id>_system`,
+  `lock_timeout` 5 sn + 3 tekrar, `qala_meta` advisory kilidi; proje bu sırada `warming`. Uzlaştırıcı geride kalan
+  projelere `migrate` işi ekler; kurulum son sürümü uygular. İlk sürüm: `qala.exposed_tables`. Test: `tests/src/jobs.rs`
 - [~] Kullanıcı migration'ları: `qala db push` var; kalan sürümlü dosyalar, linter, çökme sonrası migrator'ı kapatan uzlaştırıcı
 - [~] qala-server: `ApiError` yanıtı ve CORS var; kalan `RequestId` katmanı (istek başında), trace (istek zaman aşımı 30 sn yapıldı)
 - [ ] Bilinen açık: bilinmeyen proje kimlikleri önbelleğe alınmıyor (rate limit aşaması)

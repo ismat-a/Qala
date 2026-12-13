@@ -127,7 +127,8 @@ enum ProjectCommand {
     Restore { id: i64 },
     /// Yarım kalmış kurulumu tamamlar (tekrar çalıştırılabilir).
     Provision { id: i64 },
-    /// Etkin projeye Qala'nın sonradan eklediği tenant nesnelerini uygular (tekrar çalıştırılabilir).
+    /// Projeyi son tenant şema sürümüne getirir (tekrar çalıştırılabilir). Sunucunun işçisi bunu
+    /// geride kalan projelere kendiliğinden yapar.
     Upgrade { id: i64 },
     /// Projenin tarayıcı (CORS) izin listesi; çalışan sunucu en geç 60 sn içinde uygular.
     Cors {

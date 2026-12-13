@@ -211,7 +211,14 @@ async fn create_and_delete_write_their_ops_atomically() {
     assert_eq!(ops.len(), 1);
     assert_eq!((ops[0].kind, ops[0].project), (OpKind::Provision, id));
     // işi olan projeye uzlaştırıcı iş eklemez
-    assert_eq!(meta.db.reconcile(Duration::ZERO).await.unwrap().requeued, 0);
+    assert_eq!(
+        meta.db
+            .reconcile(Duration::ZERO, qala_tenant::latest_version())
+            .await
+            .unwrap()
+            .requeued,
+        0
+    );
 
     // kurulum bitmeden silme: kurulum işi iptal, silme işi eklenir
     assert!(meta.db.delete_project_now(id).await.unwrap());
@@ -222,7 +229,14 @@ async fn create_and_delete_write_their_ops_atomically() {
 
     // işi kaybolmuş yarım proje uzlaştırıcıyla kuyruğa döner
     exec(&meta, "DELETE FROM pending_ops").await;
-    assert_eq!(meta.db.reconcile(Duration::ZERO).await.unwrap().requeued, 1);
+    assert_eq!(
+        meta.db
+            .reconcile(Duration::ZERO, qala_tenant::latest_version())
+            .await
+            .unwrap()
+            .requeued,
+        1
+    );
 
     meta.cleanup().await;
 }
@@ -247,4 +261,78 @@ async fn reconciler_has_a_single_leader() {
     assert!(again.is_some());
     drop(again);
     meta.cleanup().await;
+}
+
+#[tokio::test]
+async fn outdated_projects_are_migrated_in_the_background() {
+    let admin = admin_or_skip!();
+    let (meta, worker) = env(&admin).await;
+    let id = next_project_id();
+    meta.register_id(id, ProjectStatus::Provisioning).await;
+    meta.db.enqueue_op(OpKind::Provision, id).await.unwrap();
+    worker.drain_project(id).await.unwrap();
+
+    // kurulum son sürümü uygular ve meta'ya yazar
+    let latest = qala_tenant::latest_version();
+    assert!(latest >= 1);
+    assert_eq!(meta.db.schema_version(id).await.unwrap(), Some(latest));
+    let tenant = admin.clone().database(&format!("p_{}", id.get()));
+    let versions = || async {
+        let mut c = sqlx::PgConnection::connect_with(&tenant).await.unwrap();
+        let v: Vec<i32> =
+            sqlx::query_scalar("SELECT version FROM qala.schema_migrations ORDER BY version")
+                .fetch_all(&mut c)
+                .await
+                .unwrap();
+        c.close().await.unwrap();
+        v
+    };
+    assert_eq!(versions().await, (1..=latest).collect::<Vec<_>>());
+    // güncel projeye uzlaştırıcı iş eklemez
+    assert_eq!(worker.reconcile_once().await.unwrap().unwrap().outdated, 0);
+
+    // eski sürümde kalmış proje (ör. yeni Qala sürümü dağıtıldı)
+    let mut c = sqlx::PgConnection::connect_with(&tenant).await.unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE qala.exposed_tables; DELETE FROM qala.schema_migrations WHERE version = 1;",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    c.close().await.unwrap();
+    meta.db.set_schema_version(id, 0).await.unwrap();
+
+    let r = worker.reconcile_once().await.unwrap().unwrap();
+    assert_eq!(r.outdated, 1);
+    let out = worker.drain_project(id).await.unwrap();
+    assert!(matches!(out.as_slice(), [Outcome::Done(_)]), "{out:?}");
+    assert_eq!(meta.db.schema_version(id).await.unwrap(), Some(latest));
+    assert_eq!(
+        meta.db.project_status(id).await.unwrap(),
+        Some(ProjectStatus::Active)
+    );
+    assert_eq!(versions().await, (1..=latest).collect::<Vec<_>>());
+    // tablo geri geldi ve proje rolleri okuyabiliyor
+    let mut c = sqlx::PgConnection::connect_with(&tenant).await.unwrap();
+    let can: bool =
+        sqlx::query_scalar("SELECT has_table_privilege($1, 'qala.exposed_tables', 'SELECT')")
+            .bind(format!("p_{}_anon", id.get()))
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+    assert!(can);
+    c.close().await.unwrap();
+    // tekrar çalıştırılabilir: uygulanacak sürüm kalmadı
+    assert_eq!(migrate_now(&meta, id).await, 0);
+
+    meta.db.delete_project_now(id).await.unwrap();
+    worker.drain_project(id).await.unwrap();
+    meta.cleanup().await;
+}
+
+async fn migrate_now(meta: &TestMeta, id: qala_types::ProjectId) -> usize {
+    let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32])));
+    let admin = crate::support::admin_options().unwrap();
+    let prov = Provisioner::new(mgmt_options(&admin).await, meta.db.clone(), master);
+    prov.migrate(id).await.unwrap()
 }

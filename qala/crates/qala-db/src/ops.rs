@@ -25,6 +25,8 @@ pub enum OpKind {
     Provision,
     /// Veritabanını ve rolleri siler (`deleting` → `deleted`).
     Deprovision,
+    /// Tenant sistem migration'larını uygular (`active` → `warming` → `active`).
+    Migrate,
 }
 
 impl OpKind {
@@ -32,6 +34,7 @@ impl OpKind {
         match self {
             Self::Provision => "provision",
             Self::Deprovision => "deprovision",
+            Self::Migrate => "migrate",
         }
     }
 
@@ -39,6 +42,7 @@ impl OpKind {
         match s {
             "provision" => Ok(Self::Provision),
             "deprovision" => Ok(Self::Deprovision),
+            "migrate" => Ok(Self::Migrate),
             _ => Err(DbError::Inconsistent("pending_ops.kind bilinmeyen değer")),
         }
     }
@@ -95,6 +99,8 @@ pub struct Reconciled {
     pub expired: u64,
     /// İşi olmayan yarım projeler için yeniden kuyruğa eklenen işler.
     pub requeued: u64,
+    /// Tenant şeması geride kalan projeler için eklenen `migrate` işleri.
+    pub outdated: u64,
 }
 
 /// Uzlaştırıcı liderliği; düşürülünce (bağlantı kapanınca) kilit bırakılır.
@@ -363,10 +369,16 @@ impl MetaDb {
     /// Uzlaştırıcı turu (lider çalıştırır):
     /// - süresi dolan `soft_deleted` projeler `deleting` olur ve silme işi eklenir;
     /// - işi hiç olmayan (dead-letter dahil) `provisioning` / `deleting` projelere iş eklenir
-    ///   (outbox öncesi açılmış kayıtlar, elle değiştirilmiş durumlar).
+    ///   (outbox öncesi açılmış kayıtlar, elle değiştirilmiş durumlar);
+    /// - `schema_version`'ı `tenant_version`'dan küçük etkin projelere `migrate` işi eklenir
+    ///   (yeni sürüm dağıtılınca eski projeler böyle güncellenir).
     ///
     /// `grace`: bu süreden yeni kayıtlar atlanır (işi az önce yazılıyor olabilir).
-    pub async fn reconcile(&self, grace: Duration) -> Result<Reconciled, DbError> {
+    pub async fn reconcile(
+        &self,
+        grace: Duration,
+        tenant_version: i32,
+    ) -> Result<Reconciled, DbError> {
         let mut tx = self.pool().begin().await?;
         let expired: Vec<i64> = sqlx::query_scalar(
             "UPDATE projects SET status = 'deleting', delete_after = NULL, updated_at = now()
@@ -391,10 +403,23 @@ impl MetaDb {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let outdated = sqlx::query(
+            "INSERT INTO pending_ops (kind, project_id)
+             SELECT 'migrate', p.id FROM projects p
+             WHERE p.status = 'active' AND p.schema_version < $1
+               AND NOT EXISTS (SELECT 1 FROM pending_ops o
+                               WHERE o.project_id = p.id AND o.kind = 'migrate')
+             ON CONFLICT (kind, project_id) WHERE NOT dead DO NOTHING",
+        )
+        .bind(tenant_version)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(Reconciled {
             expired: expired.len() as u64,
             requeued,
+            outdated,
         })
     }
 
@@ -432,7 +457,7 @@ mod tests {
 
     #[test]
     fn kind_roundtrip() {
-        for k in [OpKind::Provision, OpKind::Deprovision] {
+        for k in [OpKind::Provision, OpKind::Deprovision, OpKind::Migrate] {
             assert_eq!(OpKind::parse(k.as_str()).unwrap(), k);
         }
         assert!(OpKind::parse("other").is_err());
