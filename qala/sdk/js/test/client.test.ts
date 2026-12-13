@@ -142,3 +142,31 @@ test("çıkış oturumu siler ve yenileme token'ını sunucuya bildirir", async 
   assert.deepEqual(JSON.parse(f.calls[0].body as string), { refresh_token: "r1" });
   assert.throws(() => createClient({ url: "x", project: 0, key: "pk" }), TypeError);
 });
+
+test("realtime: SSE olayları ayrıştırılır, kopunca Last-Event-ID ile devam edilir", async () => {
+  const sse = (text: string) =>
+    new Response(new Blob([text]).stream(), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const f = fake(
+    sse(': ping\n\nid: 4\nevent: insert\ndata: {"pk":"1","record":{"id":1}}\n\nid: 5\nevent: delete\ndata: {"pk":"2","record":null}\n\n'),
+    sse("id: 7\r\nevent: update\r\ndata: {\"pk\":\"1\",\"record\":{\"id\":1}}\r\n\r\n"),
+    json(403, { error: { code: "forbidden", message: "yasak" } }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  const got: string[] = [];
+  const errors: unknown[] = [];
+  await new Promise<void>((done) => {
+    c.realtime.subscribe("notes", (e) => got.push(`${e.id}:${e.type}:${e.pk}`), {
+      after: 0,
+      retryMs: 1,
+      onError: (e) => {
+        errors.push(e);
+        done();
+      },
+    });
+  });
+  assert.deepEqual(got, ["4:insert:1", "5:delete:2", "7:update:1"]);
+  assert.equal(f.calls[0].headers["last-event-id"], "0");
+  assert.equal(f.calls[1].headers["last-event-id"], "5");
+  assert.equal(f.calls[2].headers["last-event-id"], "7");
+  assert.ok(errors[0] instanceof QalaError && errors[0].status === 403);
+});
