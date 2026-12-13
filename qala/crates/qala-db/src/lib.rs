@@ -12,6 +12,7 @@ pub mod meta;
 pub mod mfa;
 pub mod ops;
 pub mod passkeys;
+pub mod plugins;
 pub mod pool;
 pub mod privacy;
 pub mod realtime;

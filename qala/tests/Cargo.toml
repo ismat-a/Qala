@@ -22,6 +22,8 @@ axum.workspace = true
 tower.workspace = true
 serde_json.workspace = true
 qala-forms.workspace = true
+qala-plugins.workspace = true
+wat.workspace = true
 qala-webauthn = { workspace = true, features = ["soft-authenticator"] }
 sqlx.workspace = true
 tokio.workspace = true

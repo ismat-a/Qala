@@ -114,6 +114,7 @@ pub fn router_with(
         .route("/p/{project}/admin/app.css", get(admin::app_css))
         .route("/p/{project}/v1/admin/overview", get(admin::overview))
         .route("/p/{project}/v1/admin/users", get(admin::users))
+        .route("/p/{project}/v1/fn/{name}", post(plugins::call_endpoint))
         .route(
             "/p/{project}/v1/rest/{table}/search",
             post(rest_vector_search),
@@ -389,6 +390,7 @@ mod forms;
 mod mcp;
 mod mfa;
 mod passkey;
+mod plugins;
 mod privacy;
 mod realtime;
 mod storage;
@@ -775,6 +777,15 @@ async fn rest_insert(
     let principal = caller.principal(&key);
     let req = (&method, &uri, &headers, &body[..]);
     idempotent(&auth, key.project, &principal, req, async {
+        let row = plugins::before_write(
+            &auth,
+            key.project,
+            &caller,
+            qala_plugins::Event::BeforeInsert,
+            &table,
+            row,
+        )
+        .await?;
         let out = with_caller!(caller, |ctx| rest::insert(&pool, &ctx, &table, &row)
             .await?);
         Ok((StatusCode::CREATED, out))
@@ -800,6 +811,15 @@ async fn rest_update(
     let principal = caller.principal(&key);
     let req = (&method, &uri, &headers, &body[..]);
     idempotent(&auth, key.project, &principal, req, async {
+        let row = plugins::before_write(
+            &auth,
+            key.project,
+            &caller,
+            qala_plugins::Event::BeforeUpdate,
+            &table,
+            row,
+        )
+        .await?;
         let out = with_caller!(caller, |ctx| rest::update(&pool, &ctx, &table, &q, &row)
             .await?);
         Ok((StatusCode::OK, out))
