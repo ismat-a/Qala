@@ -267,6 +267,26 @@ export class AuthApi {
     await this.#c.request("/v1/auth/mfa/totp", { method: "DELETE", json: { code } });
   }
 
+  /** Kullanıcının bu projedeki verisi (KVKK / GDPR); günde bir kez. */
+  async exportMyData(): Promise<Record<string, unknown>> {
+    return (await this.#c.request("/v1/auth/user/export", { method: "POST", json: {} })) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  /**
+   * Hesabı ve kullanıcıya bağlı tüm satırları kalıcı olarak siler; parola ve (açıksa) TOTP /
+   * kurtarma kodu ister. Başarılıysa oturum da silinir.
+   */
+  async deleteAccount(password: string, code?: string): Promise<void> {
+    await this.#c.request("/v1/auth/user/forget", {
+      method: "POST",
+      json: code === undefined ? { password } : { password, code },
+    });
+    this.#c.setSession(null);
+  }
+
   /** Yenileme token'ı tek kullanımlık; başarısızsa oturum silinir. */
   async refresh(): Promise<Session> {
     const cur = this.#c.session;

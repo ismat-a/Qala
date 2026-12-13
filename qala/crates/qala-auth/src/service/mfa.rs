@@ -212,7 +212,7 @@ impl Auth {
     }
 
     /// Kullanıcı başına sınırlı deneme; onaylı faktörde kurtarma kodu da geçer.
-    async fn second_factor(
+    pub(super) async fn second_factor(
         &self,
         project: ProjectId,
         user: Uuid,

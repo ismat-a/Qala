@@ -20,6 +20,8 @@ mod mfa;
 #[cfg(test)]
 mod pg_version;
 #[cfg(test)]
+mod privacy;
+#[cfg(test)]
 mod provision;
 #[cfg(test)]
 mod realtime;

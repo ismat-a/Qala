@@ -9,6 +9,7 @@ pub mod meta;
 pub mod mfa;
 pub mod ops;
 pub mod pool;
+pub mod privacy;
 pub mod realtime;
 pub mod registry;
 pub mod rest;

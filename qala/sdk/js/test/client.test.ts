@@ -193,3 +193,21 @@ test("TOTP açıksa giriş ikinci adım ister; oturum ancak kodla gelir", async 
   await c.auth.disableTotp("abcde-fghij");
   assert.equal(f.calls[3].method, "DELETE");
 });
+
+test("veri dışa aktarma ve hesap silme oturumla gider; silmeden sonra oturum yok", async () => {
+  const f = fake(
+    json(200, session(4)),
+    json(200, { user: { email: "ali@ornek.com" }, tables: {}, storage: [] }),
+    json(200, { tables: {}, objects: [] }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await c.auth.signIn("ali@ornek.com", "parola");
+  const data = await c.auth.exportMyData();
+  assert.equal((data.user as { email: string }).email, "ali@ornek.com");
+  assert.equal(f.calls[1].url, "https://api.test/p/7/v1/auth/user/export");
+  assert.equal(f.calls[1].headers.authorization, "Bearer a4");
+  await c.auth.deleteAccount("parola", "123456");
+  assert.equal(f.calls[2].url, "https://api.test/p/7/v1/auth/user/forget");
+  assert.deepEqual(JSON.parse(f.calls[2].body as string), { password: "parola", code: "123456" });
+  assert.equal(c.session, null);
+});

@@ -55,7 +55,7 @@ impl Storage {
         self.dir.join(project.get().to_string())
     }
 
-    fn object_path(&self, project: ProjectId, id: Uuid) -> PathBuf {
+    pub(crate) fn object_path(&self, project: ProjectId, id: Uuid) -> PathBuf {
         self.project_dir(project).join(id.to_string())
     }
 }
