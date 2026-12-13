@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use qala_db::envelope::{self, SecretPurpose};
-use qala_db::{Authed, Ctx, DbError, MasterKey, MetaDb, PoolRegistry};
+use qala_db::{Authed, Ctx, DbError, MasterKeys, MetaDb, PoolRegistry};
 use qala_types::secret::{ExposeSecret, SecretString, TokenHash};
 use qala_types::{KeyId, ProjectId, UnixTime, UserId};
 use serde::Serialize;
@@ -60,7 +60,7 @@ pub struct UserInfo {
 #[derive(Debug)]
 pub struct Auth {
     meta: MetaDb,
-    master: Arc<MasterKey>,
+    master: Arc<MasterKeys>,
     registry: Arc<PoolRegistry>,
     hasher: Hasher,
     limiter: LoginLimiter,
@@ -80,7 +80,7 @@ impl Auth {
     /// `max_concurrent_hashes`: aynı anda çalışan Argon2 sayısı (her biri ~19 MiB).
     pub fn new(
         meta: MetaDb,
-        master: Arc<MasterKey>,
+        master: Arc<MasterKeys>,
         registry: Arc<PoolRegistry>,
         max_concurrent_hashes: usize,
     ) -> Result<Self, AuthError> {

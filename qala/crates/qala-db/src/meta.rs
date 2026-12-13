@@ -13,7 +13,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::envelope::SealedSecret;
+use crate::envelope::{MasterKeys, SealedSecret};
 use crate::error::DbError;
 
 /// `migrations/meta` derlemeye gömülüdür: tek binary, çalışma anında dosya gerekmez.
@@ -390,6 +390,84 @@ impl MetaDb {
         Ok(())
     }
 
+    /// Ana anahtar sürümü başına şifreli sır sayısı (`project_secrets` + `signing_keys`,
+    /// emekli imza anahtarları dahil), artan sürüm sırasıyla.
+    pub async fn master_key_usage(&self) -> Result<Vec<(i16, i64)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT master_key_id, count(*) FROM (
+                 SELECT master_key_id FROM project_secrets
+                 UNION ALL
+                 SELECT master_key_id FROM signing_keys
+             ) s
+             GROUP BY master_key_id ORDER BY master_key_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Halkadaki eski sürümlerle sarılı tüm DEK'leri etkin anahtarla yeniden sarar; yeniden
+    /// sarılan satır sayısını döner. Şifreli sırlar değişmez.
+    ///
+    /// Her parti (en çok `batch` satır) kendi transaction'ında kilitlenir ve yazılır: yarıda
+    /// kesilirse her satır ya eski ya yeni anahtarla tutarlıdır, komut tekrar çalıştırılabilir.
+    /// Halkada olmayan sürümle sarılı satırlara dokunulmaz ([`Self::master_key_usage`] gösterir).
+    /// Bir satır çözülemezse (halkadaki eski anahtar yanlış, veri bozuk) iş o partide durur;
+    /// o partinin yazdıkları geri alınır, önceki partiler kalır.
+    pub async fn rewrap_master_keys(&self, keys: &MasterKeys, batch: i64) -> Result<u64, DbError> {
+        let mut total = 0;
+        for table in [&PROJECT_SECRETS, &SIGNING_KEYS] {
+            loop {
+                let n = self.rewrap_batch(keys, batch, table).await?;
+                total += n;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    async fn rewrap_batch(
+        &self,
+        keys: &MasterKeys,
+        batch: i64,
+        table: &SealedTable,
+    ) -> Result<u64, DbError> {
+        let old: Vec<i16> = keys.ids().filter(|&id| id != keys.active().id()).collect();
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<SealedRow> = sqlx::query_as(table.select)
+            .bind(&old)
+            .bind(batch.max(1))
+            .fetch_all(&mut *tx)
+            .await?;
+        for (ctid, project, master_key_id, wrapped_dek, ciphertext) in &rows {
+            let project = ProjectId::new(*project)
+                .ok_or(DbError::Inconsistent("proje kimliği pozitif değil"))?;
+            let sealed = SealedSecret {
+                master_key_id: *master_key_id,
+                wrapped_dek: wrapped_dek.clone(),
+                ciphertext: ciphertext.clone(),
+            };
+            let rewrapped = keys
+                .rewrap(project, &sealed)
+                .inspect_err(|e| {
+                    tracing::error!(%project, table = table.name, error = %e, "DEK yeniden sarılamadı");
+                })?
+                .ok_or(DbError::Inconsistent("etkin anahtardaki satır seçildi"))?;
+            sqlx::query(table.update)
+                .bind(ctid)
+                .bind(rewrapped.master_key_id)
+                .bind(&rewrapped.wrapped_dek)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(rows.len() as u64)
+    }
+
     /// Projenin migration kilidi (oturum düzeyinde advisory lock, `qala_meta`'da). Bağlantı
     /// havuzdan koparılır: kilit, dönen bağlantı kapanınca (drop dahil) kendiliğinden bırakılır.
     pub async fn migration_lock(&self, id: ProjectId) -> Result<PgConnection, DbError> {
@@ -405,6 +483,36 @@ impl MetaDb {
         self.pool.close().await;
     }
 }
+
+/// Zarf şifreli sır tutan tablo; rotasyon yalnızca `master_key_id` ve `wrapped_dek`'i yazar.
+/// Satır, kilitli olduğu transaction içinde `ctid` ile bulunur (kilitliyken değişmez).
+struct SealedTable {
+    name: &'static str,
+    /// `$1`: eski sürümler, `$2`: parti boyu. Kolonlar: ctid, proje, sürüm, sarılı DEK, şifreli metin.
+    select: &'static str,
+    /// `$1`: ctid, `$2`: yeni sürüm, `$3`: yeni sarılı DEK.
+    update: &'static str,
+}
+
+/// ctid, proje, ana anahtar sürümü, sarılı DEK, şifreli metin.
+type SealedRow = (String, i64, i16, Vec<u8>, Vec<u8>);
+
+const PROJECT_SECRETS: SealedTable = SealedTable {
+    name: "project_secrets",
+    select: "SELECT ctid::text, project_id, master_key_id, wrapped_dek, login_password
+             FROM project_secrets WHERE master_key_id = ANY($1)
+             LIMIT $2 FOR UPDATE",
+    update: "UPDATE project_secrets SET master_key_id = $2, wrapped_dek = $3, updated_at = now()
+             WHERE ctid = $1::tid",
+};
+
+const SIGNING_KEYS: SealedTable = SealedTable {
+    name: "signing_keys",
+    select: "SELECT ctid::text, project_id, master_key_id, wrapped_dek, private_key
+             FROM signing_keys WHERE master_key_id = ANY($1)
+             LIMIT $2 FOR UPDATE",
+    update: "UPDATE signing_keys SET master_key_id = $2, wrapped_dek = $3 WHERE ctid = $1::tid",
+};
 
 fn parse_status(s: &str) -> Result<ProjectStatus, DbError> {
     ProjectStatus::parse(s).ok_or(DbError::Inconsistent("projects.status bilinmeyen değer"))

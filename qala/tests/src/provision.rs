@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qala_db::{
-    Budget, Ctx, MasterKey, PgSslMode, PoolRegistry, ProjectStatus, RegistryConfig, Service,
-    envelope,
+    Budget, Ctx, MasterKey, MasterKeys, PgSslMode, PoolRegistry, ProjectStatus, RegistryConfig,
+    Service, envelope,
 };
 use qala_tenant::{Provisioner, TenantError};
 use qala_types::secret::{ExposeSecret, SecretString};
@@ -21,7 +21,7 @@ struct Env {
     admin: PgConnectOptions,
     mgmt: PgConnectOptions,
     meta: TestMeta,
-    master: Arc<MasterKey>,
+    master: Arc<MasterKeys>,
     prov: Provisioner,
 }
 
@@ -29,7 +29,7 @@ impl Env {
     async fn new(admin: PgConnectOptions) -> Self {
         let meta = TestMeta::create(&admin).await;
         let mgmt = mgmt_options(&admin).await;
-        let master = Arc::new(MasterKey::from_bytes(1, &[5; 32]));
+        let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[5; 32])));
         let prov = Provisioner::new(mgmt.clone(), meta.db.clone(), master.clone());
         Self {
             admin,

@@ -93,7 +93,10 @@ qala/
 - [~] CORS izin listesi: `qala project cors` yapıldı; kalan diğer `QALA_ENV=production` denetimleri
 - [x] Parola değiştirme (`PUT auth/user`, `tv` artar) ve IP bazlı rate limit (parola / token uçları)
 - [x] `evict_idle`'ı düzenli çağıran görev (`qala serve`, 60 sn)
-- [~] Ana anahtar `QALA_MASTER_KEY`'den (base64, 32 bayt) yüklenir, sürüm sabit 1. Kalan: dosyadan yükleme, rotasyon (DEK yeniden sarma)
+- [x] Ana anahtar halkası (2026-12-13): `MasterKeys` (en yüksek sürüm etkin, eskiler yalnızca çözer), `QALA_MASTER_KEY_FILE`
+  (`<sürüm> <base64>` satırları) veya `QALA_MASTER_KEY` + `QALA_MASTER_KEY_ID`; `qala master-key status / generate / rotate`
+  (DEK'i partiler halinde yeniden sarar, sırlar değişmez); `qala doctor` yüklü olmayan sürümü yakalar.
+  Test: `tests/src/master_key.rs`. Kalan: KMS / donanım anahtarı (gerekirse)
 - [x] `qala migrate` (`QALA_META_URL`), `qala project create <slug>`, `qala project provision <id>`
   (`QALA_ADMIN_URL`, `QALA_MASTER_KEY`); yerel PG 19'da superuser olmayan yönetim rolüyle elle denendi
 - [ ] Outbox işçisi (`qala-jobs`, `pending_ops`) provisioning / silmeyi tetiklesin

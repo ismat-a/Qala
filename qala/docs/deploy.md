@@ -33,7 +33,8 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 |---|---|
 | `QALA_META_URL` | CLI komutları: `postgres://qala_mgmt:...@localhost:5432/qala_meta`; `qala serve`: aynı adres `qala_app` ile |
 | `QALA_ADMIN_URL` | `qala_mgmt`, `.../postgres` veritabanı; yalnızca CLI kullanır, `qala serve` istemez |
-| `QALA_MASTER_KEY` | 32 baytın base64'ü (`openssl rand -base64 32`). **Kaybı, proje sırlarının kaybıdır**: yedekleyin |
+| `QALA_MASTER_KEY_FILE` | Ana anahtar dosyası (önerilen): her satır `<sürüm> <32 baytın base64'ü>`, `#` yorum. En yüksek sürüm etkindir; diğerleri rotasyon için yüklü kalır. `qala master-key generate 1 > /etc/qala/master.keys`, sonra `chmod 600`. **Kaybı, proje sırlarının kaybıdır**: yedekleyin |
+| `QALA_MASTER_KEY` | Dosya yerine tek anahtar: 32 baytın base64'ü (`openssl rand -base64 32`); sürümü `QALA_MASTER_KEY_ID` (varsayılan 1). `QALA_MASTER_KEY_FILE` ile birlikte verilemez |
 | `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa sunucu başlamaz |
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
 
@@ -74,7 +75,7 @@ api.uygulamam.com {
 ```ini
 [Service]
 ExecStart=/usr/local/bin/qala serve --listen 127.0.0.1:8080
-# yalnızca QALA_META_URL (qala_app), QALA_MASTER_KEY, QALA_ENV, QALA_CORS_ORIGINS
+# yalnızca QALA_META_URL (qala_app), QALA_MASTER_KEY_FILE, QALA_ENV, QALA_CORS_ORIGINS
 EnvironmentFile=/etc/qala/env
 User=qala
 Restart=on-failure
@@ -84,13 +85,32 @@ Restart=on-failure
 ortam değişkenlerini `nssm set qala AppEnvironmentExtra ...` ile verin) ya da Görev Zamanlayıcı'da
 "başlangıçta çalıştır" görevi.
 
+## 5. Ana anahtar rotasyonu
+
+Ana anahtar yalnızca proje veri anahtarlarını (DEK) sarar. Rotasyon her DEK'i yeni anahtarla yeniden
+sarar; proje sırları (login şifreleri, JWT imza anahtarları) yeniden şifrelenmez, kesinti olmaz.
+
+```sh
+qala master-key generate 2 >> /etc/qala/master.keys   # dosyada artık 1 ve 2 var; 2 etkin
+# 1) Tüm qala serve kopyalarını yeniden başlatın: yeni sırlar 2 ile sarılır, eskiler 1 ile çözülür.
+qala master-key rotate                                 # QALA_META_URL qala_mgmt ile; tekrar çalıştırılabilir
+qala master-key status                                 # "sürüm 1: 0 sır (yüklü, kullanılmıyor)"
+# 2) Sürüm 1'in satırını dosyadan silin (yedeğini ayrı saklayın), sunucuları yeniden başlatın.
+```
+
+- Sıra önemli: sunucular yeni halkayla başlamadan `rotate` çalıştırılırsa, eski halkalı sunucu yeniden
+  sarılmış satırları çözemez (`ana anahtar sürümü 2 yüklü değil`).
+- `rotate` her partiyi (varsayılan 500 satır, `--batch`) ayrı transaction'da yazar. Eski anahtar yanlış
+  yüklenmişse ilk çözülemeyen satırda durur; o parti geri alınır, önceki partiler kalır.
+- `qala doctor`, halkada olmayan bir sürümle sarılı sır varsa hata, eski sürümde sır kalmışsa uyarı verir.
+
 ## Bilinen sınırlar
 
 - Giriş sınırı süreç içidir: tek kopya çalıştırın.
 - IP sınırı (parola / token uçları, proje ve IP başına dakikada 30) süreç içidir. İstemci IP'si
   `X-Forwarded-For`'dan yalnızca aynı makinedeki (loopback) vekilden okunur. Caddy bunu kendisi ekler;
   nginx'te `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` gerekir, yoksa herkes tek IP sayılır.
-- Yedekleme sizin: `pg_dump` (meta + `p_<id>` veritabanları) ve `QALA_MASTER_KEY`.
+- Yedekleme sizin: `pg_dump` (meta + `p_<id>` veritabanları) ve ana anahtar dosyası (rotasyonda eski sürümler dahil, yedek ondan eskiyse).
 - Çıkışta access token'ı kapatan `tv` önbelleği süreç içidir: tek kopya çalıştırın.
 - Yeni binary kurulunca önce `qala migrate` (yeni meta kolonları olmadan tarayıcı çağrıları reddedilir).
 - Qala yeni sürümde tenant nesneleri (ör. `auth.*` fonksiyonları) ekleyebilir. Yeni binary'yi kurduktan sonra her etkin proje için

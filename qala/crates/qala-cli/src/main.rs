@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
 use qala_auth::Auth;
 use qala_db::envelope::KEY_LEN;
-use qala_db::{Budget, MasterKey, MetaDb, PoolRegistry, RegistryConfig};
+use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, PoolRegistry, RegistryConfig};
 use qala_tenant::Provisioner;
 use qala_types::ProjectId;
 use qala_types::secret::{ExposeSecret, SecretString};
@@ -47,8 +47,29 @@ enum Command {
     /// Proje işlemleri.
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// Ana anahtar halkası: durum, yeni anahtar, rotasyon.
+    #[command(subcommand)]
+    MasterKey(MasterKeyCommand),
     /// Kurulum ve küme sağlığını denetler.
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum MasterKeyCommand {
+    /// Hangi ana anahtar sürümünün kaç sırrı sardığını gösterir.
+    Status,
+    /// Yeni rastgele anahtar üretir; çıktı satırı anahtar dosyasına eklenir.
+    Generate {
+        /// Yeni sürüm; halkadaki en yüksek sürümden büyük olmalı.
+        id: i16,
+    },
+    /// Eski sürümlerle sarılı proje veri anahtarlarını etkin anahtarla yeniden sarar
+    /// (tekrar çalıştırılabilir). Önce tüm sunucular yeni halkayla yeniden başlatılmalı.
+    Rotate {
+        /// Transaction başına satır.
+        #[arg(long, default_value_t = 500)]
+        batch: i64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -135,8 +156,108 @@ async fn main() -> anyhow::Result<()> {
                 bail!("anahtar bulunamadı veya zaten iptal edilmiş")
             }
         }
+        Command::MasterKey(cmd) => master_key_command(cmd).await,
         Command::Doctor => doctor().await,
     }
+}
+
+async fn master_key_command(cmd: MasterKeyCommand) -> anyhow::Result<()> {
+    match cmd {
+        MasterKeyCommand::Generate { id } => {
+            if id <= 0 {
+                bail!("sürüm pozitif olmalı");
+            }
+            // Halka yüklenebiliyorsa yeni sürüm ondan büyük olmalı: aksi halde etkin olmaz.
+            if let Ok(keys) = master_key() {
+                let active = keys.active().id();
+                if id <= active {
+                    bail!("sürüm {id}, etkin sürüm {active}'den büyük olmalı");
+                }
+            }
+            let mut key = qala_db::envelope::generate_key()?;
+            println!("{id} {}", STANDARD.encode(key));
+            key.fill(0);
+            Ok(())
+        }
+        MasterKeyCommand::Status => {
+            let keys = master_key()?;
+            let usage = meta()?.master_key_usage().await?;
+            print_usage(&keys, &usage);
+            let missing = unloaded_versions(&keys, &usage);
+            if !missing.is_empty() {
+                bail!(
+                    "sürüm {} yüklü değil: bu sırlar çözülemez",
+                    join_ids(&missing)
+                );
+            }
+            Ok(())
+        }
+        MasterKeyCommand::Rotate { batch } => {
+            let keys = master_key()?;
+            let meta = meta()?;
+            let active = keys.active().id();
+            let rewrapped = meta.rewrap_master_keys(&keys, batch).await.context(
+                "yeniden sarma durdu; anahtar dosyasındaki eski anahtar yanlış olabilir \
+                 (tamamlanan partiler kaldı, komut tekrar çalıştırılabilir)",
+            )?;
+            println!("{rewrapped} sır sürüm {active} ile yeniden sarıldı");
+            let usage = meta.master_key_usage().await?;
+            print_usage(&keys, &usage);
+            let missing = unloaded_versions(&keys, &usage);
+            if !missing.is_empty() {
+                bail!(
+                    "halkada olmayan sürümlerle sarılı sırlar var (sürüm {}); \
+                     bu sürümleri anahtar dosyasına ekleyip tekrar çalıştırın",
+                    join_ids(&missing)
+                );
+            }
+            let unused: Vec<i16> = keys
+                .ids()
+                .filter(|&id| id != active && !usage.iter().any(|&(v, _)| v == id))
+                .collect();
+            if !unused.is_empty() {
+                println!(
+                    "sürüm {} artık hiçbir sırda kullanılmıyor: tüm sunucular yeniden \
+                     başladıktan sonra anahtar dosyasından çıkarılabilir (yedeğini saklayın)",
+                    join_ids(&unused)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_usage(keys: &MasterKeys, usage: &[(i16, i64)]) {
+    let active = keys.active().id();
+    let mut ids: Vec<i16> = keys.ids().chain(usage.iter().map(|&(id, _)| id)).collect();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.dedup();
+    for id in ids {
+        let n = usage.iter().find(|&&(v, _)| v == id).map_or(0, |&(_, n)| n);
+        let state = match (id == active, keys.get(id).is_some(), n) {
+            (true, _, _) => "etkin",
+            (false, true, 0) => "yüklü, kullanılmıyor",
+            (false, true, _) => "yüklü, rotasyon bekliyor",
+            (false, false, _) => "YÜKLÜ DEĞİL",
+        };
+        println!("sürüm {id}: {n} sır ({state})");
+    }
+}
+
+fn join_ids(ids: &[i16]) -> String {
+    ids.iter()
+        .map(i16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Meta'da kullanılan ama halkada olmayan sürümler.
+fn unloaded_versions(keys: &MasterKeys, usage: &[(i16, i64)]) -> Vec<i16> {
+    usage
+        .iter()
+        .filter(|(id, _)| keys.get(*id).is_none())
+        .map(|&(id, _)| id)
+        .collect()
 }
 
 /// `qala doctor` çıktısı: her denetim bir satır, başarısızsa altında ne yapılacağı.
@@ -175,11 +296,21 @@ async fn doctor() -> anyhow::Result<()> {
         "QALA_ADMIN_URL",
         "ör. postgres://qala_mgmt:...@localhost:5432/postgres",
     );
+    let keys = master_key();
     r.check(
-        master_key().is_ok(),
-        "QALA_MASTER_KEY",
-        "32 baytın base64'ü: openssl rand -base64 32",
+        keys.is_ok(),
+        "ana anahtar (QALA_MASTER_KEY veya QALA_MASTER_KEY_FILE)",
+        &keys
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}; anahtar üretmek için: qala master-key generate 1"))
+            .unwrap_or_default(),
     );
+    if let Some(path) = key_file_path()
+        && key_file_too_open(&path)
+    {
+        r.note("anahtar dosyasını başka kullanıcılar okuyabiliyor: chmod 600 önerilir");
+    }
 
     if let Some(opts) = meta_opts {
         match PgConnection::connect_with(&opts).await {
@@ -190,6 +321,31 @@ async fn doctor() -> anyhow::Result<()> {
                     .await
                     .is_ok();
                 r.check(migrated, "meta migration'ları uygulanmış", "qala migrate");
+                if let (true, Ok(keys)) = (migrated, &keys) {
+                    let usage = MetaDb::connect_lazy(opts.clone(), 1)
+                        .master_key_usage()
+                        .await?;
+                    let missing = unloaded_versions(keys, &usage);
+                    r.check(
+                        missing.is_empty(),
+                        "tüm sırların ana anahtarı yüklü",
+                        &format!(
+                            "eksik sürüm {}: anahtar dosyasına geri ekleyin",
+                            join_ids(&missing)
+                        ),
+                    );
+                    let active = keys.active().id();
+                    let pending: i64 = usage
+                        .iter()
+                        .filter(|&&(id, _)| id != active && keys.get(id).is_some())
+                        .map(|&(_, n)| n)
+                        .sum();
+                    if pending > 0 {
+                        r.note(&format!(
+                            "{pending} sır eski ana anahtar sürümünde: qala master-key rotate"
+                        ));
+                    }
+                }
             }
             Err(e) => r.check(false, "meta veritabanına bağlanıldı", &e.to_string()),
         }
@@ -380,31 +536,148 @@ fn pg_env(name: &str) -> anyhow::Result<PgConnectOptions> {
         .with_context(|| format!("{name} geçerli bir PostgreSQL adresi değil"))
 }
 
-/// `QALA_MASTER_KEY`: 32 baytın base64'ü (ör. `openssl rand -base64 32`).
-// shortcut: anahtar sürümü sabit 1; rotasyon (DEK yeniden sarma) gelince `QALA_MASTER_KEY_ID` eklenir.
-fn master_key() -> anyhow::Result<Arc<MasterKey>> {
-    let raw = std::env::var("QALA_MASTER_KEY").context("QALA_MASTER_KEY ortam değişkeni yok")?;
-    Ok(Arc::new(MasterKey::from_bytes(1, &decode_key(&raw)?)))
+/// Ana anahtar halkası. İki kaynaktan biri (ikisi birden hata):
+///
+/// - `QALA_MASTER_KEY_FILE`: her satırı `<sürüm> <32 baytın base64'ü>` olan dosya; `#` ile başlayan
+///   ve boş satırlar atlanır. En yüksek sürüm etkindir, diğerleri rotasyon için yüklü kalır.
+/// - `QALA_MASTER_KEY` (32 baytın base64'ü) ve isteğe bağlı `QALA_MASTER_KEY_ID` (varsayılan 1):
+///   tek anahtar. Rotasyon sırasında iki anahtar gerektiği için dosya kullanılır.
+fn master_key() -> anyhow::Result<Arc<MasterKeys>> {
+    let inline = std::env::var("QALA_MASTER_KEY").ok();
+    let keys = match (key_file_path(), inline) {
+        (Some(_), Some(_)) => {
+            bail!("QALA_MASTER_KEY ve QALA_MASTER_KEY_FILE birlikte verilemez; birini seçin")
+        }
+        (Some(path), None) => {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("anahtar dosyası {} okunamadı", path.display()))?;
+            parse_key_file(&text)
+                .with_context(|| format!("anahtar dosyası {} geçersiz", path.display()))?
+        }
+        (None, Some(raw)) => {
+            let id = match std::env::var("QALA_MASTER_KEY_ID") {
+                Ok(v) => parse_key_id(&v).context("QALA_MASTER_KEY_ID")?,
+                Err(_) => 1,
+            };
+            let mut bytes = decode_key(&raw).context("QALA_MASTER_KEY")?;
+            let key = MasterKey::from_bytes(id, &bytes);
+            bytes.fill(0);
+            MasterKeys::single(key)
+        }
+        (None, None) => bail!("QALA_MASTER_KEY_FILE veya QALA_MASTER_KEY ortam değişkeni yok"),
+    };
+    Ok(Arc::new(keys))
+}
+
+fn key_file_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("QALA_MASTER_KEY_FILE").map(Into::into)
+}
+
+/// Dosyayı sahibinden başkası okuyabiliyor mu (yalnızca Unix; Windows'ta ACL denetlenmez).
+fn key_file_too_open(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `<sürüm> <base64>` satırları. Hata mesajı satır numarasını verir, anahtarı asla.
+fn parse_key_file(text: &str) -> anyhow::Result<MasterKeys> {
+    let mut keys = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let n = n + 1;
+        let mut parts = line.split_whitespace();
+        let (Some(id), Some(raw), None) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("satır {n}: `<sürüm> <base64>` bekleniyor");
+        };
+        let id = parse_key_id(id).with_context(|| format!("satır {n}"))?;
+        let mut bytes = decode_key(raw).with_context(|| format!("satır {n}"))?;
+        keys.push(MasterKey::from_bytes(id, &bytes));
+        bytes.fill(0);
+    }
+    Ok(MasterKeys::new(keys)?)
+}
+
+fn parse_key_id(raw: &str) -> anyhow::Result<i16> {
+    let id: i16 = raw
+        .trim()
+        .parse()
+        .ok()
+        .with_context(|| "sürüm 1 ile 32767 arasında bir sayı olmalı".to_owned())?;
+    if id <= 0 {
+        bail!("sürüm 1 ile 32767 arasında bir sayı olmalı");
+    }
+    Ok(id)
 }
 
 fn decode_key(raw: &str) -> anyhow::Result<[u8; KEY_LEN]> {
     let bytes = STANDARD
         .decode(raw.trim())
-        .context("QALA_MASTER_KEY base64 değil")?;
+        .ok()
+        .context("anahtar base64 değil")?;
     bytes
         .try_into()
         .ok()
-        .with_context(|| format!("QALA_MASTER_KEY {KEY_LEN} bayt olmalı"))
+        .with_context(|| format!("anahtar {KEY_LEN} bayt olmalı"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn line(id: i16, b: u8) -> String {
+        format!("{id} {}", STANDARD.encode([b; 32]))
+    }
+
     #[test]
     fn master_key_must_be_32_base64_bytes() {
         assert_eq!(decode_key(&STANDARD.encode([7u8; 32])).unwrap(), [7u8; 32]);
         assert!(decode_key(&STANDARD.encode([7u8; 31])).is_err());
         assert!(decode_key("not base64!").is_err());
+    }
+
+    #[test]
+    fn key_file_highest_version_is_active() {
+        let text = format!(
+            "# eski anahtar, rotasyondan sonra silinecek\n{}\n\n  {}  \n",
+            line(1, 1),
+            line(2, 2)
+        );
+        let keys = parse_key_file(&text).unwrap();
+        assert_eq!(keys.active().id(), 2);
+        assert_eq!(keys.ids().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn key_file_errors_name_the_line_not_the_key() {
+        let secret = STANDARD.encode([9u8; 31]);
+        let err = parse_key_file(&format!("{}\n3 {secret}", line(1, 1))).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("satır 2"), "{msg}");
+        assert!(!msg.contains(&secret), "anahtar hata mesajına sızmamalı");
+
+        assert!(parse_key_file("").is_err());
+        assert!(parse_key_file("# yalnızca yorum").is_err());
+        assert!(parse_key_file(&format!("0 {}", STANDARD.encode([1u8; 32]))).is_err());
+        assert!(parse_key_file(&format!("{} fazla", line(1, 1))).is_err());
+        assert!(parse_key_file(&format!("{}\n{}", line(1, 1), line(1, 2))).is_err());
+        assert!(parse_key_file(&format!("{}\n{}", line(1, 1), line(2, 1))).is_err());
+    }
+
+    #[test]
+    fn usage_report_finds_unloaded_versions() {
+        let keys = parse_key_file(&format!("{}\n{}", line(1, 1), line(2, 2))).unwrap();
+        assert!(unloaded_versions(&keys, &[(1, 3), (2, 5)]).is_empty());
+        assert_eq!(unloaded_versions(&keys, &[(2, 5), (7, 1)]), [7]);
     }
 }

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use qala_db::{DbError, MasterKey, MetaDb, ProjectStatus, envelope};
+use qala_db::{DbError, MasterKeys, MetaDb, ProjectStatus, envelope};
 use qala_types::secret::{ExposeSecret, SecretString};
 use qala_types::{AdminRoles, ProjectId, ProjectRoles, RoleName};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -39,7 +39,7 @@ pub struct Provisioner {
     /// Yönetim rolü; bakım veritabanına (ör. `postgres`) bağlanır.
     admin: PgConnectOptions,
     meta: MetaDb,
-    master: Arc<MasterKey>,
+    master: Arc<MasterKeys>,
     migration_timeout: Duration,
 }
 
@@ -110,7 +110,7 @@ fn random<const N: usize>() -> Result<[u8; N], TenantError> {
 }
 
 impl Provisioner {
-    pub fn new(admin: PgConnectOptions, meta: MetaDb, master: Arc<MasterKey>) -> Self {
+    pub fn new(admin: PgConnectOptions, meta: MetaDb, master: Arc<MasterKeys>) -> Self {
         Self {
             admin: admin.options([("search_path", "pg_catalog")]),
             meta,

@@ -14,7 +14,7 @@ Docker olmadan çalıştırma: [docs/deploy.md](docs/deploy.md). Örnek site: [e
 ```powershell
 $env:QALA_META_URL   = "postgres://...@localhost:5432/qala_meta"   # meta veritabanı (önceden oluşturulmuş)
 $env:QALA_ADMIN_URL  = "postgres://qala_mgmt:...@localhost:5432/postgres"  # yönetim rolü: superuser değil; CREATEROLE CREATEDB BYPASSRLS + pg_signal_backend
-$env:QALA_MASTER_KEY = "<32 baytın base64'ü>"                         # kaybı = proje sırlarının kaybı
+$env:QALA_MASTER_KEY = "<32 baytın base64'ü>"                         # kaybı = proje sırlarının kaybı; prodüksiyonda QALA_MASTER_KEY_FILE
 qala doctor                         # eksik ortam değişkeni, rol yetkisi, migration varsa söyler
 qala migrate
 qala project create demo-app        # "proje 1 hazır"
@@ -22,6 +22,7 @@ qala db push 1 schema.sql          # tablo + RLS politikaları, p_1_owner olarak
 qala keys create 1                 # qala_pk_1_... (bir kez gösterilir)
 qala keys revoke qala_pk_1_...      # iptal; çalışan sunucu en geç 60 sn içinde reddeder
 qala serve                         # 127.0.0.1:8080
+qala master-key status             # hangi ana anahtar sürümü kaç sırrı sarıyor (rotasyon: docs/deploy.md)
 ```
 
 | Uç | Gövde / başlık |

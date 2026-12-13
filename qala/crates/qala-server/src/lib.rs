@@ -511,13 +511,13 @@ mod tests {
     }
     use axum::body::Body;
     use axum::http::Request;
-    use qala_db::{Budget, MasterKey, MetaDb, PgSslMode, PoolRegistry, RegistryConfig};
+    use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, PgSslMode, PoolRegistry, RegistryConfig};
     use tower::ServiceExt;
 
     /// Veritabanına bağlanmayan durum: yalnızca bağlantı gerektirmeyen yollar için.
     fn offline_auth() -> Arc<Auth> {
         let meta = MetaDb::connect_lazy("postgres://x@127.0.0.1:1/x".parse().unwrap(), 1);
-        let master = Arc::new(MasterKey::from_bytes(1, &[0; 32]));
+        let master = Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[0; 32])));
         let config = RegistryConfig {
             host: "127.0.0.1".into(),
             port: 1,

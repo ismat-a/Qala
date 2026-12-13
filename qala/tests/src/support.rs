@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qala_db::{
-    Budget, MasterKey, MetaDb, PgSslMode, ProjectStatus, SealedSecret, TenantConnectOptions,
+    Budget, MasterKeys, MetaDb, PgSslMode, ProjectStatus, SealedSecret, TenantConnectOptions,
     TenantPool, envelope,
 };
 use qala_types::ProjectId;
@@ -241,7 +241,7 @@ impl TestMeta {
         &self,
         p: &TestProject,
         status: ProjectStatus,
-        master: Option<&MasterKey>,
+        master: Option<&MasterKeys>,
     ) {
         self.register_id(p.id, status).await;
         if let Some(m) = master {

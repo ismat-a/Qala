@@ -15,7 +15,7 @@ use sqlx::postgres::PgSslMode;
 use tokio::sync::OnceCell;
 
 use crate::budget::Budget;
-use crate::envelope::{self, MasterKey};
+use crate::envelope::{self, MasterKeys};
 use crate::error::DbError;
 use crate::meta::{MetaDb, ProjectStatus};
 use crate::pool::{TenantConnectOptions, TenantPool};
@@ -44,7 +44,7 @@ struct Entry {
 pub struct PoolRegistry {
     pools: DashMap<ProjectId, Arc<Entry>>,
     meta: MetaDb,
-    master: Arc<MasterKey>,
+    master: Arc<MasterKeys>,
     budget: Budget,
     config: RegistryConfig,
     epoch: Instant,
@@ -54,7 +54,7 @@ impl PoolRegistry {
     /// Her havuz aynı global `budget`'ı paylaşır.
     pub fn new(
         meta: MetaDb,
-        master: Arc<MasterKey>,
+        master: Arc<MasterKeys>,
         budget: Budget,
         config: RegistryConfig,
     ) -> Self {

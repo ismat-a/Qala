@@ -5,22 +5,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qala_db::{
-    Budget, CryptoError, Ctx, DbError, MasterKey, PgSslMode, PoolRegistry, ProjectStatus,
-    RegistryConfig, envelope,
+    Budget, CryptoError, Ctx, DbError, MasterKey, MasterKeys, PgSslMode, PoolRegistry,
+    ProjectStatus, RegistryConfig, envelope,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 
 use crate::support::{TestMeta, TestProject, admin_or_skip, next_project_id};
 
-fn master() -> MasterKey {
-    MasterKey::from_bytes(1, &[42; 32])
+fn master() -> MasterKeys {
+    MasterKeys::single(MasterKey::from_bytes(1, &[42; 32]))
 }
 
 fn registry(
     admin: &PgConnectOptions,
     meta: &TestMeta,
-    master: MasterKey,
+    master: MasterKeys,
     idle: Duration,
 ) -> PoolRegistry {
     registry_with(admin, meta, master, idle, 100)
@@ -29,7 +29,7 @@ fn registry(
 fn registry_with(
     admin: &PgConnectOptions,
     meta: &TestMeta,
-    master: MasterKey,
+    master: MasterKeys,
     idle: Duration,
     max_pools: usize,
 ) -> PoolRegistry {
@@ -181,7 +181,7 @@ async fn wrong_key_swapped_or_missing_secret_fails() {
     let wrong = registry(
         &admin,
         &meta,
-        MasterKey::from_bytes(1, &[7; 32]),
+        MasterKeys::single(MasterKey::from_bytes(1, &[7; 32])),
         Duration::from_secs(300),
     );
     assert!(matches!(
