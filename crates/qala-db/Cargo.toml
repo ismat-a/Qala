@@ -16,6 +16,7 @@ test-probe = []
 
 [dependencies]
 qala-types.workspace = true
+qala-query.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 thiserror.workspace = true

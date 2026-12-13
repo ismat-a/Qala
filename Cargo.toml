@@ -20,8 +20,10 @@ todo = "warn"
 
 [workspace.dependencies]
 # internal crates (dependency direction: types <- query <- db <- modules <- server <- cli).
-# Only crates with code are listed; qala-query, -settings, -doctor are added once written.
 qala-types = { path = "crates/qala-types" }
+qala-query = { path = "crates/qala-query" }
+qala-settings = { path = "crates/qala-settings" }
+qala-doctor = { path = "crates/qala-doctor" }
 qala-db = { path = "crates/qala-db" }
 qala-tenant = { path = "crates/qala-tenant" }
 qala-jobs = { path = "crates/qala-jobs" }

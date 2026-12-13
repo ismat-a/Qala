@@ -98,6 +98,34 @@ jobs:
       - name: the image runs
         run: docker run --rm qala:ci --version
 
+  musl:
+    # Static release binary: one file, no glibc needed on the target machine.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and musl target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p qala-cli
+      - name: Check it is static and runs
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/qala
+          file "$bin" | grep -q 'static' || { file "$bin"; exit 1; }
+          "$bin" --version
+          strip "$bin"
+          mkdir -p dist && cp "$bin" dist/qala-x86_64-linux-musl
+          (cd dist && sha256sum qala-x86_64-linux-musl > qala-x86_64-linux-musl.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qala-x86_64-linux-musl
+          path: dist/
+
   sdk-js:
     runs-on: ubuntu-latest
     defaults:

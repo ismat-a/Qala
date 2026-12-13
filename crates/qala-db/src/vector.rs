@@ -161,5 +161,5 @@ pub fn filter_from_json(v: Option<&Map<String, Value>>) -> Result<Select, DbErro
             .ok_or_else(|| invalid("filter values must be strings (e.g. \"eq.5\")"))?;
         params.push((k.clone(), s.to_owned()));
     }
-    Select::from_query(params)
+    Ok(Select::from_query(params)?)
 }

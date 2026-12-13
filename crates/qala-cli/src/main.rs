@@ -10,9 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
 use qala_auth::Auth;
 use qala_db::envelope::KEY_LEN;
-use qala_db::{
-    Budget, MasterKey, MasterKeys, MetaDb, OpKind, PgSslMode, PoolRegistry, RegistryConfig,
-};
+use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, OpKind, PoolRegistry, RegistryConfig};
 use qala_jobs::{Outcome, Worker};
 use qala_tenant::Provisioner;
 use qala_types::secret::{ExposeSecret, SecretString};
@@ -606,30 +604,10 @@ fn unloaded_versions(keys: &MasterKeys, usage: &[(i16, i64)]) -> Vec<i16> {
         .collect()
 }
 
-/// `qala doctor` output: one line per check, and below a failed one, what to do.
-#[derive(Default)]
-struct Report {
-    failed: u32,
-}
-
-impl Report {
-    fn check(&mut self, ok: bool, label: &str, hint: &str) {
-        println!("[{}] {label}", if ok { "ok" } else { "FAIL" });
-        if !ok {
-            println!("       -> {hint}");
-            self.failed += 1;
-        }
-    }
-
-    fn note(&self, label: &str) {
-        println!("[!] {label}");
-    }
-}
-
 /// Checks the installation: environment variables, connections, migrations, the admin role's
 /// privileges. Exits with a non-zero code on failure.
 async fn doctor() -> anyhow::Result<()> {
-    let mut r = Report::default();
+    let mut r = qala_doctor::Report::default();
     let meta_opts = pg_env("QALA_META_URL").ok();
     let admin_opts = pg_env("QALA_ADMIN_URL").ok();
     r.check(
@@ -646,8 +624,7 @@ async fn doctor() -> anyhow::Result<()> {
     r.check(
         keys.is_ok(),
         "master key (QALA_MASTER_KEY or QALA_MASTER_KEY_FILE)",
-        &keys
-            .as_ref()
+        keys.as_ref()
             .err()
             .map(|e| format!("{e:#}; to generate a key: qala master-key generate 1"))
             .unwrap_or_default(),
@@ -675,7 +652,7 @@ async fn doctor() -> anyhow::Result<()> {
                     r.check(
                         missing.is_empty(),
                         "master keys for all secrets are loaded",
-                        &format!(
+                        format!(
                             "missing version {}: add it back to the key file",
                             join_ids(&missing)
                         ),
@@ -687,53 +664,20 @@ async fn doctor() -> anyhow::Result<()> {
                         .map(|&(_, n)| n)
                         .sum();
                     if pending > 0 {
-                        r.note(&format!(
+                        r.note(format!(
                             "{pending} secrets on an old master key version: qala master-key rotate"
                         ));
                     }
                 }
             }
-            Err(e) => r.check(false, "connected to the meta database", &e.to_string()),
+            Err(e) => r.check(false, "connected to the meta database", e.to_string()),
         }
     }
 
     if let Some(opts) = admin_opts {
-        match PgConnection::connect_with(&opts).await {
-            Ok(mut c) => {
-                r.check(true, "admin connection opened", "");
-                // (superuser, createrole, createdb, bypassrls, pg_signal_backend member, version)
-                let (sup, role, db, rls, signal, ver): (bool, bool, bool, bool, bool, i32) =
-                    sqlx::query_as(
-                        "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls,
-                                pg_has_role(current_user, 'pg_signal_backend', 'member'),
-                                current_setting('server_version_num')::int
-                         FROM pg_roles WHERE rolname = current_user",
-                    )
-                    .fetch_one(&mut c)
-                    .await?;
-                r.check(
-                    ver >= 190_000,
-                    "PostgreSQL 19 or later",
-                    "Qala is only tested on PostgreSQL 19",
-                );
-                r.check(role, "CREATEROLE", "ALTER ROLE <role> CREATEROLE");
-                r.check(db, "CREATEDB", "ALTER ROLE <role> CREATEDB");
-                r.check(rls || sup, "BYPASSRLS", "ALTER ROLE <role> BYPASSRLS");
-                r.check(
-                    signal || sup,
-                    "pg_signal_backend membership",
-                    "GRANT pg_signal_backend TO <role>",
-                );
-                if sup {
-                    r.note(
-                        "admin role is a superuser: works, but a non-superuser role is \
-                         recommended (docs/deploy.md)",
-                    );
-                }
-            }
-            Err(e) => r.check(false, "admin connection opened", &e.to_string()),
-        }
+        qala_doctor::admin_connection(&opts, &mut r).await;
     }
+    qala_doctor::settings(|name| std::env::var(name).ok(), &mut r);
 
     let production = is_production();
     for p in production_problems() {
@@ -759,21 +703,17 @@ async fn doctor() -> anyhow::Result<()> {
         ),
     }
 
-    if r.failed > 0 {
-        bail!("{} checks failed", r.failed);
+    print!("{}", r.render());
+    if r.failed() > 0 {
+        bail!("{} checks failed", r.failed());
     }
     println!("all good");
     Ok(())
 }
 
-// shortcut: budget and pool limits are fixed; they become configurable with the settings module
-// (qala-settings).
-/// Connections all projects can use at once (assuming PG `max_connections` is 100).
-const BUDGET: usize = 40;
-
 /// Gauges for `/metrics` beyond the HTTP counters. The job queue is counted every 15 s by a
 /// background task, so a scrape never touches the database.
-fn add_runtime_gauges(meta: &MetaDb, registry: &Arc<PoolRegistry>, budget: &Budget) {
+fn add_runtime_gauges(meta: &MetaDb, registry: &Arc<PoolRegistry>, budget: &Budget, total: u32) {
     use qala_server::metrics::add_gauge;
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -792,7 +732,7 @@ fn add_runtime_gauges(meta: &MetaDb, registry: &Arc<PoolRegistry>, budget: &Budg
     add_gauge(
         "qala_db_budget_total",
         "Size of the global connection budget.",
-        || i64::try_from(BUDGET).unwrap_or(i64::MAX),
+        move || i64::from(total),
     );
     let waiting = Arc::new(AtomicI64::new(0));
     let dead = Arc::new(AtomicI64::new(0));
@@ -822,7 +762,6 @@ fn add_runtime_gauges(meta: &MetaDb, registry: &Arc<PoolRegistry>, budget: &Budg
         }
     });
 }
-const CONNECTIONS_PER_POOL: u32 = 5;
 /// Batch write interval for API key `last_used_at`.
 const KEY_USAGE_FLUSH: Duration = Duration::from_secs(5);
 /// Node heartbeat interval (several times within `qala_db::cluster::ALIVE_SECS`).
@@ -1229,7 +1168,8 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     // shortcut: only host / port / sslmode carry over; TLS settings such as sslrootcert do not
     // reach the project pools; derive them from the meta options for setups that need
     // verify-full with a custom CA.
-    let budget = Budget::new(BUDGET);
+    let limits = qala_settings::PoolSettings::from_env()?;
+    let budget = Budget::new(limits.budget as usize);
     let registry = Arc::new(PoolRegistry::new(
         meta.clone(),
         master.clone(),
@@ -1238,8 +1178,8 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             host: meta_opts.get_host().to_owned(),
             port: meta_opts.get_port(),
             ssl_mode: meta_opts.get_ssl_mode(),
-            max_connections_per_pool: CONNECTIONS_PER_POOL,
-            max_pools: BUDGET / CONNECTIONS_PER_POOL as usize,
+            max_connections_per_pool: limits.connections_per_pool,
+            max_pools: limits.max_pools(),
             idle_after: Duration::from_secs(5 * 60),
         },
     ));
@@ -1406,7 +1346,7 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
     match std::env::var("QALA_METRICS_TOKEN") {
         Ok(token) if token.len() >= 16 => {
             tracing::info!("GET /metrics enabled");
-            add_runtime_gauges(&gauge_meta, &gauge_registry, &budget);
+            add_runtime_gauges(&gauge_meta, &gauge_registry, &budget, limits.budget);
             router = qala_server::metrics::with_metrics(router, token);
         }
         Ok(_) => bail!("QALA_METRICS_TOKEN must be at least 16 characters"),
@@ -1449,7 +1389,7 @@ fn production_problems() -> Vec<String> {
     let mut out = Vec::new();
     for name in ["QALA_META_URL", "QALA_ADMIN_URL"] {
         if let Ok(opts) = pg_env(name)
-            && let Some(p) = tls_problem(&opts)
+            && let Some(p) = qala_doctor::tls_problem(&opts)
         {
             out.push(format!("{name}: {p}"));
         }
@@ -1482,25 +1422,6 @@ fn production_warnings() -> Vec<&'static str> {
         );
     }
     out
-}
-
-/// Connections over the network must use `sslmode=verify-full`; the same machine (loopback,
-/// Unix socket) is exempt.
-fn tls_problem(opts: &PgConnectOptions) -> Option<String> {
-    let host = opts.get_host();
-    let local = host.starts_with('/')
-        || host == "localhost"
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    (!local && !matches!(opts.get_ssl_mode(), PgSslMode::VerifyFull)).then(|| {
-        format!(
-            "{host} is on the network; sslmode=verify-full is required \
-             (certificate and host name are verified)"
-        )
-    })
 }
 
 /// Without `QALA_CORS_ORIGINS`, open to every origin (development); required when
@@ -2266,18 +2187,6 @@ mod tests {
             assert!(bucket_sql(bad, false, None).is_err(), "{bad:?}");
         }
         assert!(bucket_sql("a", false, Some(0)).is_err());
-    }
-
-    #[test]
-    fn production_needs_verified_tls_over_the_network() {
-        let p = |url: &str| tls_problem(&url.parse().unwrap());
-        assert!(p("postgres://u@db.example.com/x").is_some());
-        assert!(p("postgres://u@10.0.0.5/x?sslmode=require").is_some());
-        assert!(p("postgres://u@db.example.com/x?sslmode=verify-full").is_none());
-        assert!(p("postgres://u@localhost/x").is_none());
-        assert!(p("postgres://u@127.0.0.1/x").is_none());
-        assert!(p("postgres://u@[::1]/x").is_none());
-        assert!(p("postgres://u@%2Fvar%2Frun%2Fpostgresql/x").is_none());
     }
 
     fn line(id: i16, b: u8) -> String {
