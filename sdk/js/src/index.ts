@@ -137,6 +137,7 @@ export class QalaClient {
   readonly realtime: RealtimeApi;
   readonly forms: FormsApi;
   readonly #url: string;
+  readonly #origin: string;
   readonly #key: string;
   readonly #fetch: Fetch;
   readonly #onSession: ((s: Session | null) => void) | undefined;
@@ -147,7 +148,8 @@ export class QalaClient {
     if (!Number.isInteger(opts.project) || opts.project <= 0) {
       throw new TypeError("project must be a positive integer");
     }
-    this.#url = `${opts.url.replace(/\/+$/, "")}/p/${opts.project}`;
+    this.#origin = opts.url.replace(/\/+$/, "");
+    this.#url = `${this.#origin}/p/${opts.project}`;
     this.#key = opts.key;
     this.#fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.#onSession = opts.onSession;
@@ -171,6 +173,11 @@ export class QalaClient {
   urlWithKey(path: string, query: Record<string, string> = {}): string {
     const q = new URLSearchParams({ apikey: this.#key, ...query });
     return `${this.#url}${path}?${q}`;
+  }
+
+  /** @internal A server-relative path (`/p/1/...`) as an absolute URL. */
+  absolute(path: string): string {
+    return `${this.#origin}${path.startsWith("/") ? "" : "/"}${path}`;
   }
 
   /** Data API query: `client.from("notes").select().eq("id", 1)`. */
@@ -498,8 +505,17 @@ export class Table<T> implements PromiseLike<T[]> {
     this.#table = table;
   }
 
-  select(): this {
+  /**
+   * Reads rows. Without `columns` every column comes back. `columns` shapes the rows (Data API
+   * `select=`): `"id,title:name"`, related tables through foreign keys (`"id,author:authors(name)"`
+   * for one row, `"comments(body)"` for a list) and, on tables that allow it, aggregates grouped by
+   * the plain columns (`"status,count()"`, `"amount.sum()"`). Type the result with `from<Row>()`.
+   */
+  select(columns?: string | string[]): this {
     this.#method = "GET";
+    const list = Array.isArray(columns) ? columns.join(",") : columns;
+    if (list === undefined || list.trim() === "") this.#query.delete("select");
+    else this.#query.set("select", list.replace(/\s+/g, ""));
     return this;
   }
 
@@ -524,7 +540,7 @@ export class Table<T> implements PromiseLike<T[]> {
   ): Promise<(Omit<T, typeof column> & { _distance: number })[]> {
     const filter: Record<string, string> = {};
     for (const [k, v] of this.#query) {
-      if (k === "order" || k === "limit" || k === "offset" || k in filter) {
+      if (!isFilterKey(k) || k in filter) {
         return Promise.reject(new TypeError(`${k} cannot be used with search (single-column filters only)`));
       }
       filter[k] = v;
@@ -626,7 +642,7 @@ export class Table<T> implements PromiseLike<T[]> {
 export type Scalar = string | number | boolean;
 
 function isFilterKey(k: string): boolean {
-  return k !== "order" && k !== "limit" && k !== "offset";
+  return k !== "order" && k !== "limit" && k !== "offset" && k !== "select";
 }
 
 function idem(opts: WriteOptions): Record<string, string> {
@@ -640,6 +656,13 @@ export interface StoredObject {
   size: number;
   content_type: string;
   created_at: string;
+}
+
+export interface SignedUrl {
+  /** Absolute URL; anyone with it can read the object until `expiresAt`. */
+  url: string;
+  /** ISO 8601. */
+  expiresAt: string;
 }
 
 export class StorageApi {
@@ -669,6 +692,23 @@ export class StorageApi {
   async download(bucket: string, name: string): Promise<Blob> {
     const res = (await this.#c.request(objectPath(bucket, name), { raw: true })) as Response;
     return res.blob();
+  }
+
+  /**
+   * A link that reads the object without a key until it expires (default 1 hour, at most 7 days).
+   * Only a caller who can read the object gets one. The link stops working after a delete or a new
+   * upload under the same name.
+   */
+  async createSignedUrl(
+    bucket: string,
+    name: string,
+    opts: { expiresIn?: number } = {},
+  ): Promise<SignedUrl> {
+    const r = (await this.#c.request(objectPath(bucket, name).replace("/v1/storage/", "/v1/storage-url/"), {
+      method: "POST",
+      json: opts.expiresIn === undefined ? {} : { expires_in: opts.expiresIn },
+    })) as { url: string; expires_at: string };
+    return { url: this.#c.absolute(r.url), expiresAt: r.expires_at };
   }
 
   async remove(bucket: string, name: string): Promise<void> {
@@ -705,17 +745,36 @@ export interface ChangeEvent<T = Record<string, unknown>> {
 export interface SubscribeOptions {
   /** Start from the changes after this ID; otherwise only new ones. */
   after?: number;
-  /** Wait before retrying if the connection drops (ms). */
+  /** Only these event types reach `onChange` (the position still advances past the others). */
+  events?: ChangeEvent["type"][];
+  /** First wait before reconnecting after an error (ms, default 1000); doubles up to `maxRetryMs`. */
   retryMs?: number;
+  /** Longest wait between reconnects (ms, default 30000). */
+  maxRetryMs?: number;
   onError?: (e: unknown) => void;
+  /** Connection state changes. */
+  onStatus?: (s: SubscriptionStatus) => void;
 }
+
+/**
+ * `connecting`: opening the stream; `open`: receiving; `reconnecting`: waiting to reconnect after
+ * an error; `closed`: stopped by `close()` or by an error that retrying cannot fix (4xx).
+ */
+export type SubscriptionStatus = "connecting" | "open" | "reconnecting" | "closed";
 
 export interface Subscription {
   close(): void;
+  /** The last event ID seen; pass it as `after` to continue elsewhere. */
+  readonly lastEventId: number | undefined;
+  readonly status: SubscriptionStatus;
+  /** Resolves when the subscription stops (after `close()` or a permanent error). */
+  readonly closed: Promise<void>;
 }
 
 /** Listens for table changes over Server-Sent Events (a `fetch` stream; `EventSource` is not used
- * so that headers can be sent). On disconnect it resumes from the last event's ID. */
+ * so that headers can be sent). The server ends each stream after a few minutes and the client
+ * reconnects at once; after an error it waits with exponential backoff (and `Retry-After` when the
+ * server sends it). Either way it resumes from the last event's ID, so no change is missed. */
 export class RealtimeApi {
   readonly #c: QalaClient;
 
@@ -730,8 +789,19 @@ export class RealtimeApi {
   ): Subscription {
     const abort = new AbortController();
     let last = opts.after;
+    let status: SubscriptionStatus = "connecting";
+    const set = (s: SubscriptionStatus) => {
+      if (s === status) return;
+      status = s;
+      opts.onStatus?.(s);
+    };
+    const base = opts.retryMs ?? 1000;
+    const max = Math.max(opts.maxRetryMs ?? 30_000, base);
     const run = async () => {
+      let failures = 0;
+      opts.onStatus?.("connecting");
       while (!abort.signal.aborted) {
+        let wait = 0;
         try {
           const headers: Record<string, string> = { accept: "text/event-stream" };
           if (last !== undefined) headers["last-event-id"] = String(last);
@@ -740,26 +810,116 @@ export class RealtimeApi {
             raw: true,
             signal: abort.signal,
           })) as Response;
+          set("open");
+          failures = 0;
+          const opened = Date.now();
           for await (const ev of parseSse(res)) {
             const data = JSON.parse(ev.data) as { pk: string; record: T | null };
             last = Number(ev.id);
-            onChange({ id: last, type: ev.event as ChangeEvent["type"], pk: data.pk, record: data.record });
+            const type = ev.event as ChangeEvent["type"];
+            if (opts.events && !opts.events.includes(type)) continue;
+            onChange({ id: last, type, pk: data.pk, record: data.record });
           }
+          // The server closes each stream after a while: reconnect at once, unless it closed
+          // right away (then wait, so a misbehaving proxy does not cause a request loop).
+          if (Date.now() - opened < 1000) wait = base;
         } catch (e) {
-          if (abort.signal.aborted) return;
+          if (abort.signal.aborted) break;
           opts.onError?.(e);
           // Permission and table errors are permanent; retrying does not help.
-          if (e instanceof QalaError && e.status >= 400 && e.status < 500 && e.status !== 429) return;
+          if (e instanceof QalaError && e.status >= 400 && e.status < 500 && e.status !== 429) break;
+          failures += 1;
+          wait = Math.min(max, base * 2 ** (failures - 1));
+          wait = Math.round(wait / 2 + Math.random() * (wait / 2));
+          if (e instanceof QalaError && e.retryAfter !== undefined && Number.isFinite(e.retryAfter)) {
+            wait = Math.max(wait, e.retryAfter * 1000);
+          }
+          set("reconnecting");
         }
-        if (!abort.signal.aborted) await sleep(opts.retryMs ?? 1000);
+        if (abort.signal.aborted) break;
+        if (wait > 0) await sleep(wait, abort.signal);
+        if (!abort.signal.aborted) set("connecting");
       }
+      set("closed");
     };
-    void run();
-    return { close: () => abort.abort() };
+    const closed = run();
+    return {
+      close: () => abort.abort(),
+      get lastEventId() {
+        return last;
+      },
+      get status() {
+        return status;
+      },
+      closed,
+    };
+  }
+
+  /**
+   * The same stream as an async iterator: `for await (const e of qala.realtime.changes("notes"))`.
+   * Leaving the loop (or `signal`) closes it; a permanent error ends it by throwing.
+   */
+  async *changes<T = Record<string, unknown>>(
+    table: string,
+    opts: Omit<SubscribeOptions, "onError"> & { signal?: AbortSignal } = {},
+  ): AsyncGenerator<ChangeEvent<T>> {
+    const queue: ChangeEvent<T>[] = [];
+    let wake: (() => void) | null = null;
+    let failure: unknown = undefined;
+    const notify = () => {
+      wake?.();
+      wake = null;
+    };
+    const sub = this.subscribe<T>(
+      table,
+      (e) => {
+        queue.push(e);
+        notify();
+      },
+      {
+        ...opts,
+        onError: (e) => {
+          if (e instanceof QalaError && e.status >= 400 && e.status < 500 && e.status !== 429) failure = e;
+        },
+      },
+    );
+    let done = false;
+    void sub.closed.then(() => {
+      done = true;
+      notify();
+    });
+    const stop = () => sub.close();
+    opts.signal?.addEventListener("abort", stop, { once: true });
+    try {
+      for (;;) {
+        const next = queue.shift();
+        if (next) {
+          yield next;
+          continue;
+        }
+        if (done) break;
+        await new Promise<void>((r) => {
+          wake = r;
+        });
+      }
+      if (failure !== undefined && !opts.signal?.aborted) throw failure;
+    } finally {
+      opts.signal?.removeEventListener("abort", stop);
+      sub.close();
+    }
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((r) => {
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener("abort", done);
+      r();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
 
 /** Splits a `text/event-stream` body into events; comments and blocks without an id are skipped. */
 async function* parseSse(res: Response): AsyncGenerator<{ id: string; event: string; data: string }> {

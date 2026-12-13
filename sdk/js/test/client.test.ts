@@ -310,3 +310,78 @@ test("without WebAuthn in the environment passkeys fail with a clear error", asy
     (e: unknown) => e instanceof QalaError && e.code === "passkeys_unsupported",
   );
 });
+
+const sse = (text: string) =>
+  new Response(new Blob([text]).stream(), { status: 200, headers: { "content-type": "text/event-stream" } });
+
+test("select() with columns writes select=; search refuses it; delete still needs a filter", async () => {
+  const f = fake(json(200, []), json(200, []), json(200, []));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await c.from("posts").select("id, title:name, author:authors(email), comments(body)").eq("id", 1);
+  const u = new URL(f.calls[0].url);
+  assert.equal(u.searchParams.get("select"), "id,title:name,author:authors(email),comments(body)");
+  assert.equal(u.searchParams.get("id"), "eq.1");
+  await c.from("orders").select(["status", "count()", "amount.sum()"]);
+  assert.equal(new URL(f.calls[1].url).searchParams.get("select"), "status,count(),amount.sum()");
+  await c.from("orders").select("");
+  assert.equal(new URL(f.calls[2].url).searchParams.has("select"), false);
+  await assert.rejects(c.from("docs").select("id").search("embedding", [1, 2]), TypeError);
+  await assert.rejects(Promise.resolve(c.from("docs").select("id").delete()), TypeError);
+});
+
+test("storage: a signed URL is requested for the object and made absolute", async () => {
+  const f = fake(json(200, { url: "/p/7/v1/storage-url/docs/a%20b/c.txt?t=1&kid=1&sig=x", expires_at: "2026-12-14T00:00:00Z" }));
+  const c = createClient({ url: "https://api.test/base/", project: 7, key: "pk", fetch: f.fetch });
+  const s = await c.storage.createSignedUrl("docs", "a b/c.txt", { expiresIn: 60 });
+  assert.equal(f.calls[0].url, "https://api.test/base/p/7/v1/storage-url/docs/a%20b/c.txt");
+  assert.equal(f.calls[0].method, "POST");
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { expires_in: 60 });
+  assert.equal(s.url, "https://api.test/base/p/7/v1/storage-url/docs/a%20b/c.txt?t=1&kid=1&sig=x");
+  assert.equal(s.expiresAt, "2026-12-14T00:00:00Z");
+});
+
+test("realtime: event filter, status, lastEventId, Retry-After and closed", async () => {
+  const f = fake(
+    sse('id: 1\nevent: insert\ndata: {"pk":"1","record":{"id":1}}\n\nid: 2\nevent: update\ndata: {"pk":"1","record":{"id":1}}\n\n'),
+    json(503, { error: { code: "unavailable", message: "busy" } }, { "retry-after": "0.05" }),
+    json(404, { error: { code: "not_found", message: "no table" } }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  const got: number[] = [];
+  const statuses: string[] = [];
+  const started = Date.now();
+  const sub = c.realtime.subscribe("notes", (e) => got.push(e.id), {
+    events: ["update"],
+    retryMs: 1,
+    onStatus: (s) => statuses.push(s),
+  });
+  await sub.closed;
+  assert.ok(Date.now() - started >= 45, "Retry-After is respected");
+  assert.deepEqual(got, [2]);
+  assert.equal(sub.lastEventId, 2);
+  assert.equal(sub.status, "closed");
+  assert.deepEqual(statuses, ["connecting", "open", "connecting", "reconnecting", "connecting", "closed"]);
+  assert.equal(f.calls[2].headers["last-event-id"], "2");
+});
+
+test("realtime: changes() iterates events and closes when the loop ends", async () => {
+  const f = fake(sse('id: 3\nevent: insert\ndata: {"pk":"9","record":{"id":9}}\n\nid: 4\nevent: insert\ndata: {"pk":"10","record":{"id":10}}\n\n'));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  const got: string[] = [];
+  for await (const e of c.realtime.changes<{ id: number }>("notes", { after: 2 })) {
+    got.push(`${e.id}:${e.record?.id}`);
+    if (got.length === 2) break;
+  }
+  assert.deepEqual(got, ["3:9", "4:10"]);
+
+  const g = fake(json(403, { error: { code: "forbidden", message: "forbidden" } }));
+  const d = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: g.fetch });
+  await assert.rejects(
+    (async () => {
+      for await (const _ of d.realtime.changes("secret")) {
+        // no events
+      }
+    })(),
+    (e: unknown) => e instanceof QalaError && e.status === 403,
+  );
+});

@@ -140,8 +140,16 @@ qala/
 - [x] TypeScript SDK, first slice (2026-12-13, Phase 4): `sdk/js` with no dependencies, no build step thanks to type
   stripping in Node 22.18+; auth (sign in / sign up / sign out, a single refresh 30 s before expiry and on 401, one shared
   concurrent refresh), a Data API query builder (filters, ordering, pagination, `Idempotency-Key`, a guard against
-  `delete` without filters), Storage, `QalaError`. CI: `node --test` + `tsc`. Remaining: npm publishing, realtime,
-  MCP helpers, end-to-end tests against a real server
+  `delete` without filters), Storage, `QalaError`. CI: `node --test` + `tsc`. Realtime came with the realtime entry;
+  the rest is in the SDK publish-readiness entry
+- [x] TypeScript SDK, publish readiness (2026-12-13): `select()` with columns, related tables and aggregates,
+  `storage.createSignedUrl`; realtime `events` filter, `onStatus`, exponential backoff with jitter and `Retry-After`,
+  immediate reconnect when the server ends a stream, `lastEventId` / `status` / `closed` on the subscription, and
+  `realtime.changes()` as an async iterator. Package: Apache-2.0 metadata, `dist/` build with declarations
+  (`tsconfig.build.json`, `npm pack`), CHANGELOG; CI packs it and imports the packed build. Manual
+  `sdk-js publish` workflow (dry run by default, `npm` environment, `NPM_TOKEN`, provenance); nothing has been
+  published. Remaining: the first publish (owner of the `@qala` npm scope), MCP helpers, end-to-end tests against a
+  real server
 - [x] Realtime, first slice (2026-12-13, Phase 5 / Y21): tenant 0004 `qala.changes` (table, operation, primary key; once
   every 1000 entries, those older than the last 100 000 are deleted) and the `qala.capture_change()` trigger the owner
   attaches. `GET /p/{id}/v1/realtime/{table}` SSE: the row is read at broadcast time with the listener's role (RLS) and
