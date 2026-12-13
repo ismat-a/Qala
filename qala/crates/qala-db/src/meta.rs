@@ -114,6 +114,25 @@ impl MetaDb {
         row.map(|s| parse_status(&s)).transpose()
     }
 
+    /// Projenin tenant şema sürümü (meta'daki kayıt).
+    pub async fn schema_version(&self, id: ProjectId) -> Result<Option<i32>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT schema_version FROM projects WHERE id = $1")
+                .bind(id.get())
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_schema_version(&self, id: ProjectId, version: i32) -> Result<(), DbError> {
+        sqlx::query("UPDATE projects SET schema_version = $2, updated_at = now() WHERE id = $1")
+            .bind(id.get())
+            .bind(version)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Durum yalnızca `from` içindeyse `to` olur. Değiştiyse `true`.
     pub async fn transition_status(
         &self,
