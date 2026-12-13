@@ -1,6 +1,6 @@
-//! Admin panel (Phase 7): `GET /p/{id}/admin` is a single-page UI. The secret key (`sk`) is kept in
-//! the browser only for the tab session (`sessionStorage`) and is added to every request as
-//! `apikey`. The page contains no secrets, is locked to its own origin (CSP) and cannot be framed.
+//! Admin panel (Phase 7): `GET /p/{id}/admin` is a single-page UI. The secret key (`sk`) is kept
+//! only in the page's memory (never in browser storage; dropped on reload and after 15 minutes
+//! idle) and is added to every request as `apikey`. The page contains no secrets, is locked to its own origin (CSP) and cannot be framed.
 //!
 //! The panel's own endpoints: `GET /p/{id}/v1/admin/overview` (project, user count, tables, usage
 //! for the last 7 days, webhooks) and `GET /p/{id}/v1/admin/users`. Table, user and form

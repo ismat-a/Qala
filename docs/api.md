@@ -56,5 +56,7 @@ each optional feature in more detail.
 | `DELETE /p/{id}/v1/storage/{bucket}/{name}` | `204`; the file is deleted from disk too |
 | `GET /p/{id}/v1/storage/{bucket}?prefix=&limit=&offset=` | Visible objects `[{id, name, owner, size, content_type, created_at}]`, by name |
 | `POST /p/{id}/mcp` | `apikey`, optional Bearer; JSON-RPC 2.0 (MCP). Requests from a browser (`Origin`) get `403` |
+| `GET /health` · `GET /ready` | No auth; liveness and readiness |
+| `GET /metrics` | Only when `QALA_METRICS_TOKEN` is set; `Authorization: Bearer <token>` → Prometheus text ([deploy.md](deploy.md)) |
 
-The API exposes only tables in the `public` schema with `ENABLE` + `FORCE ROW LEVEL SECURITY`; grants and policies decide access. If at least one table is written to `qala.exposed_tables`, only the listed tables are exposed. Every response carries an `x-request-id` header; the `request_id` in error bodies and the log line have the same value.
+The API exposes only tables in the `public` schema with `ENABLE` + `FORCE ROW LEVEL SECURITY`; grants and policies decide access. If at least one table is written to `qala.exposed_tables`, only the listed tables are exposed. Request bodies are limited: 16 KiB on the sign-up, sign-in and account endpoints, 256 KiB on forms, 2 MiB elsewhere (Storage uploads have their own limit); a larger body gets `413` with the usual error body. Every response carries an `x-request-id` header; the `request_id` in error bodies and the log line have the same value.

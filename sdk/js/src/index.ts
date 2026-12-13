@@ -61,6 +61,42 @@ export interface TotpEnrollment {
 }
 
 /** The server's error body `{error: {code, message, request_id}}`. */
+/** An open session of the signed-in user (`auth.sessions()`). */
+export interface SessionInfo {
+  id: string;
+  started_at: string;
+  last_refreshed_at: string | null;
+  expires_at: string;
+}
+
+/** A registered passkey (`auth.passkeys()`). */
+export interface PasskeyInfo {
+  id: string;
+  name: string | null;
+  backed_up: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+/** A credential returned by WebAuthn; the browser's `PublicKeyCredential` fits. */
+export interface WebAuthnCredential {
+  toJSON(): unknown;
+}
+
+/**
+ * The WebAuthn ceremonies. In a browser the default uses `navigator.credentials` with
+ * `PublicKeyCredential.parse*OptionsFromJSON`; pass your own for other environments and tests.
+ */
+export interface WebAuthn {
+  get(options: unknown): Promise<WebAuthnCredential>;
+  create(options: unknown): Promise<WebAuthnCredential>;
+}
+
+interface PasskeyOptions {
+  challenge_id: string;
+  options: unknown;
+}
+
 export class QalaError extends Error {
   readonly status: number;
   readonly code: string;
@@ -122,7 +158,22 @@ export class QalaClient {
     this.forms = new FormsApi(this);
   }
 
-  /** Data API sorgusu: `client.from("notes").select().eq("id", 1)`. */
+  /** Calls a WASM plugin endpoint (`POST /v1/fn/{name}`) with an optional JSON body. */
+  async fn<T = unknown>(name: string, body?: unknown, opts: { signal?: AbortSignal } = {}): Promise<T> {
+    return (await this.request(`/v1/fn/${encodeURIComponent(name)}`, {
+      method: "POST",
+      json: body ?? null,
+      signal: opts.signal,
+    })) as T;
+  }
+
+  /** @internal Absolute URL of a project endpoint, with the API key in the query (for redirects). */
+  urlWithKey(path: string, query: Record<string, string> = {}): string {
+    const q = new URLSearchParams({ apikey: this.#key, ...query });
+    return `${this.#url}${path}?${q}`;
+  }
+
+  /** Data API query: `client.from("notes").select().eq("id", 1)`. */
   from<T = Record<string, unknown>>(table: string): Table<T> {
     return new Table<T>(this, table);
   }
@@ -322,6 +373,108 @@ export class AuthApi {
   async user(): Promise<User> {
     return (await this.#c.request("/v1/auth/user")) as User;
   }
+
+  /** The signed-in user's open sessions. */
+  async sessions(): Promise<SessionInfo[]> {
+    return (await this.#c.request("/v1/auth/sessions")) as SessionInfo[];
+  }
+
+  /** Ends one session (e.g. a lost device); its access token still lives until it expires. */
+  async revokeSession(id: string): Promise<void> {
+    await this.#c.request(`/v1/auth/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+  }
+
+  /** Names of the OAuth providers enabled for the project. */
+  async oauthProviders(): Promise<string[]> {
+    const r = (await this.#c.request("/v1/auth/oauth", { anonymous: true })) as { providers: string[] };
+    return r.providers;
+  }
+
+  /**
+   * Where to send the browser to sign in with an OAuth provider. The provider returns to
+   * `redirectTo?qala_code=…` (its origin must be in the project's CORS list); then call
+   * `exchangeOAuthCode` with that code.
+   */
+  oauthUrl(provider: string, redirectTo: string): string {
+    return this.#c.urlWithKey(`/v1/auth/oauth/${encodeURIComponent(provider)}`, { redirect_to: redirectTo });
+  }
+
+  /** Exchanges the single-use `qala_code` (valid 2 minutes) for a session, or an MFA challenge. */
+  async exchangeOAuthCode(code: string): Promise<Session | MfaChallenge> {
+    const r = (await this.#c.request("/v1/auth/token", {
+      method: "POST",
+      query: new URLSearchParams({ grant_type: "oauth_code" }),
+      json: { code },
+      anonymous: true,
+    })) as Session | MfaChallenge;
+    if (!isMfaChallenge(r)) this.#c.setSession(r);
+    return r;
+  }
+
+  /** Signs in with a passkey; no email is asked. */
+  async signInWithPasskey(webauthn: WebAuthn = browserWebAuthn()): Promise<Session> {
+    const o = (await this.#c.request("/v1/auth/passkeys/login/options", {
+      method: "POST",
+      anonymous: true,
+    })) as PasskeyOptions;
+    const credential = (await webauthn.get(o.options)).toJSON();
+    const s = (await this.#c.request("/v1/auth/passkeys/login", {
+      method: "POST",
+      json: { challenge_id: o.challenge_id, credential },
+      anonymous: true,
+    })) as Session;
+    this.#c.setSession(s);
+    return s;
+  }
+
+  /** Registers a passkey for the signed-in user; returns its id. */
+  async registerPasskey(name?: string, webauthn: WebAuthn = browserWebAuthn()): Promise<string> {
+    const o = (await this.#c.request("/v1/auth/passkeys/register/options", { method: "POST" })) as PasskeyOptions;
+    const credential = (await webauthn.create(o.options)).toJSON();
+    const r = (await this.#c.request("/v1/auth/passkeys/register", {
+      method: "POST",
+      json: { challenge_id: o.challenge_id, credential, ...(name === undefined ? {} : { name }) },
+    })) as { id: string };
+    return r.id;
+  }
+
+  async passkeys(): Promise<PasskeyInfo[]> {
+    return (await this.#c.request("/v1/auth/passkeys")) as PasskeyInfo[];
+  }
+
+  async removePasskey(id: string): Promise<void> {
+    await this.#c.request(`/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" });
+  }
+}
+
+interface BrowserCredentials {
+  get(o: { publicKey: unknown }): Promise<WebAuthnCredential | null>;
+  create(o: { publicKey: unknown }): Promise<WebAuthnCredential | null>;
+}
+
+interface BrowserPublicKeyCredential {
+  parseRequestOptionsFromJSON(o: unknown): unknown;
+  parseCreationOptionsFromJSON(o: unknown): unknown;
+}
+
+/** The browser's WebAuthn, or an error that says passkeys are not available here. */
+function browserWebAuthn(): WebAuthn {
+  const g = globalThis as { PublicKeyCredential?: BrowserPublicKeyCredential; navigator?: { credentials?: BrowserCredentials } };
+  const pkc = g.PublicKeyCredential;
+  const creds = g.navigator?.credentials;
+  const unsupported = () =>
+    new QalaError(0, "passkeys_unsupported", "this environment has no WebAuthn with JSON options support");
+  if (!pkc?.parseRequestOptionsFromJSON || !creds) {
+    return { get: () => Promise.reject(unsupported()), create: () => Promise.reject(unsupported()) };
+  }
+  const need = (c: WebAuthnCredential | null) => {
+    if (!c) throw new QalaError(0, "passkey_cancelled", "no credential was returned");
+    return c;
+  };
+  return {
+    get: async (o) => need(await creds.get({ publicKey: pkc.parseRequestOptionsFromJSON(o) })),
+    create: async (o) => need(await creds.create({ publicKey: pkc.parseCreationOptionsFromJSON(o) })),
+  };
 }
 
 type Op = "eq" | "neq" | "gt" | "gte" | "lt" | "lte";

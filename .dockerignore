@@ -1,0 +1,7 @@
+target
+.git
+sdk/js/node_modules
+examples/**/node_modules
+*.keys
+.env
+.env.*

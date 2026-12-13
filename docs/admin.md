@@ -6,9 +6,10 @@ Every project has an admin panel that opens in the browser:
 https://api.example.com/p/<project-id>/admin
 ```
 
-The panel opens with the project's **secret key** (`qala_sk_…`). The key is kept only in that tab
-(`sessionStorage`) and is deleted when the tab closes or when you press Sign out. The page itself holds no
-secrets; all data comes from the API with the key.
+The panel opens with the project's **secret key** (`qala_sk_…`). The key is kept only in the page's memory: it
+is never written to `sessionStorage`, `localStorage` or a cookie, so a reload, closing the tab, pressing Sign out
+or 15 minutes without activity all drop it. The page itself holds no secrets; all data comes from the API with
+the key.
 
 ## What it has
 

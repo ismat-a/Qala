@@ -32,6 +32,7 @@ qala serve                    # 127.0.0.1:8080
 - [docs/deploy.md](docs/deploy.md): production setup
 - [docs/development.md](docs/development.md): layout, building, testing
 - [examples/notes](examples/notes/README.md): a single-file example site
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## License
 

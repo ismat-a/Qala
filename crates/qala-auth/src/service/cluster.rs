@@ -9,8 +9,12 @@ use super::*;
 /// Which attempt limit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Limit {
-    /// Password attempts, per (project, email).
+    /// Password attempts, per (project, email, client): a wrong guess from one client cannot lock
+    /// the owner out on another.
     Login,
+    /// Password attempts per (project, email) from all clients together: a looser cap against
+    /// guessing spread over many addresses.
+    LoginAny,
     /// Second-factor codes, per user.
     Mfa,
 }
@@ -56,6 +60,7 @@ impl ClusterEvent {
 fn shared_key(limit: Limit, project: ProjectId, key: &str) -> [u8; 32] {
     let scope = match limit {
         Limit::Login => "login",
+        Limit::LoginAny => "login_any",
         Limit::Mfa => "mfa",
     };
     let norm = key.trim().to_lowercase();
@@ -73,6 +78,7 @@ impl Auth {
     fn local_limiter(&self, limit: Limit) -> &LoginLimiter {
         match limit {
             Limit::Login => &self.limiter,
+            Limit::LoginAny => &self.login_any_limiter,
             Limit::Mfa => &self.mfa_limiter,
         }
     }

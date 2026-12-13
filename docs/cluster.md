@@ -9,7 +9,7 @@ service (Redis, Valkey) is needed: nodes see each other through the meta databas
 |---|---|
 | API keys, signing keys, project state / CORS cache | Meta triggers send `NOTIFY` on the `qala_cluster` channel; every node runs `LISTEN` and evicts the affected project's entries from its cache. Key revocation on other nodes does not wait for the 60 s TTL. |
 | Sign out, password change, user deletion | When a user's `token_version` goes up, the node publishes a `tv` event; other nodes reject the old access token at once (the 15 s TTL is only a last resort). |
-| Sign-in and second-factor attempt limits | In the `rate_counters` (`UNLOGGED`) table, per `(project, email)` and `(project, user)`; however 5 wrong attempts are spread across nodes, the 6th gets `429`. |
+| Sign-in and second-factor attempt limits | In the `rate_counters` (`UNLOGGED`) table, per `(project, email, client)`, `(project, email)` and `(project, user)`; however the wrong attempts are spread across nodes, the one over the limit gets `429`. |
 | Per-project requests-per-second limit | In-process bucket; each node divides `QALA_PROJECT_RPS` by the number of live nodes, so the total stays roughly at the limit (if load is spread evenly). |
 | Background jobs, webhook delivery, scheduled jobs | Already used `SKIP LOCKED` and a leader lock; no change. |
 | Realtime | The change stream is read from the database; each node reads for its own subscribers. |

@@ -64,6 +64,10 @@ pub const API_KEY_TTL: Duration = Duration::from_secs(60);
 // shortcut: the numbers are fixed; many users behind the same NAT share the limit; it becomes
 // configurable with the settings module.
 pub const IP_MAX_REQUESTS: u32 = 30;
+/// Failed password attempts per (project, email) from all clients together within the window. The
+/// per-client limit is `limiter::MAX_FAILURES`, so locking an account out everywhere takes at least
+/// `LOGIN_ANY_MAX_FAILURES / MAX_FAILURES` different addresses.
+pub const LOGIN_ANY_MAX_FAILURES: u32 = 50;
 const IP_WINDOW: Duration = Duration::from_secs(60);
 /// Entry cap of the CORS list cache (preflights are unauthenticated, so made-up project ids may
 /// arrive).
@@ -130,7 +134,10 @@ pub struct Auth {
     master: Arc<MasterKeys>,
     registry: Arc<PoolRegistry>,
     hasher: Hasher,
+    /// Password attempts per (project, email, client).
     limiter: LoginLimiter,
+    /// Password attempts per (project, email) across all clients.
+    login_any_limiter: LoginLimiter,
     /// Second-factor attempts, per user.
     mfa_limiter: LoginLimiter,
     ip_limiter: LoginLimiter,
@@ -171,6 +178,7 @@ impl Auth {
             registry,
             hasher: Hasher::new(max_concurrent_hashes)?,
             limiter: LoginLimiter::default(),
+            login_any_limiter: LoginLimiter::new(LOGIN_ANY_MAX_FAILURES, crate::limiter::WINDOW),
             mfa_limiter: LoginLimiter::default(),
             ip_limiter: LoginLimiter::new(IP_MAX_REQUESTS, IP_WINDOW),
             cors: DashMap::new(),
@@ -377,15 +385,8 @@ impl Auth {
     /// IP limit for the password and token endpoints: every request counts. An IPv6 /64 is one
     /// client.
     pub fn check_ip(&self, project: ProjectId, ip: IpAddr) -> Result<(), AuthError> {
-        let client = match ip.to_canonical() {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
-            }
-        };
         self.ip_limiter
-            .attempt(project, &client)
+            .attempt(project, &client_key(Some(ip)))
             .map_err(|retry_after_secs| AuthError::TooManyAttempts { retry_after_secs })
     }
 
@@ -426,8 +427,8 @@ impl Auth {
             .await?;
         // Same counter as sign-in, so a stolen access token does not allow unlimited password
         // guesses.
-        self.limit_attempt(Limit::Login, project, &user.email)
-            .await?;
+        let client = "password-change";
+        self.password_attempt(project, &user.email, client).await?;
         let r = self
             .write_password(project, user.id, &user.email, current, new_hash)
             .await;
@@ -436,7 +437,7 @@ impl Auth {
             Err(AuthError::InvalidCredentials) => Settle::Counted,
             Err(_) => Settle::Refund,
         };
-        self.limit_settle(Limit::Login, project, &user.email, settle)
+        self.password_settle(project, &user.email, client, settle)
             .await;
         let tv = r?;
         let id = *user.id.as_uuid();
@@ -523,13 +524,16 @@ impl Auth {
         self.session(project, UserId::from_uuid(id), 0, None).await
     }
 
-    /// Consecutive failed attempts for the same (project, email) are limited; while locked, even
-    /// the correct password is rejected.
+    /// Failed attempts are limited per (project, email, client) and, more loosely, per
+    /// (project, email) across all clients; while locked, even the correct password is rejected.
+    /// `ip` is the client address when known (a real listener); without one all callers share one
+    /// client slot.
     pub async fn login(
         &self,
         project: ProjectId,
         email: &str,
         password: &str,
+        ip: Option<IpAddr>,
     ) -> Result<LoginResult, AuthError> {
         // Malformed input reaches neither the counter nor Argon2; the counter key is at most
         // 254 bytes.
@@ -537,7 +541,8 @@ impl Auth {
         let password = Password::for_login(password).map_err(|_| AuthError::InvalidCredentials)?;
         // The attempt is consumed before verification, so parallel attempts cannot exceed the
         // limit.
-        self.limit_attempt(Limit::Login, project, email).await?;
+        let client = client_key(ip);
+        self.password_attempt(project, email, &client).await?;
         let r = self.try_login(project, email, password).await;
         let settle = match &r {
             Ok(_) => Settle::Success,
@@ -545,9 +550,32 @@ impl Auth {
             // An infrastructure error (database, queue) does not count as an attempt.
             Err(_) => Settle::Refund,
         };
-        self.limit_settle(Limit::Login, project, email, settle)
-            .await;
+        self.password_settle(project, email, &client, settle).await;
         r
+    }
+
+    /// Uses up one password attempt on both counters: the client's own and the email's total.
+    async fn password_attempt(
+        &self,
+        project: ProjectId,
+        email: &str,
+        client: &str,
+    ) -> Result<(), AuthError> {
+        let own = per_client(email, client);
+        self.limit_attempt(Limit::Login, project, &own).await?;
+        if let Err(e) = self.limit_attempt(Limit::LoginAny, project, email).await {
+            self.limit_settle(Limit::Login, project, &own, Settle::Refund)
+                .await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn password_settle(&self, project: ProjectId, email: &str, client: &str, settle: Settle) {
+        let own = per_client(email, client);
+        self.limit_settle(Limit::Login, project, &own, settle).await;
+        self.limit_settle(Limit::LoginAny, project, email, settle)
+            .await;
     }
 
     async fn try_login(
@@ -918,6 +946,24 @@ fn parse_email(raw: &str) -> Result<&str, AuthError> {
     } else {
         Err(AuthError::InvalidEmail)
     }
+}
+
+/// The client part of a limit key: the IPv4 address or the IPv6 /64; `-` when unknown.
+fn client_key(ip: Option<IpAddr>) -> String {
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        None => "-".to_owned(),
+    }
+}
+
+/// Key of the per-client password counter. Emails cannot contain spaces, so the separator cannot
+/// be forged.
+fn per_client(email: &str, client: &str) -> String {
+    format!("{} {client}", email.trim().to_lowercase())
 }
 
 #[cfg(test)]

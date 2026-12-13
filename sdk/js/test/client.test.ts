@@ -245,3 +245,68 @@ test("the form challenge is solved and the submission carries the token", async 
   assert.equal(f.calls[1].headers.authorization, undefined);
   assert.deepEqual(JSON.parse(f.calls[1].body as string), { token: "t1", number: 123, data: { name: "Alice" } });
 });
+
+test("plugin endpoints, sessions and OAuth", async () => {
+  const f = fake(
+    json(200, { ok: true }),
+    json(200, [{ id: "s1", started_at: "", last_refreshed_at: null, expires_at: "" }]),
+    new Response(null, { status: 204 }),
+    json(200, { providers: ["github"] }),
+    json(200, session(2)),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch, session: session(1) });
+  assert.deepEqual(await c.fn("hello", { n: 1 }), { ok: true });
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/fn/hello");
+  assert.equal(f.calls[0].method, "POST");
+  assert.equal(f.calls[0].headers.authorization, "Bearer a1");
+  assert.deepEqual(JSON.parse(f.calls[0].body as string), { n: 1 });
+  assert.equal((await c.auth.sessions())[0].id, "s1");
+  await c.auth.revokeSession("s1");
+  assert.equal(f.calls[2].url, "https://api.test/p/7/v1/auth/sessions/s1");
+  assert.equal(f.calls[2].method, "DELETE");
+  assert.deepEqual(await c.auth.oauthProviders(), ["github"]);
+  assert.equal(
+    c.auth.oauthUrl("github", "https://app.test/cb"),
+    "https://api.test/p/7/v1/auth/oauth/github?apikey=pk&redirect_to=https%3A%2F%2Fapp.test%2Fcb",
+  );
+  await c.auth.exchangeOAuthCode("abc");
+  assert.equal(f.calls[4].url, "https://api.test/p/7/v1/auth/token?grant_type=oauth_code");
+  assert.deepEqual(JSON.parse(f.calls[4].body as string), { code: "abc" });
+  assert.equal(c.session?.access_token, "a2");
+});
+
+test("passkey sign-in and registration go through the given WebAuthn", async () => {
+  const seen: unknown[] = [];
+  const webauthn = {
+    get: async (o: unknown) => (seen.push(o), { toJSON: () => ({ id: "cred-get" }) }),
+    create: async (o: unknown) => (seen.push(o), { toJSON: () => ({ id: "cred-create" }) }),
+  };
+  const f = fake(
+    json(200, { challenge_id: "c1", options: { challenge: "x" } }),
+    json(200, session(3)),
+    json(200, { challenge_id: "c2", options: { challenge: "y" } }),
+    json(201, { id: "pk1" }),
+  );
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await c.auth.signInWithPasskey(webauthn);
+  assert.equal(f.calls[0].url, "https://api.test/p/7/v1/auth/passkeys/login/options");
+  assert.deepEqual(JSON.parse(f.calls[1].body as string), { challenge_id: "c1", credential: { id: "cred-get" } });
+  assert.equal(c.session?.access_token, "a3");
+  assert.equal(await c.auth.registerPasskey("laptop", webauthn), "pk1");
+  assert.equal(f.calls[2].headers.authorization, "Bearer a3");
+  assert.deepEqual(JSON.parse(f.calls[3].body as string), {
+    challenge_id: "c2",
+    credential: { id: "cred-create" },
+    name: "laptop",
+  });
+  assert.deepEqual(seen, [{ challenge: "x" }, { challenge: "y" }]);
+});
+
+test("without WebAuthn in the environment passkeys fail with a clear error", async () => {
+  const f = fake(json(200, { challenge_id: "c1", options: {} }));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  await assert.rejects(
+    async () => await c.auth.signInWithPasskey(),
+    (e: unknown) => e instanceof QalaError && e.code === "passkeys_unsupported",
+  );
+});

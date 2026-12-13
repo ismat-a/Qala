@@ -1344,6 +1344,18 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
             ),
         );
     }
+    if let Ok(list) = std::env::var("QALA_TRUSTED_PROXIES") {
+        qala_server::proxy::set_trusted_proxies(&list)
+            .map_err(|e| anyhow::anyhow!("QALA_TRUSTED_PROXIES: {e}"))?;
+    }
+    match std::env::var("QALA_METRICS_TOKEN") {
+        Ok(token) if token.len() >= 16 => {
+            tracing::info!("GET /metrics enabled");
+            router = qala_server::metrics::with_metrics(router, token);
+        }
+        Ok(_) => bail!("QALA_METRICS_TOKEN must be at least 16 characters"),
+        Err(_) => {}
+    }
     qala_server::serve_router(listener, router, async {
         let _ = tokio::signal::ctrl_c().await;
     })
