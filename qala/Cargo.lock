@@ -1267,6 +1267,7 @@ name = "qala-tenant"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "futures-util",
  "qala-db",
  "qala-types",
  "ring",

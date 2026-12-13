@@ -15,6 +15,7 @@ qala-types.workspace = true
 qala-db.workspace = true
 # Yönetim bağlantısı (küme yönetimi; tenant verisine ScopedTx ile gidilir)
 sqlx.workspace = true
+futures-util.workspace = true
 ring.workspace = true
 base64.workspace = true
 thiserror.workspace = true

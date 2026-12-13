@@ -38,7 +38,7 @@ pub const MIGRATION_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 #[derive(Debug, Clone)]
 pub struct Provisioner {
     /// Yönetim rolü; bakım veritabanına (ör. `postgres`) bağlanır.
-    admin: PgConnectOptions,
+    pub(crate) admin: PgConnectOptions,
     meta: MetaDb,
     master: Arc<MasterKeys>,
     migration_timeout: Duration,
@@ -87,7 +87,7 @@ fn db_ident(id: ProjectId) -> String {
     format!("\"p_{}\"", id.get())
 }
 
-fn db_name(id: ProjectId) -> String {
+pub(crate) fn db_name(id: ProjectId) -> String {
     format!("p_{}", id.get())
 }
 
@@ -98,11 +98,11 @@ fn is_code(e: &sqlx::Error, code: &str) -> bool {
 }
 
 /// Literal içine güvenli yazım (tek tırnak ikilenir).
-fn quote_literal(s: &str) -> String {
+pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn random<const N: usize>() -> Result<[u8; N], TenantError> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], TenantError> {
     let mut b = [0u8; N];
     SystemRandom::new()
         .fill(&mut b)
@@ -348,6 +348,24 @@ impl Provisioner {
         sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
             .execute(&mut *tx)
             .await?;
+        // Geçmiş aynı transaction'da: kopya (branch) şemayı buradan kurar. Kullanıcı SQL'i rolü
+        // değiştirmiş olabilir; kayıt yine sahibin hakkıyla yazılır.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SET LOCAL ROLE {}",
+            AdminRoles::for_project(id).owner()
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let logged: bool =
+            sqlx::query_scalar("SELECT to_regprocedure('qala.log_user_sql(text)') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if logged {
+            sqlx::query("SELECT qala.log_user_sql($1)")
+                .bind(sql)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         c.close().await?;
         Ok(())
@@ -369,7 +387,7 @@ impl Provisioner {
         })
     }
 
-    async fn status(&self, id: ProjectId) -> Result<ProjectStatus, TenantError> {
+    pub(crate) async fn status(&self, id: ProjectId) -> Result<ProjectStatus, TenantError> {
         self.meta
             .project_status(id)
             .await?
