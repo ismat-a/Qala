@@ -3,6 +3,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Connection};
 
 use crate::auth::{PW, Stack, call};
 use crate::support::admin_or_skip;
@@ -160,6 +161,27 @@ async fn rest_select_insert_under_rls() {
         ["b"]
     );
     assert_eq!(get("order=body.desc&limit=2&offset=100").await.1, json!([]));
+    // Keyset: son görülen değerden devam
+    assert_eq!(
+        bodies(&get("order=body.asc&body=gt.ali%20notu&limit=1").await.1),
+        ["b"]
+    );
+    assert_eq!(
+        bodies(&get("order=body.desc&body=lt.b").await.1),
+        ["ali notu", "a"].map(String::from)
+    );
+    assert_eq!(
+        bodies(&get("order=body&body=gte.b&body=lte.c").await.1),
+        ["b", "c"].map(String::from)
+    );
+    assert_eq!(
+        bodies(&get("order=body&body=neq.a&body=neq.c").await.1),
+        ["ali notu", "b"].map(String::from)
+    );
+    assert_eq!(get("body=is.null").await.1, json!([]));
+    assert_eq!(get("body=not.is.null").await.1.as_array().unwrap().len(), 4);
+    // tipe çevrilemeyen değer 400 (SQL metnine girmez)
+    assert_eq!(get("id=gt.x").await.0, StatusCode::BAD_REQUEST);
     for q in [
         "order=nope",
         "order=body.up",
@@ -236,6 +258,52 @@ async fn rest_select_insert_under_rls() {
     let (_, rows) = call(app, "GET", &rest("notes"), key, Some(t_ali), Value::Null).await;
     assert_eq!(rows, json!([]));
 
+    // İzin listesi: boşken RLS kuralı yeter; bir tablo yazılınca yalnızca listedekiler açık.
+    st.prov
+        .run_user_sql(
+            p,
+            &format!(
+                "CREATE TABLE tags (id int PRIMARY KEY);
+                 ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE tags FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY all_read ON tags FOR SELECT TO p_{n}_user USING (true);
+                 GRANT SELECT ON tags TO p_{n}_user;"
+            ),
+        )
+        .await
+        .unwrap();
+    let status = |t: &'static str| {
+        let path = rest(t);
+        async move {
+            call(app, "GET", &path, key, Some(t_ali), Value::Null)
+                .await
+                .0
+        }
+    };
+    assert_eq!(status("tags").await, StatusCode::OK);
+    st.prov
+        .run_user_sql(
+            p,
+            "INSERT INTO qala.exposed_tables (table_name) VALUES ('notes')",
+        )
+        .await
+        .unwrap();
+    assert_eq!(status("notes").await, StatusCode::OK);
+    assert_eq!(status("tags").await, StatusCode::NOT_FOUND);
+    // liste kullanıcı rolünden değiştirilemez
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE p_{n}_user")))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("INSERT INTO qala.exposed_tables VALUES ('tags')")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    drop(tx);
+
     // anon'un grant'i yok: 403. RLS'siz, sistem ve uydurma tablolar: 404.
     assert_eq!(
         call(app, "GET", &rest("notes"), key, None, Value::Null)
@@ -257,7 +325,7 @@ async fn rest_select_insert_under_rls() {
     }
 
     // Geçersiz sorgular: 400, tablo adı / kolon değeri SQL'e girmez
-    for q in ["notes?nope=eq.1", "notes?body=gt.a", "notes?limit=x"] {
+    for q in ["notes?nope=eq.1", "notes?body=like.a", "notes?limit=x"] {
         assert_eq!(
             call(app, "GET", &rest(q), key, Some(t_ali), Value::Null)
                 .await

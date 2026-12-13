@@ -35,7 +35,7 @@ Ortam değişkenleri (dosyada tutuluyorsa yalnızca servis hesabı okuyabilsin):
 | `QALA_ADMIN_URL` | `qala_mgmt`, `.../postgres` veritabanı; yalnızca CLI kullanır, `qala serve` istemez |
 | `QALA_MASTER_KEY_FILE` | Ana anahtar dosyası (önerilen): her satır `<sürüm> <32 baytın base64'ü>`, `#` yorum. En yüksek sürüm etkindir; diğerleri rotasyon için yüklü kalır. `qala master-key generate 1 > /etc/qala/master.keys`, sonra `chmod 600`. **Kaybı, proje sırlarının kaybıdır**: yedekleyin |
 | `QALA_MASTER_KEY` | Dosya yerine tek anahtar: 32 baytın base64'ü (`openssl rand -base64 32`); sürümü `QALA_MASTER_KEY_ID` (varsayılan 1). `QALA_MASTER_KEY_FILE` ile birlikte verilemez |
-| `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa sunucu başlamaz |
+| `QALA_ENV` | `production`: `QALA_CORS_ORIGINS` yoksa veya ağ üzerindeki `QALA_META_URL` / `QALA_ADMIN_URL` `sslmode=verify-full` değilse sunucu başlamaz (loopback ve Unix soketi muaf) |
 | `QALA_CORS_ORIGINS` | `https://uygulamam.com,https://www.uygulamam.com` (virgülle; yol, `*` ve sondaki `/` yok) |
 
 ```powershell
