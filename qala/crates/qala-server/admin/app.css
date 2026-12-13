@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; --b: #8884; --muted: #888; --accent: #2563eb; --danger: #dc2626; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; gap: 1rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--b); flex-wrap: wrap; }
+header nav { display: flex; gap: .25rem; flex: 1; }
+main { padding: 1rem; max-width: 1200px; margin: 0 auto; }
+button { font: inherit; padding: .35rem .7rem; border: 1px solid var(--b); background: transparent; border-radius: 6px; cursor: pointer; color: inherit; }
+button.active { border-color: var(--accent); color: var(--accent); }
+button.danger { border-color: var(--danger); color: var(--danger); }
+input, select { font: inherit; padding: .35rem .5rem; border: 1px solid var(--b); border-radius: 6px; background: transparent; color: inherit; }
+#key { width: min(32rem, 100%); }
+table { border-collapse: collapse; width: 100%; margin: .5rem 0; }
+th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--b); vertical-align: top; }
+td { max-width: 28rem; overflow-wrap: anywhere; }
+th { font-weight: 600; }
+.cards { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.card { border: 1px solid var(--b); border-radius: 8px; padding: .75rem 1rem; min-width: 10rem; }
+.card b { display: block; font-size: 1.6rem; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); }
+.ok { color: #16a34a; }
+.bar { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; flex-wrap: wrap; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

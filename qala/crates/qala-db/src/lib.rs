@@ -1,6 +1,7 @@
 //! Veritabanı katmanı. Modüller veritabanına yalnızca [`ScopedTx`] üzerinden ulaşır;
 //! ham bağlantı bu crate'in dışına çıkmaz.
 
+pub mod admin;
 pub mod budget;
 pub mod ctx;
 pub mod envelope;

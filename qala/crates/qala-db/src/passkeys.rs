@@ -56,6 +56,16 @@ fn stored(r: Row) -> StoredPasskey {
 }
 
 impl MetaDb {
+    /// Projenin kısa adı; yoksa `None`.
+    pub async fn project_slug(&self, id: ProjectId) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT slug FROM projects WHERE id = $1")
+                .bind(id.get())
+                .fetch_optional(self.pool())
+                .await?,
+        )
+    }
+
     /// (RP kimliği, origin'ler); ayarlanmamışsa `None`.
     pub async fn project_webauthn(
         &self,
