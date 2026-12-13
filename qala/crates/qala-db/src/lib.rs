@@ -6,6 +6,7 @@ pub mod ctx;
 pub mod envelope;
 pub mod error;
 pub mod forms;
+pub mod mcp;
 pub mod meta;
 pub mod mfa;
 pub mod ops;

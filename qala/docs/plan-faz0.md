@@ -133,7 +133,7 @@ qala/
   yok, iki kopya arkasında yapışkan oturumsuz çalışır), sürüm pazarlığı (2026-07-28, 2025-11-25, 2025-06-18),
   `list_tables` / `select_rows` (`readOnlyHint`, en çok 100 satır, satırlar "veri" uyarısıyla), `qala://schema/<tablo>`
   kaynakları; yalnızca bu kimliğin yetkisi olan tablolar görünür. `Origin` başlıklı istek 403 (DNS rebinding).
-  Test: `tests/src/mcp.rs`. Kalan: yazma araçları (onay + elicitation), RFC 9728 metadata ve OAuth, prompt şablonları
+  Test: `tests/src/mcp.rs`. Kalan: RFC 9728 metadata ve OAuth, prompt şablonları
 - [x] TypeScript SDK, ilk dilim (2026-12-13, Faz 4): `sdk/js` bağımlılıksız, Node 22.18+ tür silmeyle derlemesiz;
   auth (giriş / kayıt / çıkış, bitişten 30 sn önce ve 401'de tek seferlik yenileme, eşzamanlı tek yenileme), Data API
   sorgu kurucusu (filtreler, sıra, sayfalama, `Idempotency-Key`, filtresiz `delete` engeli), Storage, `QalaError`.
@@ -191,6 +191,14 @@ qala/
   `forms.prepare/submit`, `solveChallenge`. Test: `tests/src/forms.rs`. Tasarımdan sapma: imzalı HMAC token yerine
   tenant'ta tek kullanımlık görev satırı (tek kullanımlık nonce zaten durum ister, anahtar yönetimi gerekmez).
   Kalan: e-posta bildirimi, dosya alanı, CAPTCHA adaptörleri, risk skoruna göre zorluk, JS'siz gönderim
+- [x] MCP yazma araçları (2026-12-13, Faz 7 / Y17 devamı): `insert_rows` / `update_rows` / `delete_rows`
+  (`destructiveHint`), proje başına açılır (meta 0014 `projects.mcp_writes`, `qala project mcp-writes`), anonim
+  çağırana kapalı. İki adım: önizleme geri alınan transaction'da gerçekten dener, tenant 0009 `qala.mcp_pending`'e
+  araç + argüman + çağıran özetine bağlı tek kullanımlık, 5 dk'lık onay kimliği yazar; onaylı çağrı kimliği harcar,
+  uygular ve `qala.mcp_audit`'e aynı transaction'da yazar. `rest::{insert,update,delete}_in` açık transaction
+  sürümleri. Test: `tests/src/mcp.rs`. Tasarımdan sapma: elicitation yerine önizleme + onay kimliği (durumsuz
+  sunucu istemciye soru başlatamaz); panel onayı yerine CLI ile proje düzeyinde açma. Kalan: elicitation (durumlu
+  istemcilerde), panelden onay, DDL araçları
 - [~] Yedekleme v2 (2026-12-13, Faz 7 / Y30): `qala-tenant::backup`: tek `REPEATABLE READ READ ONLY` anlık görüntüden
   ikili `COPY` (`auth.users`, Storage kayıtları + dosyaları, formlar, `public` FK sırasıyla), `manifest.json` son ve atomik,
   `--verify` ile tablo özeti. Geri yükleme yalnızca boş yeni projeye: şema geçmişi yeniden oynatılır, veri tek işlemde,

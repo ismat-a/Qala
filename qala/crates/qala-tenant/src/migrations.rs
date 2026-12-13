@@ -60,6 +60,11 @@ pub static TENANT_MIGRATIONS: &[TenantMigration] = &[
         name: "forms",
         sql: include_str!("../../../migrations/tenant/0008_forms.sql"),
     },
+    TenantMigration {
+        version: 9,
+        name: "mcp_writes",
+        sql: include_str!("../../../migrations/tenant/0009_mcp_writes.sql"),
+    },
 ];
 
 /// Projelerin ulaşması gereken sürüm (meta `projects.schema_version`).
