@@ -1,4 +1,4 @@
-# Kalite kapıları: biçim, clippy (-D warnings), PostgreSQL 19 ile testler, gizli anahtar taraması, cargo-deny,
+# Kalite kapıları: biçim, clippy (-D warnings), PostgreSQL 19 + pgvector ile testler, gizli anahtar taraması, cargo-deny,
 # ağaçta aws-lc-rs olmaması; TypeScript SDK testleri ve tür denetimi. Proje `qala/` klasöründe.
 name: ci
 
@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:19
+        image: pgvector/pgvector:pg19
         env:
           POSTGRES_PASSWORD: qala
         ports:
@@ -34,6 +34,7 @@ jobs:
           --health-retries 30
     env:
       DATABASE_URL: postgres://postgres:qala@localhost:5432/postgres
+      QALA_REQUIRE_VECTOR: "1"
     steps:
       - uses: actions/checkout@v4
       - name: toolchain (rust-toolchain.toml)

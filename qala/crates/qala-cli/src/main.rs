@@ -306,6 +306,9 @@ enum ProjectCommand {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// pgvector'ü açar (`vector(n)` kolonları, `POST /rest/{tablo}/search`). Superuser ister;
+    /// yönetim rolü superuser değilse çalıştırılacak SQL'i yazdırır.
+    Vector { id: i64 },
     /// Passkey girişini ayarlar: RP kimliği (alan adı) ve izinli origin'ler. `--off` kapatır.
     /// Örnek: `qala project passkeys 3 --rp-id example.com --origin https://app.example.com`
     Passkeys {
@@ -1309,6 +1312,12 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
                 "proje {id}: MCP yazma araçları {}",
                 if on { "açık" } else { "kapalı" }
             );
+            return Ok(());
+        }
+        ProjectCommand::Vector { id } => {
+            let id = ProjectId::new(id).context("proje kimliği pozitif olmalı")?;
+            provisioner(&meta)?.enable_vector(id).await?;
+            println!("proje {id}: vector eklentisi açık");
             return Ok(());
         }
         ProjectCommand::Passkeys {

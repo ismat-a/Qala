@@ -16,6 +16,8 @@ pub enum TenantError {
     BranchTargetNotEmpty(ProjectId),
     #[error("yedek: {0}")]
     Backup(String),
+    #[error("eklenti: {0}")]
+    Extension(String),
     #[error("rastgele sayı üretilemedi")]
     Rng,
     #[error(transparent)]

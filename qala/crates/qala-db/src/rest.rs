@@ -164,7 +164,11 @@ fn column<'t>(table: &'t Table, name: &str) -> Result<&'t Ident, DbError> {
 /// Filtreler: JSON dizi parametresi (her filtrenin değeri kendi nesnesinde) ve
 /// `_t.kolon > (json_populate_record(NULL::tablo, $p -> i)).kolon` koşulları. Değer satır tipine
 /// PostgreSQL tarafından çevrilir; ifade sabit olduğu için indeksle eşleşir (keyset sayfalama).
-fn filters_sql(t: &Table, filters: &[Filter], param: u8) -> Result<(Value, String), DbError> {
+pub(crate) fn filters_sql(
+    t: &Table,
+    filters: &[Filter],
+    param: u8,
+) -> Result<(Value, String), DbError> {
     let name = t.name();
     let mut values = Vec::new();
     let mut conds = String::new();

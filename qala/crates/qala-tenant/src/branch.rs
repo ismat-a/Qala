@@ -180,8 +180,11 @@ impl Provisioner {
         if !self.user_sql_history(dst).await?.is_empty() {
             return Err(TenantError::BranchTargetNotEmpty(dst));
         }
+        let ext = self.extensions(src).await?;
+        self.install_extensions(dst, &ext).await?;
         for sql in &history {
-            self.run_user_sql(dst, sql).await?;
+            self.run_user_sql(dst, &retarget_roles(sql, src, dst))
+                .await?;
         }
         self.copy_data(src, dst, opts).await
     }
@@ -546,8 +549,61 @@ pub(crate) async fn copy_table(
     Ok(input.finish().await?)
 }
 
+/// Kullanıcı SQL'indeki kaynak projenin rol adlarını (`p_<kaynak>_anon` vb.) hedef projeninkilerle
+/// değiştirir: roller küme geneldir, değiştirilmeden oynatılan `GRANT` kopyada kaynağın rolüne yetki
+/// verir, kopyanın kendi rolleri yetkisiz kalır. Yalnızca tam tanımlayıcı eşleşir (`p_3_anon`,
+/// `"p_3_anon"`; `xp_3_anon` ya da `p_3_anonx` değil).
+// shortcut: metin düzeyinde; aynı ad bir dize sabitinin içinde geçerse o da değişir.
+pub fn retarget_roles(sql: &str, src: ProjectId, dst: ProjectId) -> String {
+    const SUFFIXES: &[&str] = &[
+        "anon", "user", "service", "owner", "system", "login", "sql", "migrator",
+    ];
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let from = format!("p_{}_", src.get());
+    let to = format!("p_{}_", dst.get());
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(i) = rest.find(&from) {
+        let before_ok = rest[..i].chars().next_back().is_none_or(|c| !word(c))
+            && (i > 0 || out.chars().next_back().is_none_or(|c| !word(c)));
+        let tail = &rest[i + from.len()..];
+        let suffix = SUFFIXES.iter().find(|s| {
+            tail.starts_with(**s) && tail[s.len()..].chars().next().is_none_or(|c| !word(c))
+        });
+        out.push_str(&rest[..i]);
+        match (before_ok, suffix) {
+            (true, Some(s)) => {
+                out.push_str(&to);
+                out.push_str(s);
+                rest = &tail[s.len()..];
+            }
+            _ => {
+                out.push_str(&from);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn roles_are_retargeted_only_as_whole_identifiers() {
+        let (a, b) = (
+            qala_types::ProjectId::new(3).unwrap(),
+            qala_types::ProjectId::new(41).unwrap(),
+        );
+        let sql = "GRANT SELECT ON t TO p_3_anon, \"p_3_user\"; GRANT x TO p_3_service;\n\
+                   -- xp_3_anon p_3_anonx p_33_anon p_3_other";
+        assert_eq!(
+            super::retarget_roles(sql, a, b),
+            "GRANT SELECT ON t TO p_41_anon, \"p_41_user\"; GRANT x TO p_41_service;\n\
+                   -- xp_3_anon p_3_anonx p_33_anon p_3_other"
+        );
+    }
+
     use super::*;
 
     #[test]

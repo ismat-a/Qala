@@ -20,6 +20,7 @@ pub mod rest;
 pub mod schema_cache;
 pub mod scoped_tx;
 pub mod storage;
+pub mod vector;
 pub mod webhooks;
 
 pub use budget::{Budget, BudgetPermit};
