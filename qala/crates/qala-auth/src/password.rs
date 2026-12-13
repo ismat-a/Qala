@@ -10,6 +10,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::Semaphore;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::blocklist;
 use crate::error::AuthError;
 
 pub const MIN_CHARS: usize = 15;
@@ -27,6 +28,8 @@ pub enum PasswordError {
     TooLong,
     #[error("parola kontrol karakteri (satır sonu, sekme, null) içeremez")]
     ControlChar,
+    #[error("bu parola çok yaygın veya tahmin edilebilir, başka bir tane seçin")]
+    Blocklisted,
 }
 
 /// NFC'ye normalleştirilmiş parola. Yalnızca bu tip hash'lenir.
@@ -34,19 +37,28 @@ pub enum PasswordError {
 pub struct Password(SecretString);
 
 impl Password {
-    /// Yeni parola: politikanın tamamı.
-    // shortcut: kara liste (yaygın parolalar + proje / e-posta kelimeleri) yok; Faz 1 bitmeden gömülü liste eklenir.
+    /// Yeni parola: politikanın tamamı, bağlam kelimesi olmadan.
     pub fn parse(raw: &str) -> Result<Self, PasswordError> {
+        Self::parse_with(raw, &[])
+    }
+
+    /// Yeni parola: uzunluk, kontrol karakteri ve kara liste; `context` hesaba özel kelimeler
+    /// (e-posta adresi; yerel kısmı ve alan adı da denenir).
+    pub fn parse_with(raw: &str, context: &[&str]) -> Result<Self, PasswordError> {
         let pw = Self::for_login(raw)?;
         let s = pw.0.expose_secret();
         if s.chars().any(char::is_control) {
             return Err(PasswordError::ControlChar);
         }
         match s.chars().count() {
-            n if n < MIN_CHARS => Err(PasswordError::TooShort),
-            n if n > MAX_CHARS => Err(PasswordError::TooLong),
-            _ => Ok(pw),
+            n if n < MIN_CHARS => return Err(PasswordError::TooShort),
+            n if n > MAX_CHARS => return Err(PasswordError::TooLong),
+            _ => {}
         }
+        if blocklist::is_blocked(s, context) {
+            return Err(PasswordError::Blocklisted);
+        }
+        Ok(pw)
     }
 
     /// Girişte yalnızca boyut ve NFC: politika sonradan sıkılaşırsa eski parolalar yine girer.
@@ -150,6 +162,14 @@ mod tests {
             PasswordError::TooLong
         );
         assert_eq!(
+            Password::parse("passwordpassword").unwrap_err(),
+            PasswordError::Blocklisted
+        );
+        assert_eq!(
+            Password::parse_with("ali.veli@ornek.com", &["ali.veli@ornek.com"]).unwrap_err(),
+            PasswordError::Blocklisted
+        );
+        assert_eq!(
             Password::for_login(&"a".repeat(1025)).unwrap_err(),
             PasswordError::TooLong
         );
@@ -187,11 +207,11 @@ mod tests {
         );
         // NFC: ayrışık "é" ile kurulan parola birleşik "é" ile doğrulanır
         let phc = h
-            .hash(Password::parse("cafe\u{301} cafe\u{301} cafe\u{301} cafe\u{301}").unwrap())
+            .hash(Password::parse("cafe\u{301} de flore ve kruvasan").unwrap())
             .await
             .unwrap();
         assert!(
-            h.verify(ok("café café café café"), Some(phc))
+            h.verify(ok("café de flore ve kruvasan"), Some(phc))
                 .await
                 .unwrap()
         );

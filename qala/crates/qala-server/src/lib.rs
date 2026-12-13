@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use qala_auth::{Auth, Session, UserInfo};
+use qala_auth::{Auth, Jwks, Session, SessionView, UserInfo};
 use qala_db::Ctx;
 use qala_db::rest::{self, Select};
 use qala_types::{ApiError, ProjectId, RequestId};
@@ -55,6 +55,12 @@ pub fn router_with_origins(auth: Arc<Auth>, origins: Option<Vec<HeaderValue>>) -
         .route("/p/{project}/v1/auth/token", post(token))
         .route("/p/{project}/v1/auth/logout", post(logout))
         .route("/p/{project}/v1/auth/user", get(user).put(change_password))
+        .route("/p/{project}/v1/auth/sessions", get(sessions))
+        .route(
+            "/p/{project}/v1/auth/sessions/{session}",
+            axum::routing::delete(revoke_session),
+        )
+        .route("/p/{project}/.well-known/jwks.json", get(jwks))
         .route(
             "/p/{project}/v1/rest/{table}",
             get(rest_select)
@@ -327,6 +333,47 @@ async fn user(
     let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
     let ctx = auth.authenticate(project, token).await?;
     Ok(Json(auth.user(&ctx).await?))
+}
+
+async fn sessions(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<SessionView>>> {
+    let project = project(&auth, id, &headers).await?;
+    let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
+    let ctx = auth.authenticate(project, token).await?;
+    Ok(Json(auth.sessions(&ctx).await?))
+}
+
+/// Kendi oturumlarından birini kapatır; başkasının ya da olmayan oturum 404.
+async fn revoke_session(
+    State(auth): State<Arc<Auth>>,
+    Path((id, session)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let project = project(&auth, id, &headers).await?;
+    let token = bearer(&headers)?.ok_or(ApiError::Unauthorized)?;
+    let ctx = auth.authenticate(project, token).await?;
+    let session = uuid::Uuid::parse_str(&session).map_err(|_| ApiError::NotFound)?;
+    if auth.revoke_session(&ctx, session).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound.into())
+    }
+}
+
+/// Projenin açık imza anahtarları. Herkese açık (harici servisler `apikey` olmadan doğrular);
+/// yanıt 5 dk önbelleğe alınabilir (projede tek imza anahtarı var, rotasyon yok).
+async fn jwks(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+) -> ApiResult<([(HeaderName, &'static str); 1], Json<Jwks>)> {
+    let project = ProjectId::new(id).ok_or(ApiError::NotFound)?;
+    Ok((
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(auth.jwks(project).await?),
+    ))
 }
 
 #[derive(Deserialize)]

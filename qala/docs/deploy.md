@@ -111,7 +111,7 @@ qala master-key status                                 # "sürüm 1: 0 sır (yü
   `X-Forwarded-For`'dan yalnızca aynı makinedeki (loopback) vekilden okunur. Caddy bunu kendisi ekler;
   nginx'te `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` gerekir, yoksa herkes tek IP sayılır.
 - Yedekleme sizin: `pg_dump` (meta + `p_<id>` veritabanları) ve ana anahtar dosyası (rotasyonda eski sürümler dahil, yedek ondan eskiyse).
-- Çıkışta access token'ı kapatan `tv` önbelleği süreç içidir: tek kopya çalıştırın.
+- Çıkışta access token'ı kapatan `tv` önbelleği süreç içidir ve 15 sn'de tazelenir: birden çok kopyada bir kopyadaki çıkış diğerlerinde en geç 15 sn sonra etkili olur.
 - Yeni binary kurulunca önce `qala migrate` (yeni meta kolonları olmadan tarayıcı çağrıları reddedilir).
 - Qala yeni sürümde tenant nesneleri (ör. `auth.*` fonksiyonları) ekleyebilir. Yeni binary'yi kurduktan sonra her etkin proje için
   bir kez `qala project upgrade <id>` çalıştırın (tekrar çalıştırılabilir, kullanıcı tablolarına dokunmaz); yapılmazsa
