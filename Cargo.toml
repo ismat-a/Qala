@@ -60,7 +60,7 @@ ring = "0.17"
 # SCRAM verifier (already in the tree via sqlx)
 base64 = "0.22"
 # Password hashing (Argon2id, RustCrypto); NFC normalization (already in the tree via sqlx)
-argon2 = "0.5"
+argon2 = "0.6"
 unicode-normalization = "0.1"
 # OAuth form body and authorization URL (already in the tree via url)
 form_urlencoded = "1"
