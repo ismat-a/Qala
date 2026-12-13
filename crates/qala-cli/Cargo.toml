@@ -18,6 +18,7 @@ qala-plugins.workspace = true
 qala-webauthn.workspace = true
 qala-tenant.workspace = true
 qala-storage.workspace = true
+qala-archive.workspace = true
 qala-jobs.workspace = true
 qala-auth.workspace = true
 qala-webhooks.workspace = true

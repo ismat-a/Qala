@@ -39,7 +39,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo lint
+      - name: age (reference tool for the backup archive interoperability test)
+        run: sudo apt-get update -q && sudo apt-get install -y -q age
       - run: cargo test --workspace --locked
+        env:
+          QALA_TEST_AGE: /usr/bin/age
+          QALA_REQUIRE_AGE: "1"
       - name: no secret (sk) Qala key in the repository
         run: cargo run --locked -q -p qala-cli -- secrets scan .
       - name: no aws-lc-rs in the dependency tree

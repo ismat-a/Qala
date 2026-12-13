@@ -14,6 +14,7 @@ workspace = true
 qala-types.workspace = true
 qala-db.workspace = true
 qala-storage.workspace = true
+qala-archive.workspace = true
 # Admin connection (cluster management; tenant data is accessed through ScopedTx)
 sqlx.workspace = true
 futures-util.workspace = true
