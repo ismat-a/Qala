@@ -196,6 +196,8 @@ impl Provisioner {
             self.run_user_sql(dst, &retarget_roles(sql, src, dst))
                 .await?;
         }
+        let versions = self.applied_migrations(src).await?;
+        self.copy_migration_records(dst, &versions).await?;
         self.copy_data(src, dst, opts).await
     }
 

@@ -60,6 +60,8 @@ mod tenant_pool;
 #[cfg(test)]
 mod usage;
 #[cfg(test)]
+mod user_migrations;
+#[cfg(test)]
 mod vector;
 #[cfg(test)]
 mod webhooks;

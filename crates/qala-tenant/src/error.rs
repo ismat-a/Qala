@@ -14,6 +14,14 @@ pub enum TenantError {
     MigrationTimeout,
     #[error("target project {0} is not empty (it has schema history); copy into a new project")]
     BranchTargetNotEmpty(ProjectId),
+    #[error("user migration: {0}")]
+    UserMigration(String),
+    #[error("{file}: {source}")]
+    UserMigrationFailed {
+        file: String,
+        #[source]
+        source: Box<TenantError>,
+    },
     #[error("backup: {0}")]
     Backup(String),
     #[error("extension: {0}")]

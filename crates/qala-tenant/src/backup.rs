@@ -68,6 +68,9 @@ pub struct Manifest {
     /// Extensions to install before the schema (`vector`). Absent in older backups.
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Versioned migration records (`qala db migrate`). Absent in older backups.
+    #[serde(default)]
+    pub migrations: Vec<crate::AppliedMigration>,
     pub tables: Vec<TableEntry>,
     /// Recorded Storage objects, and those whose file could be backed up.
     pub objects: u64,
@@ -207,6 +210,7 @@ impl Provisioner {
             .await
             .map_err(io)?;
         let schema = self.user_sql_history(src).await?;
+        let migrations = self.applied_migrations(src).await?;
         let extensions = self.extensions(src).await?;
         self.grant_service(&[src]).await?;
         let (sp, sa) = (ProjectRoles::for_project(src), AdminRoles::for_project(src));
@@ -329,6 +333,7 @@ impl Provisioner {
             snapshot_at,
             schema,
             extensions,
+            migrations,
             tables,
             objects: objects.len() as u64,
             files,
@@ -370,6 +375,8 @@ impl Provisioner {
             self.run_user_sql(dst, &crate::branch::retarget_roles(sql, src, dst))
                 .await?;
         }
+        self.copy_migration_records(dst, &manifest.migrations)
+            .await?;
         self.grant_service(&[dst]).await?;
         let (dp, da) = (ProjectRoles::for_project(dst), AdminRoles::for_project(dst));
         let mut d = self.project_conn(dst).await?;

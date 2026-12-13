@@ -178,6 +178,14 @@ impl Worker {
             .meta
             .reconcile(RECONCILE_GRACE, qala_tenant::latest_version())
             .await;
+        // A migrator role left with LOGIN (or a live session) by a CLI that died mid-migration.
+        match self.provisioner.close_stale_migrators().await {
+            Ok(closed) if !closed.is_empty() => {
+                tracing::warn!(projects = ?closed, "reconciler closed interrupted migrations");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "closing interrupted migrations failed"),
+        }
         drop(lock);
         let r = r?;
         if r.expired > 0 || r.requeued > 0 || r.outdated > 0 {

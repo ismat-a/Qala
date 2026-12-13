@@ -12,7 +12,7 @@ use qala_auth::Auth;
 use qala_db::envelope::KEY_LEN;
 use qala_db::{Budget, MasterKey, MasterKeys, MetaDb, OpKind, PoolRegistry, RegistryConfig};
 use qala_jobs::{Outcome, Worker};
-use qala_tenant::Provisioner;
+use qala_tenant::{Provisioner, lint, user_migrations};
 use qala_types::secret::{ExposeSecret, SecretString};
 use qala_types::{ApiKeyId, ProjectId};
 use sqlx::postgres::PgConnectOptions;
@@ -116,10 +116,33 @@ enum MasterKeyCommand {
 
 #[derive(Debug, Subcommand)]
 enum DbCommand {
-    /// Runs an SQL file in a single transaction.
+    /// Runs an SQL file in a single transaction (after the linter; see `qala db lint`).
     Push {
         project: i64,
         file: std::path::PathBuf,
+        /// Lets a lint rule that is an error pass (repeatable), e.g. `--allow rls-weakened`.
+        #[arg(long = "allow", value_name = "RULE")]
+        allow: Vec<String>,
+    },
+    /// Checks SQL files (a file, or every `<version>_<name>.sql` in a directory) for statements
+    /// that break the migration transaction, weaken security or lose data.
+    Lint {
+        path: std::path::PathBuf,
+        #[arg(long = "allow", value_name = "RULE")]
+        allow: Vec<String>,
+    },
+    /// Applies the versioned files in a directory (`0001_notes.sql`, ...) that are not applied
+    /// yet, each in its own transaction, and records them in `qala.user_migrations`.
+    Migrate {
+        project: i64,
+        dir: std::path::PathBuf,
+        #[arg(long = "allow", value_name = "RULE")]
+        allow: Vec<String>,
+    },
+    /// Applied versioned migrations; with a directory, also the files still to apply.
+    Status {
+        project: i64,
+        dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -473,16 +496,98 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Command::Db(DbCommand::Push { project, file }) => {
+        Command::Db(DbCommand::Push {
+            project,
+            file,
+            allow,
+        }) => {
             let id = ProjectId::new(project).context("project id must be positive")?;
             let sql = std::fs::read_to_string(&file)
                 .with_context(|| format!("could not read {}", file.display()))?;
+            check_lint(&[(file.display().to_string(), sql.as_str())], &allow)?;
             let meta = meta()?;
             Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta, master_key()?)
                 .run_user_sql(id, &sql)
                 .await
                 .with_context(|| format!("could not apply {}", file.display()))?;
             println!("{} applied to the project {id} database", file.display());
+            Ok(())
+        }
+        Command::Db(DbCommand::Lint { path, allow }) => {
+            let files: Vec<(String, String)> = if path.is_dir() {
+                user_migrations::load_dir(&path)?
+                    .into_iter()
+                    .map(|f| (format!("{}_{}.sql", f.version, f.name), f.sql))
+                    .collect()
+            } else {
+                let sql = std::fs::read_to_string(&path)
+                    .with_context(|| format!("could not read {}", path.display()))?;
+                vec![(path.display().to_string(), sql)]
+            };
+            let refs: Vec<(String, &str)> =
+                files.iter().map(|(n, s)| (n.clone(), s.as_str())).collect();
+            check_lint(&refs, &allow)?;
+            println!("{} file(s) checked", files.len());
+            Ok(())
+        }
+        Command::Db(DbCommand::Migrate {
+            project,
+            dir,
+            allow,
+        }) => {
+            let id = ProjectId::new(project).context("project id must be positive")?;
+            let files = user_migrations::load_dir(&dir)?;
+            let prov = Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta()?, master_key()?);
+            // Files applied unchanged were checked when they were applied.
+            let applied = prov.applied_migrations(id).await?;
+            let pending: Vec<(String, &str)> = files
+                .iter()
+                .filter(|f| {
+                    !applied
+                        .iter()
+                        .any(|a| a.version == f.version && a.checksum == f.checksum())
+                })
+                .map(|f| (format!("{}_{}.sql", f.version, f.name), f.sql.as_str()))
+                .collect();
+            check_lint(&pending, &allow)?;
+            let report = prov
+                .migrate_user(id, &files)
+                .await
+                .context("migration stopped; the files before the failing one stay applied")?;
+            for v in &report.applied {
+                println!("applied {v}");
+            }
+            println!(
+                "{} applied, {} already up to date (project {id})",
+                report.applied.len(),
+                report.unchanged
+            );
+            Ok(())
+        }
+        Command::Db(DbCommand::Status { project, dir }) => {
+            let id = ProjectId::new(project).context("project id must be positive")?;
+            let prov = Provisioner::new(pg_env("QALA_ADMIN_URL")?, meta()?, master_key()?);
+            let applied = prov.applied_migrations(id).await?;
+            let files = match dir {
+                Some(d) => Some(user_migrations::load_dir(&d)?),
+                None => None,
+            };
+            for a in &applied {
+                let state = match &files {
+                    Some(fs) => match fs.iter().find(|f| f.version == a.version) {
+                        Some(f) if f.checksum() != a.checksum => "CHANGED",
+                        Some(_) => "applied",
+                        None => "applied (no file)",
+                    },
+                    None => "applied",
+                };
+                println!("{}\t{}\t{}\t{}", a.version, a.name, a.applied_at, state);
+            }
+            for f in files.iter().flatten() {
+                if !applied.iter().any(|a| a.version == f.version) {
+                    println!("{}\t{}\t-\tpending", f.version, f.name);
+                }
+            }
             Ok(())
         }
         Command::Storage(StorageCommand::Bucket {
@@ -2036,6 +2141,35 @@ async fn backup_source(source: &str, identity: Option<PathBuf>) -> anyhow::Resul
 }
 
 /// `30s`, `15m`, `6h`, `1d` (at least one minute).
+/// Prints lint findings to stderr; fails when an error-level rule that was not `--allow`ed
+/// fired.
+fn check_lint(files: &[(String, &str)], allow: &[String]) -> anyhow::Result<()> {
+    for rule in allow {
+        if !lint::RULES.contains(&rule.as_str()) {
+            anyhow::bail!(
+                "unknown lint rule {rule}; rules: {}",
+                lint::RULES.join(", ")
+            );
+        }
+    }
+    let mut blocking = 0usize;
+    for (name, sql) in files {
+        for f in lint::lint(sql) {
+            let allowed = allow.iter().any(|a| a == f.rule);
+            if f.level == lint::Level::Error && !allowed {
+                blocking += 1;
+            }
+            eprintln!("{name}: {f}{}", if allowed { " (allowed)" } else { "" });
+        }
+    }
+    if blocking > 0 {
+        anyhow::bail!(
+            "{blocking} lint error(s); fix the SQL, or pass --allow <rule> if it is intended"
+        );
+    }
+    Ok(())
+}
+
 fn parse_interval(s: &str) -> anyhow::Result<Duration> {
     let (n, unit) = s.split_at(s.len().saturating_sub(1));
     let n: u64 = n
