@@ -88,32 +88,40 @@ pub async fn submit(
     })
 }
 
-/// Writes the definition (replaces it if it exists).
+#[derive(Debug)]
+pub struct Definition<'a> {
+    pub fields: &'a Value,
+    pub honeypot: Option<&'a str>,
+    pub pow_max: i32,
+    pub enabled: bool,
+}
+
+/// Returns false when another writer already claimed the name in create-only mode.
 pub async fn define(
     pool: &TenantPool,
     ctx: &Ctx<Service>,
     form: &str,
-    fields: &Value,
-    honeypot: Option<&str>,
-    pow_max: i32,
-    enabled: bool,
-) -> Result<(), DbError> {
+    spec: Definition<'_>,
+    create_only: bool,
+) -> Result<bool, DbError> {
     let mut tx = pool.begin(ctx).await?;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO qala.forms (name, fields, honeypot, pow_max, enabled)
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (name) DO UPDATE SET fields = EXCLUDED.fields,
              honeypot = EXCLUDED.honeypot, pow_max = EXCLUDED.pow_max,
-             enabled = EXCLUDED.enabled",
+             enabled = EXCLUDED.enabled WHERE NOT $6",
     )
     .bind(form)
-    .bind(fields)
-    .bind(honeypot)
-    .bind(pow_max)
-    .bind(enabled)
+    .bind(spec.fields)
+    .bind(spec.honeypot)
+    .bind(spec.pow_max)
+    .bind(spec.enabled)
+    .bind(create_only)
     .execute(tx.conn())
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Definitions.

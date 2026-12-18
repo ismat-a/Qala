@@ -96,6 +96,21 @@ async fn public_forms_take_submissions_and_catch_spam() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let create = url("/contact?create_only=true");
+    let (s, v) = call(&st.app, "PUT", &create, &sk, None, spec.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(
+        &st.app,
+        "PUT",
+        &create,
+        &sk,
+        None,
+        json!({"fields":[{"name":"other","type":"text"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, definitions) = call(&st.app, "GET", &url(""), &sk, None, Value::Null).await;
+    assert_eq!(definitions[0]["fields"][0]["name"], "name");
     let (s, v) = call(&st.app, "PUT", &url("/contact"), &sk, None, spec.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(task(&st, &pk, "missing").await.0, StatusCode::NOT_FOUND);

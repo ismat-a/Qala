@@ -6,6 +6,12 @@ third-party service.
 
 ## Definition
 
+The project console under `/p/<id>/admin` includes a visual editor in **Formlar**.
+A new form uses `PUT /p/{id}/v1/forms/{form}?create_only=true`. If another operator
+has already created that name, the server returns HTTP 409 and preserves the existing
+definition. The default PUT replaces an existing definition and keeps submissions.
+Concurrent edits to an existing form use last-write-wins.
+
 ```sh
 curl -X PUT https://api.example.com/p/1/v1/forms/contact \
   -H "apikey: $QALA_SECRET_KEY" -H 'content-type: application/json' -d '{

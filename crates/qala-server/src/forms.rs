@@ -140,7 +140,14 @@ pub(crate) async fn list(
     Ok(Json(forms::list(&pool, &ctx).await?))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DefineQuery {
+    #[serde(default)]
+    create_only: bool,
+}
+
 pub(crate) async fn define(
+    Query(query): Query<DefineQuery>,
     State(auth): State<Arc<Auth>>,
     Path((id, form)): Path<(i64, String)>,
     headers: HeaderMap,
@@ -162,16 +169,22 @@ pub(crate) async fn define(
     let pow_max =
         i32::try_from(spec.pow_max).map_err(|_| ApiError::InvalidInput("pow_max".into()))?;
     let pool = auth.registry().get(ctx.project()).await?;
-    forms::define(
+    let saved = forms::define(
         &pool,
         &ctx,
         &form,
-        &fields,
-        spec.honeypot.as_deref(),
-        pow_max,
-        spec.enabled,
+        forms::Definition {
+            fields: &fields,
+            honeypot: spec.honeypot.as_deref(),
+            pow_max,
+            enabled: spec.enabled,
+        },
+        query.create_only,
     )
     .await?;
+    if !saved {
+        return Err(ApiError::Conflict.into());
+    }
     Ok(Json(json!({ "name": form, "spec": spec })))
 }
 

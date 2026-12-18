@@ -19,7 +19,7 @@ the key.
   (RLS + FORCE RLS and the optional table allow list). Rows of exposed tables can be browsed 50 per page (the secret key bypasses RLS).
 - **Users:** search by email, pagination; download a user's data as JSON and delete a user with all their data
   (you must type the email to confirm).
-- **Forms:** forms, inbox and spam box, deleting submissions.
+- **Forms:** create and edit typed fields, toggle availability, set bot protection, move submissions between inbox and spam, page through results, export the current page and delete submissions. Removing a form requires typing its name and deletes all its submissions.
 
 - **Storage:** inspect bucket visibility and size limits, list and filter objects by prefix, upload,
   download and delete with confirmation. An empty target path uses the original filename. Configure
@@ -64,5 +64,5 @@ Run from the repository root with the appropriate project ID and key file path.
 QALA_TEST_PROJECT=1 QALA_TEST_KEY_FILE=/path/to/private/file python3 scripts/admin_smoke.py
 ```
 
-The test visits every panel, uploads a uniquely named text file, checks its downloaded bytes,
+The test visits every panel, creates, edits and removes a uniquely named form, uploads a uniquely named text file, checks its downloaded bytes,
 deletes that file, and verifies logout. A failed run may leave the test object behind.

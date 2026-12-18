@@ -211,38 +211,120 @@ async function removeUser(u, search, offset) {
 // --- Forms -------------------------------------------------------------------------------
 async function forms() {
   const list = await api("/forms");
-  show(list.length
-    ? h("table", {}, h("tr", {}, h("th", {}, "Form"), h("th", {}, "Alanlar"), h("th", {}, "Durum")),
-        list.map((f) => h("tr", {},
-          h("td", {}, h("button", { onclick: () => inbox(f.name, false).catch(fail) }, f.name)),
-          h("td", {}, Array.isArray(f.fields) ? f.fields.map((x) => x.name).join(", ") : ""),
-          h("td", {}, f.enabled ? "Açık" : "Kapalı"))))
-    : h("p", { class: "muted" }, "Henüz form yok."));
+  show(h("div", {class:"bar"},
+      h("button", {class:"primary", onclick:()=>editForm(list)}, "+ Yeni form"),
+      h("span", {class:"muted"}, list.length+" form")),
+    list.length ? grid(["Form", "Alanlar", "Durum", "İşlemler"], list.map(f=>[
+      h("button", {onclick:()=>inbox(f.name).catch(fail)}, f.name),
+      f.fields.map(x=>x.name).join(", "), f.enabled?"Açık":"Kapalı",
+      h("div", {class:"bar"},
+        h("button", {onclick:()=>editForm(list,f)}, "Düzenle"),
+        h("button", {class:"danger", onclick:async()=>{
+          if (prompt("Form ve tüm gönderileri kalıcı olarak silinecek. Onay için form adını yazın: "+f.name) !== f.name) return;
+          try {
+            await api("/forms/"+encodeURIComponent(f.name), {method:"DELETE"});
+            select("forms");
+          } catch(e) { fail(e); }
+        }}, "Sil"))
+    ])) : empty("Henüz form yok."));
 }
 
-async function inbox(form, spam) {
-  const d = await api(`/forms/${encodeURIComponent(form)}/submissions?limit=100${spam ? "&spam=true" : ""}`);
-  const items = d.submissions || d;
-  show(
-    h("div", { class: "bar" },
-      h("button", { onclick: () => forms().catch(fail) }, "← Formlar"),
-      h("strong", {}, form),
-      h("button", { class: spam ? "" : "active", onclick: () => inbox(form, false).catch(fail) }, "Gelen"),
-      h("button", { class: spam ? "active" : "", onclick: () => inbox(form, true).catch(fail) }, "Spam"),
-    ),
-    items.length
-      ? h("table", {}, h("tr", {}, h("th", {}, "Zaman"), h("th", {}, "Veri"), h("th", {}, "")),
-          items.map((s) => h("tr", {}, h("td", {}, s.created_at), h("td", {}, cell(s.data)),
-            h("td", {}, h("button", { class: "danger", onclick: async () => {
-              if (!confirm("Bu gönderi silinsin mi?")) return;
-              try { await api(`/forms/${encodeURIComponent(form)}/submissions/${s.id}`, { method: "DELETE" }); await inbox(form, spam); }
-              catch (e) { fail(e); }
-            } }, "Sil")))))
-      : h("p", { class: "muted" }, "Gönderi yok."),
-  );
+function editForm(list, form) {
+  const fieldPattern = "[a-z_][a-z0-9_]{0,62}";
+  const name = h("input", {value:form?.name || "", required:true, pattern:"[a-z0-9][a-z0-9_\\-]{0,62}",
+    readonly:!!form, placeholder:"iletisim"});
+  const enabled = h("input", {type:"checkbox", checked:form?.enabled ?? true});
+  const trap = h("input", {value:form?.honeypot || "", pattern:fieldPattern, placeholder:"website"});
+  const difficulty = h("input", {type:"number", min:1000, max:10000000, required:true, value:form?.pow_max ?? 50000});
+  const error = h("p", {role:"alert", class:"error"});
+  const rows = h("div");
+  const save = h("button", {class:"primary"}, "Kaydet");
+  const add = h("button", {type:"button", onclick:()=>appendField()}, "+ Alan ekle");
+  const types = {text:"Kısa metin",long:"Uzun metin",email:"E-posta",number:"Sayı",bool:"Evet / Hayır"};
+  function appendField(field={}) {
+    const row = h("div", {class:"bar field"},
+      h("input", {name:"field", required:true, pattern:fieldPattern, "aria-label":"Alan adı",
+        placeholder:"Alan adı", value:field.name || ""}),
+      h("select", {name:"type","aria-label":"Alan türü"}, Object.entries(types).map(([value,label])=>
+        h("option", {value,selected:field.type===value}, label))),
+      h("input", {name:"max", type:"number", min:1, max:50000, placeholder:"Karakter sınırı",
+        "aria-label":"Karakter sınırı", value:field.max ?? ""}),
+      h("label", {}, h("input", {name:"required",type:"checkbox",checked:field.required}), " Zorunlu"),
+      h("button", {type:"button",class:"danger",onclick:()=>{
+        row.remove();
+        add.disabled = false;
+      }}, "Kaldır"));
+    rows.append(row);
+    add.disabled = rows.childElementCount >= 30;
+  }
+  (form?.fields || [{}]).forEach(appendField);
+  async function submit(event) {
+    event.preventDefault();
+    const fields = Array.from(rows.children, row=>{
+      const get = key => row.querySelector('[name="'+key+'"]');
+      const max = get("max").value;
+      return {name:get("field").value, type:get("type").value, required:get("required").checked,
+        ...(max ? {max:Number(max)} : {})};
+    });
+    if (!fields.length) { error.textContent="En az bir alan ekleyin."; return; }
+    const names = fields.map(f=>f.name);
+    if (new Set(names).size !== names.length || names.includes(trap.value)) {
+      error.textContent="Alan adları ve tuzak alanı birbirinden farklı olmalı.";
+      return;
+    }
+    if (!form && list.some(f=>f.name===name.value)) {
+      error.textContent="Aynı isimde bir form var. Düzenle seçeneğini kullanın.";
+      return;
+    }
+    save.disabled = true;
+    try {
+      const spec = {fields, enabled:enabled.checked, pow_max:Number(difficulty.value),
+        ...(trap.value ? {honeypot:trap.value} : {})};
+      const path = "/forms/"+encodeURIComponent(name.value)+(form ? "" : "?create_only=true");
+      await api(path, {method:"PUT",body:JSON.stringify(spec)});
+      select("forms");
+    } catch(e) {
+      if (e.name !== "AbortError") error.textContent=e.message;
+    } finally { save.disabled=false; }
+  }
+  show(h("form", {class:"panel",onsubmit:submit},
+    h("div", {class:"bar"},h("label",{},"Form adı ",name),h("label",{},enabled," Etkin")),
+    h("h2",{},"Alanlar"),
+    h("p",{class:"muted"},"Alan adlarında küçük İngilizce harfler, alt çizgi ve ilk karakterden sonra rakam kullanabilirsiniz."),
+    rows,add,h("h2",{},"Spam koruması"),
+    h("div",{class:"bar"},h("label",{},"Tuzak alanı ",trap),h("label",{},"İş ispatı sınırı ",difficulty)),
+    error,h("div",{class:"bar"}, save, h("button",{type:"button",onclick:()=>select("forms")},"İptal"))));
 }
 
-// --- Navigation --------------------------------------------------------------------------
+async function inbox(form, spam=false, cursors=[]) {
+  const path = "/forms/"+encodeURIComponent(form)+"/submissions";
+  const query = new URLSearchParams({spam,limit:51});
+  if (cursors.length) query.set("before",cursors.at(-1));
+  const items = await api(path+"?"+query);
+  const page = items.slice(0,50);
+  const go = (box,stack=[])=>inbox(form,box,stack).catch(fail);
+  async function change(id, remove) {
+    if (remove && !confirm("Bu gönderi silinsin mi?")) return;
+    await api(path+"/"+id, remove ? {method:"DELETE"} :
+      {method:"PATCH", body:JSON.stringify({spam:!spam})});
+    go(spam, page.length===1 ? cursors.slice(0,-1) : cursors);
+  }
+  show(h("div", {class:"bar"},
+    h("button", {onclick:()=>select("forms")}, "← Formlar"),h("strong",{},form),
+    h("button", {class:spam?"":"active",onclick:()=>go(false)}, "Gelen"),
+    h("button", {class:spam?"active":"",onclick:()=>go(true)}, "Spam"),
+    page.length>0 && h("button",{onclick:()=>download(form+".json",page)},"Sayfayı indir")),
+    page.length ? grid(["Zaman","Veri","Spam nedenleri","İşlemler"],page.map(s=>[
+      s.created_at,cell(s.data),s.reasons?.join(", ") || "—",
+      h("div",{class:"bar"},
+        h("button",{onclick:()=>change(s.id,false).catch(fail)},spam?"Gelene taşı":"Spam olarak işaretle"),
+        h("button",{class:"danger",onclick:()=>change(s.id,true).catch(fail)},"Sil"))
+    ])) : empty("Gönderi yok."),
+    h("div",{class:"bar"},
+      cursors.length>0 && h("button",{onclick:()=>go(spam,cursors.slice(0,-1))},"Önceki"),
+      items.length>50 && h("button",{onclick:()=>go(spam,[...cursors,page.at(-1).id])},"Sonraki")));
+}
+
 async function storage(bucket="", prefix="", offset=0) {
   const name = h("input", {required:true, placeholder:"Kova adı", "aria-label":"Kova adı", value:bucket});
   const filter = h("input", {type:"search", placeholder:"Dosya yolu öneki", "aria-label":"Dosya yolu öneki",value:prefix});
