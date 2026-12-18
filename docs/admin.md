@@ -27,14 +27,37 @@ the key.
 - **Usage:** switch between recorded metrics in a seven-day UTC chart and export daily counts as JSON.
 - **Webhooks and settings:** inspect endpoints, events, errors, MCP access and passkey origins.
 
-Changing settings (keys, adding webhooks, enabling MCP / passkeys, backups) deliberately stays in the CLI: the
-panel does not widen what a stolen secret key can do, it only uses existing APIs.
+## Password policy
+
+**Proje ayarları** displays the current policy version. By default anyone with a project secret key
+can read the policy, but only the CLI can change it. After migration 0020, inspect the current version
+before each update. These examples assume a new project with version 0.
+
+```sh
+qala project password-policy 1
+qala project password-policy 1 --version 0 --signup off --min-chars 20
+qala project password-policy 1 --version 1 --panel on
+```
+
+The last command delegates password policy editing to **every secret key of this project**.
+Apply the [optional column grant](deploy.md#password-policy-editing) first. To revoke delegation,
+read the latest version and pass `--panel off` with that version. The panel cannot delegate access.
+A stale write fails without changing the current policy. Reload the settings before retrying.
+
+- `signup` controls new password registrations only. Closing registration returns HTTP 403 on
+  `/auth/signup`. Existing sign-ins, OAuth and passkeys are unaffected.
+- `min_chars` applies to sign-up, password change and password reset after NFC normalization.
+  The range is 15–128. Passwords already in use remain valid.
+- Each replica reads the shared policy before hashing. An operation already in progress may
+  finish with the policy it read. The version counter tracks writes. No revision history is stored.
+- Keys, webhook configuration, enabling MCP or passkeys, and backups remain CLI operations.
 
 ## API
 
 | Endpoint | Description |
 |---|---|
 | `GET /p/{id}/v1/admin/overview` | `sk`, no Bearer → `{project, users, tables, buckets, usage, webhooks}` |
+| `PUT /p/{id}/v1/admin/password-policy` | Delegated `sk`, no Bearer. Send `{"version":2,"signup":true,"min_chars":20}`. Returns 204 on success, 409 for a stale revision, 403 without delegation. |
 | `GET /p/{id}/v1/admin/users?search=&limit=&offset=` | `sk` → `{total, users: [{id, email, created_at}]}` (at most 200) |
 
 The user list is read through the `SECURITY DEFINER` functions in tenant migration 0010; the `service` role gets
@@ -51,7 +74,7 @@ no direct privilege on `auth.users`, and the password hash and token version are
 ## Remaining
 
 - A separate admin account for the panel (email + passkey) and role-based permissions; for now, the project key.
-- Settings editing, SQL editor and live updates without manual refresh.
+- Additional settings editors, SQL editor and live updates without manual refresh.
 
 ## Browser smoke test
 
@@ -66,3 +89,7 @@ QALA_TEST_PROJECT=1 QALA_TEST_KEY_FILE=/path/to/private/file python3 scripts/adm
 
 The test visits every panel, creates, edits and removes a uniquely named form, uploads a uniquely named text file, checks its downloaded bytes,
 deletes that file, and verifies logout. A failed run may leave the test object behind.
+
+For the two-tab conflict test, use a separate disposable project at the default minimum of
+15 with sign-up and panel editing enabled. Run `scripts/policy_smoke.py` with the same environment
+variables. It changes the policy and restores the initial values, advancing the version twice.

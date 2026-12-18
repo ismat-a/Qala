@@ -16,6 +16,7 @@ pub mod oauth;
 pub mod ops;
 pub mod passkeys;
 pub mod plugins;
+pub mod policy;
 pub mod pool;
 pub mod privacy;
 pub mod realtime;

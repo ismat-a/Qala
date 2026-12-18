@@ -190,3 +190,154 @@ async fn admin_panel_and_endpoints() {
 
     st.cleanup().await;
 }
+
+#[tokio::test]
+async fn policy_is_versioned_and_shared_across_replicas() {
+    use StatusCode as S;
+    use qala_auth::Auth;
+    use qala_db::{MasterKey, MasterKeys};
+    use std::sync::Arc;
+    let st = Stack::new(admin_or_skip!(), 2).await;
+    let p = st.projects[0];
+    let other = st.projects[1];
+    let pk = st.key(p).await;
+    let (_, sk) = st.key_of(p, KeyKind::Secret, None).await;
+    let second = qala_server::router(Arc::new(
+        Auth::new(
+            st.meta.db.clone(),
+            Arc::new(MasterKeys::single(MasterKey::from_bytes(1, &[9; 32]))),
+            st.registry.clone(),
+            1,
+        )
+        .unwrap(),
+    ));
+    let root = format!("/p/{}/v1", p.get());
+    let policy = format!("{root}/admin/password-policy");
+    let signup = format!("{root}/auth/signup");
+    let credentials = json!({"email":"existing@example.org","password":PW});
+    let (s, session) = call(&second, "POST", &signup, &pk, None, credentials.clone()).await;
+    assert_eq!(s, S::CREATED);
+    let original = st.meta.db.password_policy(p).await.unwrap();
+    assert!(original.signup && !original.editable);
+    assert_eq!(original.min_chars, 15);
+    let update = json!({"version":1,"signup":false,"min_chars":40});
+    assert_eq!(
+        call(&st.app, "PUT", &policy, &sk, None, update.clone())
+            .await
+            .0,
+        S::FORBIDDEN
+    );
+    let mut enabled = original;
+    enabled.editable = true;
+    assert!(st.meta.db.set_password_policy(p, enabled).await.unwrap());
+    assert!(!st.meta.db.set_password_policy(p, original).await.unwrap());
+    assert_eq!(
+        call(&st.app, "PUT", &policy, &pk, None, update.clone())
+            .await
+            .0,
+        S::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &st.app,
+            "PUT",
+            &policy,
+            &sk,
+            session["access_token"].as_str(),
+            update.clone()
+        )
+        .await
+        .0,
+        S::FORBIDDEN
+    );
+    for invalid in [14, 129] {
+        assert_eq!(
+            call(
+                &st.app,
+                "PUT",
+                &policy,
+                &sk,
+                None,
+                json!({"version":1,"signup":true,"min_chars":invalid})
+            )
+            .await
+            .0,
+            S::BAD_REQUEST
+        );
+    }
+    let (a, b) = tokio::join!(
+        call(&st.app, "PUT", &policy, &sk, None, update.clone()),
+        call(&second, "PUT", &policy, &sk, None, update)
+    );
+    assert!(matches!(
+        (a.0, b.0),
+        (S::NO_CONTENT, S::CONFLICT) | (S::CONFLICT, S::NO_CONTENT)
+    ));
+    let (_, view) = call(
+        &second,
+        "GET",
+        &format!("{root}/admin/overview"),
+        &sk,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        view["project"]["password_policy"],
+        json!({"version":2,"signup":false,"min_chars":40,"editable":true})
+    );
+    assert_eq!(st.meta.db.password_policy(other).await.unwrap(), original);
+    let new = json!({"email":"another@example.org","password":PW});
+    assert_eq!(
+        call(&second, "POST", &signup, &pk, None, new.clone())
+            .await
+            .0,
+        S::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &second,
+            "POST",
+            &format!("{root}/auth/token?grant_type=password"),
+            &pk,
+            None,
+            credentials
+        )
+        .await
+        .0,
+        S::OK
+    );
+    assert_eq!(
+        call(
+            &second,
+            "PUT",
+            &format!("{root}/auth/user"),
+            &pk,
+            session["access_token"].as_str(),
+            json!({"current_password":PW,"password":"a new password of moderate length"})
+        )
+        .await
+        .0,
+        S::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(
+            &st.app,
+            "PUT",
+            &policy,
+            &sk,
+            None,
+            json!({"version":2,"signup":true,"min_chars":40})
+        )
+        .await
+        .0,
+        S::NO_CONTENT
+    );
+    assert_eq!(
+        call(&second, "POST", &signup, &pk, None, new).await.0,
+        S::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(call(&second,"POST",&signup,&pk,None,json!({"email":"another@example.org","password":"a much longer sentence with uncommon features and punctuation!"})).await.0,S::CREATED);
+    drop(second);
+    st.cleanup().await;
+}

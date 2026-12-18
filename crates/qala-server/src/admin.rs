@@ -71,7 +71,14 @@ pub(crate) async fn overview(
     let mut v = admin::overview(&pool, &ctx).await?;
     let meta = auth.meta();
     let webauthn = meta.project_webauthn(project).await?;
+    let password = meta.password_policy(project).await?;
     v["project"] = json!({
+        "password_policy": {
+            "version":password.version,
+            "editable":password.editable,
+            "signup":password.signup,
+            "min_chars":password.min_chars,
+        },
         "id": project.get(),
         "slug": meta.project_slug(project).await?,
         "mcp_writes": meta.project_mcp_writes(project).await?,
@@ -146,4 +153,41 @@ pub(crate) async fn account_js() -> Response {
         include_str!("../admin/account.js"),
         "text/javascript; charset=utf-8",
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicyUpdate {
+    version: i64,
+    signup: bool,
+    min_chars: i32,
+}
+
+pub(crate) async fn update_policy(
+    State(auth): State<Arc<Auth>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<axum::http::StatusCode> {
+    use qala_types::ApiError;
+    let ctx = service_ctx(&auth, id, &headers).await?;
+    let update: PolicyUpdate = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::InvalidInput("expected version, signup and min_chars".into()))?;
+    if update.version < 0 || !(15..=128).contains(&update.min_chars) {
+        return Err(ApiError::InvalidInput(
+            "version must be nonnegative and min_chars must be 15-128".into(),
+        )
+        .into());
+    }
+    let meta = auth.meta();
+    if !meta.password_policy(ctx.project()).await?.editable {
+        return Err(ApiError::Forbidden.into());
+    }
+    if !meta
+        .edit_password_policy(&ctx, update.version, update.signup, update.min_chars)
+        .await?
+    {
+        return Err(ApiError::Conflict.into());
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }

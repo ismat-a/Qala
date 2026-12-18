@@ -7,6 +7,8 @@ use crate::password::PasswordError;
 pub enum AuthError {
     #[error("invalid email")]
     InvalidEmail,
+    #[error("password sign-up is disabled")]
+    SignupDisabled,
     #[error(transparent)]
     WeakPassword(#[from] PasswordError),
     /// Unknown user or wrong password: the two are not distinguished.
@@ -62,6 +64,7 @@ impl From<sqlx::Error> for AuthError {
 impl From<AuthError> for ApiError {
     fn from(e: AuthError) -> Self {
         match e {
+            AuthError::SignupDisabled => ApiError::Forbidden,
             AuthError::InvalidEmail => ApiError::Unprocessable("invalid email address".into()),
             AuthError::WeakPassword(p) => ApiError::Unprocessable(p.to_string().into()),
             AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::InvalidApiKey => {

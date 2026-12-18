@@ -112,7 +112,8 @@ impl Auth {
         password: &str,
         mfa: Option<&str>,
     ) -> Result<(), AuthError> {
-        let password = Password::parse_with(password, &[email])?;
+        let policy = self.meta.password_policy(project).await?;
+        let password = Password::for_project(password, email, policy.min_chars)?;
         let (id, old, tv) = self
             .email_account(project, email)
             .await?

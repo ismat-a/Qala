@@ -58,7 +58,8 @@ async function api(path, opts = {}) {
   if (!r.ok) {
     const body = await r.json().catch(() => null);
     signal.throwIfAborted();
-    throw new Error(body?.message || body?.error || "HTTP " + r.status);
+    const message = body?.error?.message || body?.message || "HTTP " + r.status;
+    throw Object.assign(new Error(message), {status:r.status});
   }
   const data = r.status === 204 ? null : opts.binary ? await r.blob() : await r.json();
   signal.throwIfAborted();
@@ -133,12 +134,51 @@ async function hooks() {
     [w.url,w.events.join(", ") || "Tümü",w.failures,w.enabled?"Etkin":"Kapalı"])) : empty("Webhook tanımlanmadı."));
 }
 
+function passwordPolicy(project) {
+  const policy = project.password_policy;
+  const signup = h("input", {type:"checkbox", checked:policy.signup, disabled:!policy.editable});
+  const minimum = h("input", {type:"number", min:15, max:128, value:policy.min_chars,
+    required:true, disabled:!policy.editable});
+  const save = h("button", {class:"primary", type:"submit"}, "Kaydet");
+  const message = h("p", {role:"status"});
+  const version = h("span", {class:"muted"}, "Sürüm " + policy.version);
+  async function update(event) {
+    event.preventDefault();
+    if (!policy.editable || save.disabled) return;
+    const body = {version:policy.version, signup:signup.checked, min_chars:Number(minimum.value)};
+    save.disabled = signup.disabled = minimum.disabled = true;
+    let stale = false;
+    try {
+      await api("/admin/password-policy", {method:"PUT", body:JSON.stringify(body)});
+      version.textContent = "Sürüm " + (++policy.version);
+      message.textContent = "Parola ayarları kaydedildi.";
+      message.className = "ok";
+    } catch(e) {
+      if (e.name==="AbortError") return;
+      stale = e.status===409 || e.status===403;
+      message.className = "error";
+      message.textContent = stale ? "Ayarlar veya düzenleme yetkisi değişti. Yenile ile son sürümü açın." : e.message;
+    } finally {
+      save.disabled = signup.disabled = minimum.disabled = stale;
+    }
+  }
+  return h("form", {class:"panel", onsubmit:update},
+    h("div", {class:"bar"}, h("h2", {}, "Parola politikası"), version),
+    h("div", {class:"bar"},
+      h("label", {}, signup," E-posta ve parola ile yeni kayıtlara izin ver"),
+      h("label", {}, "En az karakter sayısı ",minimum)),
+    h("p",{class:"muted"},"Uzunluk sınırı yeni parolalar için geçerlidir. Mevcut hesaplarla giriş etkilenmez."),
+    policy.editable ? save : h("p",{}, "Salt okunur. Yetkiyi sunucu yöneticisi belirler."),
+    message);
+}
+
 async function settings() {
   const {project:p} = await api("/admin/overview");
   show(grid(["Ayar","Değer"], [
     ["Proje",p.slug],["Kimlik",p.id],["API adresi",location.origin+base+"/v1"],
     ["MCP yazma",p.mcp_writes?"Açık":"Kapalı"],["Geçiş anahtarı",p.passkeys?.rp_id || "Kapalı"],
     ["İzin verilen kaynaklar",p.passkeys?.origins.join(", ") || "—"]]),
+    passwordPolicy(p),
     empty("MCP ve geçiş anahtarı ayarları için CLI üzerinden qala project mcp-writes ve qala project passkeys komutlarını kullanın."));
 }
 // --- Tables ------------------------------------------------------------------------------

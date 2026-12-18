@@ -167,6 +167,10 @@ pub fn router_with(
         .route("/p/{project}/admin/app.js", get(admin::app_js))
         .route("/p/{project}/admin/app.css", get(admin::app_css))
         .route("/p/{project}/v1/admin/overview", get(admin::overview))
+        .route(
+            "/p/{project}/v1/admin/password-policy",
+            limited(axum::routing::put(admin::update_policy), AUTH_BODY_LIMIT),
+        )
         .route("/p/{project}/v1/admin/users", get(admin::users))
         .route("/p/{project}/v1/fn/{name}", post(plugins::call_endpoint))
         .route(

@@ -4,6 +4,17 @@ All notable changes to Qala are listed here. Versions follow [Semantic Versionin
 version starts with `0.`, any release may change the API, the CLI or the database layout. The TypeScript SDK has its own
 changelog in [sdk/js/CHANGELOG.md](sdk/js/CHANGELOG.md).
 
+## 0.2.0 (unreleased)
+
+- Optional email verification and MFA-aware password recovery via a loopback SMTP relay.
+  A new account page supports sign-up, login, verification and recovery.
+- Per-project password registration and minimum length rules with versioned updates.
+  Operators can delegate editing to project secret keys.
+- Turkish admin console with storage browsing, usage charts, table visibility checks,
+  visual form editing, duplicate creation protection and inbox moderation.
+- Upgrade with `qala migrate` and apply the application role grants in [deployment](docs/deploy.md).
+  The email action grant is required for account deletion. Policy editing is optional.
+
 ## 0.1.0-alpha (2026-12-13)
 
 First public pre-release. Qala is usable for trying out and for small projects; it has not had a security audit by an

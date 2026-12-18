@@ -4,7 +4,7 @@
 
 First release candidate of `@qala/client`.
 
-- Auth: password, TOTP second factor, OAuth, passkeys, session list and revoke, data export, account deletion.
+- Auth: password, email verification, password reset, TOTP second factor, OAuth, passkeys, session list and revoke, data export, account deletion.
 - Data API: filters, ordering, keyset and offset paging, insert / update / delete with `Idempotency-Key`,
   `select()` with columns, related tables and aggregates, vector search.
 - Storage: upload, download, list, remove, signed URLs (`createSignedUrl`).

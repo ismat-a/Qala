@@ -386,6 +386,19 @@ enum BackupCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
+    /// Inspect or update password policy. Writes require the version printed by the last read.
+    PasswordPolicy {
+        id: i64,
+        #[arg(long,value_parser=clap::value_parser!(i64).range(0..))]
+        version: Option<i64>,
+        #[arg(long,requires="version",value_parser=["on","off"])]
+        signup: Option<String>,
+        #[arg(long,requires="version",value_parser=clap::value_parser!(i32).range(15..=128))]
+        min_chars: Option<i32>,
+        /// Allow service keys to edit this policy through the admin API.
+        #[arg(long,requires="version",value_parser=["on","off"])]
+        panel: Option<String>,
+    },
     /// Creates a project record and sets up its database and roles. The provisioning job is
     /// queued and run in this process; if it fails, the server's worker retries it.
     Create {
@@ -1736,6 +1749,37 @@ async fn project(cmd: ProjectCommand) -> anyhow::Result<()> {
                 bail!("project {id} is not in the recycle bin");
             }
             println!("project {id} restored");
+            return Ok(());
+        }
+        ProjectCommand::PasswordPolicy {
+            id,
+            version,
+            signup,
+            min_chars,
+            panel,
+        } => {
+            let id = ProjectId::new(id).context("project id must be positive")?;
+            let mut policy = meta.password_policy(id).await?;
+            if signup.is_some() || min_chars.is_some() || panel.is_some() {
+                policy.version = version.context("provide --version")?;
+                if let Some(v) = signup {
+                    policy.signup = v == "on";
+                }
+                if let Some(v) = min_chars {
+                    policy.min_chars = v;
+                }
+                if let Some(v) = panel {
+                    policy.editable = v == "on";
+                }
+                if !meta.set_password_policy(id, policy).await? {
+                    bail!("project is inactive or policy has changed, read the current version");
+                }
+                policy = meta.password_policy(id).await?;
+            }
+            println!(
+                "version={} signup={} min_chars={} panel={}",
+                policy.version, policy.signup, policy.min_chars, policy.editable
+            );
             return Ok(());
         }
         ProjectCommand::McpWrites { id, state } => {

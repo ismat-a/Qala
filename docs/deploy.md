@@ -185,3 +185,16 @@ qala master-key status                                 # "version 1: 0 secrets (
 - A new Qala version may add tenant objects (e.g. `auth.*` functions). After installing the new binary, run
   `qala project upgrade <id>` once for every active project (safe to rerun, does not touch user tables);
   otherwise the related feature (e.g. sign out, password change) fails on older projects.
+
+## Password policy editing
+
+After `qala migrate`, run the following as the management role in the meta database **only if**
+operators will delegate [password policy editing](admin.md#password-policy) to project keys.
+
+```sql
+GRANT UPDATE (password_policy_version, password_signup, password_min_chars) ON projects TO qala_app;
+```
+
+Keep `password_policy_editable` writable only by the management role. Each project starts with
+delegation disabled. The application enforces this flag and matches the expected version on writes.
+These column privileges apply to all rows, so protect the database credentials separately.

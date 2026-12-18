@@ -60,8 +60,26 @@ async fn verification_and_recovery() {
     let key = st.key(p).await;
     let root = format!("/p/{}/v1/auth", p.get());
     let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app = qala_server::with_email(
+    let second = qala_server::with_email(
         st.app.clone(),
+        qala_server::EmailRelay::new(sink.local_addr().unwrap(), "test@example.org".into())
+            .unwrap(),
+    );
+    // A separate auth service models a replica with an independent token cache.
+    let replica = std::sync::Arc::new(
+        qala_auth::Auth::new(
+            st.meta.db.clone(),
+            std::sync::Arc::new(qala_db::MasterKeys::single(qala_db::MasterKey::from_bytes(
+                1, &[9; 32],
+            ))),
+            st.registry.clone(),
+            1,
+        )
+        .unwrap()
+        .with_tv_ttl(Duration::from_millis(100)),
+    );
+    let app = qala_server::with_email(
+        qala_server::router(replica),
         qala_server::EmailRelay::new(sink.local_addr().unwrap(), "test@example.org".into())
             .unwrap(),
     );
@@ -125,6 +143,23 @@ async fn verification_and_recovery() {
     );
     let request = "email/verification/request";
     assert_eq!(post(request, Value::Null).await.0, S::ACCEPTED);
+    // Simulate a temporary relay failure. No delivery is claimed, and the user can request a
+    // replacement after the normal cooldown even if the first delivery fails.
+    let (mut failed, _) = tokio::time::timeout(Duration::from_secs(5), sink.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    failed
+        .write_all(b"421 temporarily unavailable\r\n")
+        .await
+        .unwrap();
+    drop(failed);
+    let mut db = st.meta.conn().await;
+    sqlx::query("UPDATE email_actions SET issued_at=now()-interval '61 seconds'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(post(request, Value::Null).await.0, S::ACCEPTED);
     let expired = receive(&sink).await;
     assert_eq!(post(request, Value::Null).await.0, S::ACCEPTED);
     assert!(
@@ -132,7 +167,6 @@ async fn verification_and_recovery() {
             .await
             .is_err()
     );
-    let mut db = st.meta.conn().await;
     sqlx::query("UPDATE email_actions SET issued_at=now()-interval '16 minutes'")
         .execute(&mut db)
         .await
@@ -145,7 +179,7 @@ async fn verification_and_recovery() {
     let code = receive(&sink).await;
     let (a, b) = tokio::join!(
         post(verify, json!({"code":code})),
-        post(verify, json!({"code":code}))
+        call(&second, "POST", &status, &key, bearer, json!({"code":code}))
     );
     assert!(matches!(
         (a.0, b.0),
@@ -178,7 +212,31 @@ async fn verification_and_recovery() {
     let mut body = json!({"email":email,"code":code,"password":password});
     assert_eq!(post(recover, body.clone()).await.0, S::UNPROCESSABLE_ENTITY);
     body["mfa"] = mfa["recovery_codes"][0].clone();
-    assert_eq!(post(recover, body.clone()).await.0, S::NO_CONTENT);
+    let mut policy = st.meta.db.password_policy(p).await.unwrap();
+    policy.min_chars = 35;
+    assert!(st.meta.db.set_password_policy(p, policy).await.unwrap());
+    let recovery = format!("{root}/{recover}");
+    let mut short = body.clone();
+    short["password"] = json!("shorter than project minimum");
+    assert_eq!(
+        call(&second, "POST", &recovery, &key, None, short).await.0,
+        S::UNPROCESSABLE_ENTITY
+    );
+    // Policy failure must not consume the email code or the second factor.
+    assert_eq!(
+        call(&second, "POST", &recovery, &key, None, body.clone())
+            .await
+            .0,
+        S::NO_CONTENT
+    );
+    assert_eq!(
+        call(&second, "GET", &status, &key, bearer, Value::Null)
+            .await
+            .0,
+        S::UNAUTHORIZED
+    );
+    // Without a cluster listener even a previously cached session is rejected after the TTL.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(post(recover, body).await.0, S::UNAUTHORIZED);
     assert_eq!(
         call(&app, "GET", &status, &key, bearer, Value::Null)
@@ -207,6 +265,7 @@ async fn verification_and_recovery() {
         true
     );
     drop(db);
+    drop(second);
     drop(app);
     st.cleanup().await;
 }

@@ -36,7 +36,7 @@ each optional feature in more detail.
 
 | Endpoint | Body / headers |
 | --- | --- |
-| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (at least 15 characters; common / guessable passwords and the email itself are rejected) → `201 {access_token, refresh_token, session_id, expires_in, user}` |
+| `POST /p/{id}/v1/auth/signup` | `apikey`; `{"email", "password"}` (at least 15 characters or the stricter [project minimum](admin.md#password-policy); common / guessable passwords and the email itself are rejected) → `201 {access_token, refresh_token, session_id, expires_in, user}` |
 | `POST /p/{id}/v1/auth/token?grant_type=password` | `apikey`; `{"email", "password"}` → `200 {access_token, ...}` |
 | `POST /p/{id}/v1/auth/token?grant_type=refresh_token` | `apikey`; `{"refresh_token"}` → a new pair. If a used token comes back within 30 s (the response was lost), a new pair; if it comes later, all sessions are closed |
 | `GET /p/{id}/v1/auth/sessions` | `apikey`, Bearer → open sessions `[{id, started_at, last_refreshed_at, expires_at}]` |

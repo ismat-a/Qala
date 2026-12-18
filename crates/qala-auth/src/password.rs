@@ -24,6 +24,8 @@ const QUEUE_WAIT: Duration = Duration::from_secs(2);
 pub enum PasswordError {
     #[error("password must be at least {MIN_CHARS} characters")]
     TooShort,
+    #[error("project passwords must be at least {0} characters")]
+    ProjectMinimum(i32),
     #[error("password can be at most {MAX_CHARS} characters")]
     TooLong,
     #[error("password cannot contain control characters (line break, tab, null)")]
@@ -57,6 +59,15 @@ impl Password {
         }
         if blocklist::is_blocked(s, context) {
             return Err(PasswordError::Blocklisted);
+        }
+        Ok(pw)
+    }
+
+    /// Project minimum applies after NFC normalization and cannot relax the base policy.
+    pub(crate) fn for_project(raw: &str, email: &str, minimum: i32) -> Result<Self, PasswordError> {
+        let pw = Self::parse_with(raw, &[email])?;
+        if pw.0.expose_secret().chars().count() < usize::try_from(minimum).unwrap_or(MAX_CHARS) {
+            return Err(PasswordError::ProjectMinimum(minimum));
         }
         Ok(pw)
     }

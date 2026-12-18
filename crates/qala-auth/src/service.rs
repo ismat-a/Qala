@@ -427,9 +427,10 @@ impl Auth {
         let project = ctx.project();
         let user = self.user(ctx).await?;
         let current = Password::for_login(current).map_err(|_| AuthError::InvalidCredentials)?;
+        let policy = self.meta.password_policy(project).await?;
         let new_hash = self
             .hasher
-            .hash(Password::parse_with(new, &[user.email.as_str()])?)
+            .hash(Password::for_project(new, &user.email, policy.min_chars)?)
             .await?;
         // Same counter as sign-in, so a stolen access token does not allow unlimited password
         // guesses.
@@ -506,10 +507,14 @@ impl Auth {
         password: &str,
     ) -> Result<Session, AuthError> {
         let email = parse_email(email)?;
-        // Heavy work happens before a connection is held.
+        let policy = self.meta.password_policy(project).await?;
+        if !policy.signup {
+            return Err(AuthError::SignupDisabled);
+        }
+        // Release the policy connection before hashing.
         let hash = self
             .hasher
-            .hash(Password::parse_with(password, &[email])?)
+            .hash(Password::for_project(password, email, policy.min_chars)?)
             .await?;
         let pool = self.registry.get(project).await?;
         let mut tx = pool.begin(&Ctx::anon(project)).await?;
