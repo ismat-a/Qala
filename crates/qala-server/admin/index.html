@@ -1,35 +1,46 @@
 <!doctype html>
-<html lang="en">
+<html lang="tr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Qala admin</title>
+<title>Qala · Proje yönetimi</title>
 <link rel="stylesheet" href="admin/app.css">
 <script src="admin/app.js" defer></script>
 </head>
 <body>
-<header>
-  <strong>Qala</strong> <span id="project"></span>
-  <nav id="nav" hidden>
-    <button data-tab="overview">Overview</button>
-    <button data-tab="tables">Tables</button>
-    <button data-tab="users">Users</button>
-    <button data-tab="forms">Forms</button>
+<aside id="sidebar" hidden>
+  <strong class="brand"><i>Q</i> Qala</strong>
+  <div id="project"></div>
+  <nav id="nav" aria-label="Proje">
+    <small>Çalışma alanı</small>
+    <button data-tab="overview">Genel bakış</button>
+    <button data-tab="tables">Tablolar</button>
+    <button data-tab="users">Kullanıcılar</button>
+    <button data-tab="forms">Formlar</button>
+    <button data-tab="storage">Dosyalar</button>
+    <small>Operasyon</small>
+    <button data-tab="usage">Kullanım</button>
+    <button data-tab="hooks">Webhook’lar</button>
+    <button data-tab="settings">Proje ayarları</button>
   </nav>
-  <button id="logout" hidden>Log out</button>
-</header>
-<main id="main">
+  <button id="logout">Oturumu kapat</button>
+</aside>
+<main>
   <section id="login">
-    <h1>Admin panel</h1>
-    <p>Enter the project's secret key (<code>qala_sk_…</code>). The key is kept only in this tab and is cleared when the tab closes.</p>
+    <strong class="brand"><i>Q</i> Qala</strong>
+    <h1>Proje yönetimi</h1>
+    <p id="login-project"></p>
     <form id="login-form">
-      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="qala_sk_..." required>
-      <button type="submit">Sign in</button>
+      <label for="key">Gizli proje anahtarı</label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="qala_sk_…" required>
+      <button type="submit" class="primary">Panele gir →</button>
     </form>
-    <p id="login-error" class="error"></p>
+    <p class="muted">Anahtar yalnızca bu sekmenin belleğinde tutulur. 15 dakika işlem yapmazsanız oturum kapanır.</p>
+    <p id="login-error" role="alert" class="error"></p>
   </section>
-  <section id="view" hidden></section>
+  <header id="heading" hidden><h1 id="title"></h1><button id="refresh">↻ Yenile</button></header>
+  <section id="view" aria-live="polite" hidden></section>
 </main>
 </body>
 </html>

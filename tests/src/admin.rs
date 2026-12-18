@@ -60,6 +60,11 @@ async fn admin_panel_and_endpoints() {
                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
                  ALTER TABLE notes FORCE ROW LEVEL SECURITY;
                  GRANT SELECT ON notes TO p_{n}_service;
+                 CREATE TABLE hidden_notes (id int PRIMARY KEY);
+                 ALTER TABLE hidden_notes ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE hidden_notes FORCE ROW LEVEL SECURITY;
+                 INSERT INTO qala.exposed_tables (table_name) VALUES ('notes');
+                 INSERT INTO storage.buckets (id, max_bytes) VALUES ('images', 8192);
                  CREATE TABLE secret_stuff (id int PRIMARY KEY);"
             ),
         )
@@ -106,6 +111,12 @@ async fn admin_panel_and_endpoints() {
     assert!(v["project"]["passkeys"].is_null());
     let tables = v["tables"].as_array().unwrap();
     let find = |name: &str| tables.iter().find(|t| t["name"] == name).unwrap().clone();
+    assert_eq!(
+        v["buckets"],
+        json!([{"id":"images","public":false,"max_bytes":8192}])
+    );
+    assert_eq!(find("hidden_notes")["api_exposed"], false);
+    assert_eq!(find("hidden_notes")["allowed"], false);
     assert_eq!(find("notes")["api_exposed"], true);
     assert_eq!(find("secret_stuff")["api_exposed"], false);
     assert!(v["usage"].is_array() && v["webhooks"].is_array());

@@ -12,24 +12,34 @@ pub async fn overview(pool: &TenantPool, ctx: &Ctx<Service>) -> Result<Value, Db
     let users: i64 = sqlx::query_scalar("SELECT qala.admin_user_count()")
         .fetch_one(tx.conn())
         .await?;
-    let tables: Vec<(String, i64, i64, bool, bool)> = sqlx::query_as(
-        "SELECT name, rows_estimate, size_bytes, rls, forced FROM qala.admin_tables()",
+    let tables: Vec<(String, i64, i64, bool, bool, bool)> = sqlx::query_as(
+        "SELECT name, rows_estimate, size_bytes, rls, forced,
+                NOT EXISTS (SELECT FROM qala.exposed_tables)
+                OR EXISTS (SELECT FROM qala.exposed_tables e WHERE e.table_name = t.name)
+         FROM qala.admin_tables() t",
     )
     .fetch_all(tx.conn())
     .await?;
+    let buckets: Vec<(String, bool, Option<i64>)> =
+        sqlx::query_as("SELECT id, public, max_bytes FROM storage.buckets ORDER BY id")
+            .fetch_all(tx.conn())
+            .await?;
     tx.commit().await?;
     Ok(json!({
         "users": users,
+        "buckets": buckets.into_iter().map(|(id, public, max_bytes)| json!({
+            "id": id, "public": public, "max_bytes": max_bytes,
+        })).collect::<Vec<_>>(),
         "tables": tables
             .into_iter()
-            .map(|(name, rows, size, rls, forced)| json!({
+            .map(|(name, rows, size, rls, forced, allowed)| json!({
                 "name": name,
                 "rows_estimate": rows,
                 "size_bytes": size,
                 "rls": rls,
                 "forced_rls": forced,
-                // The Data API only exposes tables with RLS + FORCE RLS.
-                "api_exposed": rls && forced,
+                "allowed": allowed,
+                "api_exposed": rls && forced && allowed,
             }))
             .collect::<Vec<_>>(),
     }))
