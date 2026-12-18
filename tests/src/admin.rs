@@ -22,6 +22,8 @@ async fn admin_panel_and_endpoints() {
     // The page and its files: no key, no secrets, CSP + framing ban.
     for (path, ty) in [
         ("admin", "text/html"),
+        ("account", "text/html"),
+        ("account/app.js", "text/javascript"),
         ("admin/app.js", "text/javascript"),
         ("admin/app.css", "text/css"),
     ] {

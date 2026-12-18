@@ -27,6 +27,7 @@ use crate::refresh::{self, REFRESH_TTL_SECS};
 use crate::usage::{Metric, Usage};
 
 mod cluster;
+mod email;
 mod mfa;
 mod oauth;
 mod passkey;

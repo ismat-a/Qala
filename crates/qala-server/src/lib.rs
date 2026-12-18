@@ -87,6 +87,18 @@ pub fn router_with(
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route(
+            "/p/{project}/v1/auth/email/{kind}/request",
+            limited(post(email::request), AUTH_BODY_LIMIT),
+        )
+        .route(
+            "/p/{project}/v1/auth/email/verification",
+            limited(get(email::status).post(email::confirm), AUTH_BODY_LIMIT),
+        )
+        .route(
+            "/p/{project}/v1/auth/email/recovery",
+            limited(post(email::reset), AUTH_BODY_LIMIT),
+        )
+        .route(
             "/p/{project}/v1/auth/signup",
             limited(post(signup), AUTH_BODY_LIMIT),
         )
@@ -149,6 +161,8 @@ pub fn router_with(
         )
         .route("/p/{project}/.well-known/jwks.json", get(jwks))
         .route("/p/{project}/mcp", post(mcp::handle))
+        .route("/p/{project}/account", get(admin::account))
+        .route("/p/{project}/account/app.js", get(admin::account_js))
         .route("/p/{project}/admin", get(admin::index))
         .route("/p/{project}/admin/app.js", get(admin::app_js))
         .route("/p/{project}/admin/app.css", get(admin::app_css))
@@ -458,7 +472,9 @@ mod mcp;
 pub mod metrics;
 pub mod proxy;
 use proxy::client_ip;
+mod email;
 mod mfa;
+pub use email::{EmailRelay, with_email};
 mod oauth;
 pub use oauth::{OAuthWeb, with_oauth};
 mod passkey;

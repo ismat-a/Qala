@@ -133,3 +133,17 @@ pub(crate) async fn users(
         .await?,
     ))
 }
+
+pub(crate) async fn account() -> Response {
+    asset(
+        include_str!("../admin/account.html"),
+        "text/html; charset=utf-8",
+    )
+}
+
+pub(crate) async fn account_js() -> Response {
+    asset(
+        include_str!("../admin/account.js"),
+        "text/javascript; charset=utf-8",
+    )
+}

@@ -304,6 +304,34 @@ export class AuthApi {
     return s;
   }
 
+  async requestEmailVerification(): Promise<void> {
+    await this.#c.request("/v1/auth/email/verification/request", { method: "POST" });
+  }
+
+  async verifyEmail(code: string): Promise<void> {
+    await this.#c.request("/v1/auth/email/verification", { method: "POST", json: { code } });
+  }
+
+  async emailVerified(): Promise<boolean> {
+    const status = await this.#c.request("/v1/auth/email/verification") as { verified: boolean };
+    return status.verified;
+  }
+
+  /** Accepted even for unknown or unverified addresses. */
+  async requestPasswordReset(email: string): Promise<void> {
+    await this.#c.request("/v1/auth/email/recovery/request", {
+      method: "POST", json: { email }, anonymous: true,
+    });
+  }
+
+  /** Enter the email code and, if enrolled, a TOTP or recovery code. Sign in again after success. */
+  async resetPassword(email: string, code: string, password: string, mfa?: string): Promise<void> {
+    await this.#c.request("/v1/auth/email/recovery", {
+      method: "POST", json: { email, code, password, mfa }, anonymous: true,
+    });
+    this.#c.setSession(null);
+  }
+
   async mfaStatus(): Promise<MfaStatus> {
     return (await this.#c.request("/v1/auth/mfa")) as MfaStatus;
   }

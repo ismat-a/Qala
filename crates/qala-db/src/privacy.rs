@@ -61,6 +61,7 @@ impl MetaDb {
     pub async fn forget_user(&self, project: ProjectId, user: Uuid) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         for sql in [
+            "DELETE FROM email_actions WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM refresh_tokens WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM mfa_challenges WHERE project_id = $1 AND user_id = $2",
             "DELETE FROM mfa_recovery_codes WHERE project_id = $1 AND user_id = $2",

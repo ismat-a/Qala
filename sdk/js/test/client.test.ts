@@ -385,3 +385,23 @@ test("realtime: changes() iterates events and closes when the loop ends", async 
     (e: unknown) => e instanceof QalaError && e.status === 403,
   );
 });
+
+test("email verification uses the session, password recovery is anonymous and clears it", async () => {
+  const f = fake(new Response(null, { status: 202 }), new Response(null, { status: 204 }),
+    json(200, { verified: true }), new Response(null, { status: 202 }), new Response(null, { status: 204 }));
+  const c = createClient({ url: "https://api.test", project: 7, key: "pk", fetch: f.fetch });
+  c.setSession(session(1));
+  await c.auth.requestEmailVerification();
+  await c.auth.verifyEmail("abc");
+  assert.equal(await c.auth.emailVerified(), true);
+  await c.auth.requestPasswordReset("alice@example.com");
+  await c.auth.resetPassword("alice@example.com", "def", "new password", "123456");
+  assert.equal(c.session, null);
+  assert.deepEqual(f.calls.map(r => r.headers.authorization), ["Bearer a1","Bearer a1","Bearer a1",undefined,undefined]);
+  assert.deepEqual(f.calls.map(r => r.url.split("/auth/email/")[1]), [
+    "verification/request","verification","verification","recovery/request","recovery",
+  ]);
+  assert.deepEqual(JSON.parse(f.calls[4].body as string), {
+    email: "alice@example.com", code: "def", password: "new password", mfa: "123456",
+  });
+});

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Qala · Hesabım</title>
+<link rel="stylesheet" href="admin/app.css">
+<script src="account/app.js" defer></script>
+</head>
+<body>
+<main>
+<section id="login">
+<strong class="brand"><i>Q</i> Qala</strong>
+<h1 id="title">Hesabım</h1>
+<p id="project-id" class="muted"></p>
+<form id="account">
+<label id="key-label">Yayımlanabilir proje anahtarı
+<input id="key" type="password" placeholder="qala_pk_…" required autocomplete="off"></label>
+<label id="email-label">E-posta
+<input id="email" type="email" required autocomplete="username"></label>
+<label id="password-label"><span id="password-title">Parola</span>
+<input id="password" type="password" autocomplete="current-password"></label>
+<label id="code-label" hidden>Tek kullanımlık kod
+<input id="code" autocomplete="one-time-code" spellcheck="false"></label>
+<label id="mfa-label" hidden>MFA etkinse doğrulama veya kurtarma kodu
+<input id="mfa" autocomplete="off" spellcheck="false"></label>
+<button id="submit" class="primary">Oturum aç</button>
+<div id="actions"></div>
+</form>
+<p id="message" role="status"></p>
+</section>
+</main>
+</body>
+</html>

@@ -66,7 +66,7 @@ bot does not learn what was caught. Nothing is deleted; you review the spam box 
 
 ## Limits
 
-- No email notifications (Qala cannot send email yet); connect a webhook instead.
+- No built-in form email notifications; connect a webhook instead.
 - No file fields.
 - No optional CAPTCHA (Turnstile, hCaptcha).
 - A plain HTML form without JavaScript cannot submit directly: solving the challenge needs client code.

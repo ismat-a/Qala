@@ -16,6 +16,8 @@ mod branch;
 #[cfg(test)]
 mod cluster;
 #[cfg(test)]
+mod email;
+#[cfg(test)]
 mod forms;
 #[cfg(test)]
 mod jobs;

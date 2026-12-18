@@ -1536,6 +1536,14 @@ async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
         .with_context(|| format!("could not listen on {listen}"))?;
     tracing::info!(%listen, "qala listening");
     let mut router = qala_server::router_with(auth.clone(), origins, storage_config()?);
+    if let Ok(addr) = std::env::var("QALA_SMTP_RELAY") {
+        let sender =
+            std::env::var("QALA_SMTP_FROM").context("set QALA_SMTP_FROM with QALA_SMTP_RELAY")?;
+        let relay =
+            qala_server::EmailRelay::new(addr.parse().context("invalid QALA_SMTP_RELAY")?, sender)
+                .map_err(anyhow::Error::msg)?;
+        router = qala_server::with_email(router, relay);
+    }
     if let Some(url) = public_url()? {
         tracing::info!(%url, "OAuth sign-in enabled");
         router = qala_server::with_oauth(

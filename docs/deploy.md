@@ -51,6 +51,7 @@ Environment variables (if kept in a file, only the service account should be abl
 | `QALA_DB_BUDGET` | Connections all projects may use at once (default 40, 2 to 10000). Leave room in PostgreSQL's `max_connections` for the meta pool, LISTEN and admin sessions. A value out of range stops the server instead of being clamped |
 | `QALA_POOL_CONNECTIONS` | Connections one project pool may open (default 5, 1 to 100, not more than `QALA_DB_BUDGET`). Open pools are capped at budget ÷ this |
 | `QALA_PROJECT_RPS` | Data API requests per second per project, per process (default 200, burst allowance twice that; `0`: no limit). Requests over the limit get `429` + `Retry-After` |
+| `QALA_SMTP_RELAY`, `QALA_SMTP_FROM` | Optional loopback SMTP endpoint and sender for [email verification and password recovery](email.md) |
 | `QALA_STORAGE_DIR` | Directory for Storage files (`<dir>/<project>/<object id>`). If neither this nor `QALA_S3_ENDPOINT` is set, the Storage endpoints are off (`404`). Meant for a single node: multiple replicas must see the same directory (shared disk). Back it up together with the database |
 | `QALA_S3_ENDPOINT` | Keeps Storage files in an S3-compatible bucket instead (AWS S3, MinIO, Cloudflare R2, Backblaze B2...): `https://s3.eu-central-1.amazonaws.com`, `http://minio:9000`. Every replica can serve every file. Cannot be combined with `QALA_STORAGE_DIR`. Requests are signed with SigV4 over TLS (rustls) |
 | `QALA_S3_BUCKET` | The bucket (must exist). Required with `QALA_S3_ENDPOINT` |
@@ -106,6 +107,7 @@ GRANT SELECT ON plugins TO qala_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nodes, rate_counters TO qala_app;
 GRANT SELECT ON oauth_providers TO qala_app;
 GRANT SELECT, INSERT, DELETE ON oauth_states, oauth_codes TO qala_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON email_actions TO qala_app;
 ```
 
 If an `sk` key leaks: `qala keys rotate <key> --overlap-hours 0` (or `revoke`), then put the new key on the

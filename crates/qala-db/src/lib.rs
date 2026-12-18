@@ -5,6 +5,7 @@ pub mod admin;
 pub mod budget;
 pub mod cluster;
 pub mod ctx;
+mod email;
 pub mod envelope;
 pub mod error;
 pub mod forms;

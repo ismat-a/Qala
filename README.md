@@ -15,6 +15,8 @@ Status: first usable slice. Full list: [docs/features.md](docs/features.md).
 Download: a static Linux binary is attached to each [GitHub release](https://github.com/ismat-a/Qala/releases);
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+[Account page and optional email recovery](docs/email.md) · [Project console](docs/admin.md) · [1.0 checklist](docs/v1.md)
+
 ## Quick start
 
 ```sh
